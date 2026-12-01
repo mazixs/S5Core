@@ -777,7 +777,7 @@ func (s *Server) Start(ctx context.Context) (err error) {
 		}
 
 		earlyData := s.opts.WSEarlyData != WSEarlyDataOff
-		tdl, err := tlsdecoy.NewListenerWithEarlyData(tlsdecoy.Config{
+		tdl, err := tlsdecoy.NewListenerWithOptions(tlsdecoy.Config{
 			Addr:          wsAddr,
 			CertFile:      s.cfg.WSCertFile,
 			KeyFile:       s.cfg.WSKeyFile,
@@ -786,7 +786,7 @@ func (s *Server) Start(ctx context.Context) (err error) {
 			Subprotocols:  subprotocols,
 			MaxFrame:      s.cfg.WSMaxFrame,
 			Logger:        s.logger,
-		}, earlyData)
+		}, tlsdecoy.ListenerOptions{EarlyData: earlyData, OnTLSHandshakeFailure: tlsHandshakeFailureHook(s.cfg.Telemetry)})
 		if err != nil {
 			return fmt.Errorf("failed to start WS listener on %s: %w", wsAddr, err)
 		}
