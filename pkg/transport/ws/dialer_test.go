@@ -3,6 +3,7 @@ package ws
 import (
 	"crypto/tls"
 	"errors"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -44,6 +45,20 @@ func TestIncompatibleTLSOptionsAreRejectedBeforeDial(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestInvalidEndpointDoesNotAppearInDialErrors(t *testing.T) {
+	opts := DialOpts{URL: "wss://user:private-password@fixture.invalid/private-path/%zz?token=private-query"}
+	_, ordinary := DialContext(t.Context(), opts)
+	_, early := DialEarly(t.Context(), opts, Shape{})
+	for _, err := range []error{ordinary, early} {
+		if err == nil || !strings.Contains(err.Error(), "invalid URL") || strings.Contains(err.Error(), "private-") {
+			t.Fatalf("unexpected URL diagnostic: %v", err)
+		}
+		if _, ok := errors.AsType[*url.Error](err); !ok {
+			t.Fatalf("missing URL parse cause: %v", err)
+		}
 	}
 }
 
