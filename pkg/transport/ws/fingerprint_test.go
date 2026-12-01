@@ -1,7 +1,6 @@
 package ws
 
 import (
-	"crypto/tls"
 	"net"
 	"strings"
 	"testing"
@@ -147,7 +146,6 @@ func helloOfADial(t *testing.T, fingerprint, serverName string) *stealth.ClientH
 		URL:            "wss://" + l.Addr().String() + "/ws",
 		ServerName:     serverName,
 		TLSFingerprint: fingerprint,
-		TLSConfig:      &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // соединение до рукопожатия не доходит
 	})
 
 	select {
