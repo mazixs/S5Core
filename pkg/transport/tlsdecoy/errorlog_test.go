@@ -10,6 +10,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -161,6 +162,20 @@ func TestServerErrorWriter(t *testing.T) {
 			absent: []string{"192.0.2.1", "192.0.2.10", "4000", "443", "tcp"},
 		},
 		{
+			name:   "TLS text containing a peer name",
+			line:   "http: TLS handshake error from 192.0.2.1:4000: tls: private.example/path\n",
+			level:  slog.LevelDebug,
+			msg:    "TLS handshake failed",
+			absent: []string{"192.0.2", "private.example", "/path"},
+		},
+		{
+			name:   "nested socket error containing an address",
+			line:   "http: TLS handshake error from 192.0.2.1:4000: read tcp 192.0.2.10:443->192.0.2.1:4000: read: 192.0.2.99\n",
+			level:  slog.LevelDebug,
+			msg:    "TLS handshake failed",
+			absent: []string{"192.0.2", "4000", "read"},
+		},
+		{
 			name:   "cause of an unknown shape is dropped",
 			line:   "http: TLS handshake error from 192.0.2.1:4000: dial 192.0.2.99:80: refused\n",
 			level:  slog.LevelDebug,
@@ -219,7 +234,7 @@ func TestServerErrorWriter(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := newCapture()
-			n, err := serverErrorWriter{slog.New(rec)}.Write([]byte(tc.line))
+			n, err := serverErrorWriter{logger: slog.New(rec)}.Write([]byte(tc.line))
 			if err != nil || n != len(tc.line) {
 				t.Fatalf("Write = (%d, %v), want (%d, nil)", n, err, len(tc.line))
 			}
@@ -250,7 +265,18 @@ func TestServerErrorWriter(t *testing.T) {
 // A nil Logger means slog.Default, as it does for the decoy proxy. The default
 // handler drops DEBUG, so this only has to not panic.
 func TestServerErrorLog_NilLogger(t *testing.T) {
-	newServerErrorLog(nil).Print("http: TLS handshake error from 192.0.2.1:4000: EOF")
+	newServerErrorLog(nil, nil).Print("http: TLS handshake error from 192.0.2.1:4000: EOF")
+}
+
+func TestServerErrorLogCountsOnlyTLSHandshakeFailures(t *testing.T) {
+	var failures int
+	logger := newServerErrorLog(slog.New(slog.DiscardHandler), func() { failures++ })
+	logger.Print("http: Accept error: temporary listener error")
+	logger.Print("http: panic serving 192.0.2.1:4000: handler failed")
+	logger.Print("http: TLS handshake error from 192.0.2.1:4000: unrecognized reason")
+	if failures != 1 {
+		t.Fatalf("got %d TLS failures for one handshake error", failures)
+	}
 }
 
 // A client that does not trust the certificate abandons the handshake. The
@@ -262,13 +288,14 @@ func TestListener_RejectedCertificateLogsAtDebug(t *testing.T) {
 		t.Fatalf("generate cert: %v", err)
 	}
 	rec := newCapture()
-	l, err := NewListener(Config{
+	var failures atomic.Int64
+	l, err := NewListenerWithOptions(Config{
 		Addr:     "127.0.0.1:0",
 		CertFile: certFile,
 		KeyFile:  keyFile,
 		WSPath:   "/ws",
 		Logger:   slog.New(rec),
-	})
+	}, ListenerOptions{OnTLSHandshakeFailure: func() { failures.Add(1) }})
 	if err != nil {
 		t.Fatalf("new listener: %v", err)
 	}
@@ -297,6 +324,9 @@ func TestListener_RejectedCertificateLogsAtDebug(t *testing.T) {
 	}
 
 	r := rec.waitFor(t, func(r slog.Record) bool { return strings.Contains(r.Message, "TLS handshake") })
+	if got := failures.Load(); got != 1 {
+		t.Errorf("TLS handshake failure notifications = %d, want 1", got)
+	}
 	if r.Level != slog.LevelDebug {
 		t.Errorf("handshake error logged at %v, want DEBUG", r.Level)
 	}

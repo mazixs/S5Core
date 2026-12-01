@@ -150,6 +150,19 @@ func NewListener(cfg Config) (*Listener, error) {
 
 // NewListenerWithEarlyData can accept WebSocket frames before the upgrade response.
 func NewListenerWithEarlyData(cfg Config, earlyData bool) (*Listener, error) {
+	return NewListenerWithOptions(cfg, ListenerOptions{EarlyData: earlyData})
+}
+
+// ListenerOptions controls early WebSocket frames and TLS failure reporting.
+type ListenerOptions struct {
+	EarlyData bool
+	// OnTLSHandshakeFailure runs once per handshake failure reported by net/http.
+	// It may run concurrently and must return promptly.
+	OnTLSHandshakeFailure func()
+}
+
+// NewListenerWithOptions starts the listener with the supplied options.
+func NewListenerWithOptions(cfg Config, opts ListenerOptions) (*Listener, error) {
 	if err := ValidatePath(cfg.WSPath); err != nil {
 		return nil, err
 	}
@@ -174,7 +187,7 @@ func NewListenerWithEarlyData(cfg Config, earlyData bool) (*Listener, error) {
 		tlsListener: tlsListener,
 		conns:       make(chan net.Conn, 64),
 		done:        make(chan struct{}),
-		upgrader:    ws.NewUpgraderWithEarlyData(ws.UpgraderOpts{Path: cfg.WSPath, Subprotocols: cfg.Subprotocols, WriteBufferSize: cfg.MaxFrame}, earlyData),
+		upgrader:    ws.NewUpgraderWithEarlyData(ws.UpgraderOpts{Path: cfg.WSPath, Subprotocols: cfg.Subprotocols, WriteBufferSize: cfg.MaxFrame}, opts.EarlyData),
 	}
 
 	decoy, err := newDecoyHandler(cfg)
@@ -202,7 +215,7 @@ func NewListenerWithEarlyData(cfg Config, earlyData bool) (*Listener, error) {
 	l.cancelHTTP = cancelHTTP
 	l.server = &http.Server{
 		Handler:     l.trackHandlers(mux),
-		ErrorLog:    newServerErrorLog(cfg.Logger),
+		ErrorLog:    newServerErrorLog(cfg.Logger, opts.OnTLSHandshakeFailure),
 		BaseContext: func(net.Listener) context.Context { return httpCtx },
 		ConnContext: func(ctx context.Context, conn net.Conn) context.Context {
 			return context.WithValue(ctx, listenerConnKey{}, conn)

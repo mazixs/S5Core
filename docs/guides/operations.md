@@ -9,6 +9,7 @@ Available metrics:
 - `s5core_auth_failures_total` (Counter): Total number of failed authentication attempts.
 - `s5core_traffic_bytes_in` (Counter): Total volume of incoming traffic in bytes (TCP + UDP).
 - `s5core_traffic_bytes_out` (Counter): Total volume of outgoing traffic in bytes (TCP + UDP).
+- `s5core_tls_handshake_failures_total` counts incoming TLS handshakes that failed before HTTP on the WSS listener. It has no labels and works at every log level. Compare its increase during an incident with the Veil failures below. An increase alone cannot identify the peer or establish why it disconnected.
 - `s5core_obfs_handshake_failures_total` (Counter, labels `reason`, `transport`): Obfuscated frames rejected before they reached SOCKS5.
 - `s5core_obfs_bytes_before_failure` (Histogram, bytes, same labels): How much a peer sent before its connection was rejected.
 - `s5core_obfs_idle_closes_total` (Counter, label `transport`): Obfuscated connections the peer closed without sending a byte: a client's spare connection that was not needed (`PREWARM`) or a connect-and-drop scan. They are not failures and are not counted in `s5core_obfs_handshake_failures_total`.
