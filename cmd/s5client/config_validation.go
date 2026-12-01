@@ -1,12 +1,11 @@
 package main
 
 import (
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/url"
-	"strings"
 
+	"github.com/mazixs/S5Core/internal/utls"
 	"github.com/mazixs/S5Core/pkg/obfs"
 )
 
@@ -33,11 +32,8 @@ func validateClientWireConfig(cfg clientParams) error {
 			return errors.New("WS_PIN_SHA256 requires wss TLS")
 		}
 	}
-	for _, pin := range cfg.WSPins {
-		b, err := hex.DecodeString(strings.TrimSpace(pin))
-		if err != nil || len(b) != 32 {
-			return errors.New("WS_PIN_SHA256 requires 64 hexadecimal characters per pin")
-		}
+	if _, err := utls.NewPinChecker(cfg.WSPins); err != nil {
+		return fmt.Errorf("WS_PIN_SHA256: %w", err)
 	}
 	return nil
 }

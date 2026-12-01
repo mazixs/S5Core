@@ -148,17 +148,14 @@ func SPKIPin(cert *x509.Certificate) string {
 // normalizePins accepts pins written with or without colons and in any case.
 func normalizePins(pins []string) ([][]byte, error) {
 	out := make([][]byte, 0, len(pins))
-	for _, p := range pins {
-		clean := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p), ":", ""))
-		if clean == "" {
-			continue
+	for i, p := range pins {
+		clean := strings.ReplaceAll(strings.TrimSpace(p), ":", "")
+		if len(clean) != 2*sha256.Size {
+			return nil, fmt.Errorf("utls: pin %d requires 64 hexadecimal digits", i+1)
 		}
 		raw, err := hex.DecodeString(clean)
 		if err != nil {
-			return nil, fmt.Errorf("utls: pin %q is not hex: %w", p, err)
-		}
-		if len(raw) != sha256.Size {
-			return nil, fmt.Errorf("utls: pin %q is %d bytes, want %d", p, len(raw), sha256.Size)
+			return nil, fmt.Errorf("utls: pin %d contains a non-hexadecimal character", i+1)
 		}
 		out = append(out, raw)
 	}
