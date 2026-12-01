@@ -282,7 +282,7 @@ func newGorillaDialer(opts DialOpts, ownTLS bool) (*websocket.Dialer, string, ht
 	return dialer, u.String(), headers, nil
 }
 
-// dialTLS is the handshake gorilla v1.5.3 performs itself (client.go,
+// dialTLS is the handshake gorilla performs itself (client.go,
 // tls_handshake.go): same configuration, same session cache, same
 // ClientHello.
 func dialTLS(cfg *tls.Config) func(context.Context, string, string) (net.Conn, error) {
