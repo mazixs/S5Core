@@ -7,10 +7,10 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"net/url"
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/mazixs/S5Core/internal/redactedurl"
 	"github.com/mazixs/S5Core/internal/utls"
 	utlslib "github.com/refraction-networking/utls"
 )
@@ -22,7 +22,7 @@ type DialOpts struct {
 	// Host overrides the Host header (optional, for domain fronting).
 	Host string
 	// ServerName is the name sent in SNI and verified against the
-	// certificate. Empty falls back to Host and then to the host in URL.
+	// certificate. Empty falls back to the hostname in Host and then in URL.
 	//
 	// Host used to decide the SNI on its own, which made one setting do two
 	// unrelated things: a deployment that set Host to front a CDN silently
@@ -183,9 +183,9 @@ func dialError(err error, resp *http.Response) error {
 // NetDialTLSContext, with the same configuration and the same checks, so
 // that the dial hook sees where the plaintext upgrade request ends.
 func newGorillaDialer(opts DialOpts, ownTLS bool) (*websocket.Dialer, string, http.Header, error) {
-	u, err := url.Parse(opts.URL)
+	u, err := redactedurl.Parse(opts.URL)
 	if err != nil {
-		return nil, "", nil, fmt.Errorf("ws dial: invalid url: %w", err)
+		return nil, "", nil, fmt.Errorf("ws dial: %w", err)
 	}
 
 	dialer := &websocket.Dialer{
@@ -207,8 +207,12 @@ func newGorillaDialer(opts DialOpts, ownTLS bool) (*websocket.Dialer, string, ht
 	}
 
 	serverName := opts.ServerName
-	if serverName == "" {
+	if serverName == "" && opts.Host != "" {
 		serverName = opts.Host
+		// HTTP Host can include a port. TLS verifies just the hostname.
+		if host, _, err := net.SplitHostPort(opts.Host); err == nil && host != "" {
+			serverName = host
+		}
 	}
 	if serverName == "" {
 		serverName = u.Hostname()

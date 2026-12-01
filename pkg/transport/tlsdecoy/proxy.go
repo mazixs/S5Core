@@ -1,6 +1,7 @@
 package tlsdecoy
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -9,6 +10,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/mazixs/S5Core/internal/redactedurl"
 )
 
 // Plan task Ф5-6. A static page is a poor cover story. It has one path, one
@@ -45,17 +48,17 @@ func ValidateUpstream(raw string) (*url.URL, error) {
 	if raw == "" {
 		return nil, nil
 	}
-	target, err := url.Parse(raw)
+	target, err := redactedurl.Parse(raw)
 	if err != nil {
-		return nil, fmt.Errorf("tlsdecoy: decoy upstream %q is not a URL: %w", raw, err)
+		return nil, fmt.Errorf("tlsdecoy: decoy upstream: %w", err)
 	}
 	switch {
 	case target.Scheme != "http" && target.Scheme != "https":
-		return nil, fmt.Errorf("tlsdecoy: decoy upstream %q must be http:// or https://", raw)
+		return nil, errors.New("tlsdecoy: decoy upstream must be http:// or https://")
 	case target.Host == "":
-		return nil, fmt.Errorf("tlsdecoy: decoy upstream %q has no host", raw)
+		return nil, errors.New("tlsdecoy: decoy upstream has no host")
 	case target.RawQuery != "" || target.Fragment != "":
-		return nil, fmt.Errorf("tlsdecoy: decoy upstream %q must not carry a query or a fragment", raw)
+		return nil, errors.New("tlsdecoy: decoy upstream must not carry a query or a fragment")
 	}
 	return target, nil
 }
@@ -88,12 +91,12 @@ func newDecoyProxy(target *url.URL, logger *slog.Logger) *httputil.ReverseProxy 
 			hideUpstream(resp, target)
 			return nil
 		},
-		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
 			// The upstream is not reachable. A real host behind a proxy
 			// answers this with a gateway error, so that is what goes out;
 			// the operator hears about it in the log, the probe does not.
 			logger.Warn("Decoy upstream is unreachable",
-				"upstream", target.Host, "path", r.URL.Path, "error", err)
+				"upstream", target.Host, "error", err)
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.WriteHeader(http.StatusBadGateway)
 			_, _ = w.Write([]byte(badGatewayHTML))

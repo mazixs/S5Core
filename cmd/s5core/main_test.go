@@ -8,6 +8,8 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -65,6 +67,7 @@ func TestServerFromEnv_WSSEndToEnd(t *testing.T) {
 	t.Setenv("OBFS_PSK", envTestPSK)
 	t.Setenv("OBFS_MAX_PADDING", "32")
 	t.Setenv("WS_ENABLED", "true")
+	t.Setenv("WS_PATH", "/private-websocket-endpoint")
 	t.Setenv("WS_ADDR", "127.0.0.1:0")
 	t.Setenv("WS_CERT_FILE", certFile)
 	t.Setenv("WS_KEY_FILE", keyFile)
@@ -83,7 +86,12 @@ func TestServerFromEnv_WSSEndToEnd(t *testing.T) {
 		t.Fatalf("InitTelemetry: %v", err)
 	}
 
-	srv, err := setupServer(cfg, telemetry, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	logFile, err := os.CreateTemp(t.TempDir(), "server-log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = logFile.Close() })
+	srv, err := setupServer(cfg, telemetry, slog.New(slog.NewTextHandler(logFile, nil)))
 	if err != nil {
 		t.Fatalf("setupServer: %v", err)
 	}
@@ -139,6 +147,13 @@ func TestServerFromEnv_WSSEndToEnd(t *testing.T) {
 	}
 
 	assertTransportsVisible(t, reader)
+	logs, err := os.ReadFile(logFile.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(logs), "Active transports") || strings.Contains(string(logs), cfg.WSPath) {
+		t.Fatal("startup log must report the active transports without the WSS path")
+	}
 }
 
 // assertTransportsVisible checks the other half of the task: from the metrics

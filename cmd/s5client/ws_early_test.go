@@ -209,6 +209,17 @@ func TestEarlyDataIsTrustedForTenMinutes(t *testing.T) {
 	}
 }
 
+func TestEarlyDataLogDoesNotRevealTheEndpoint(t *testing.T) {
+	cfg := clientParams{Transport: "ws", WSUrl: "wss://fixture.invalid/private-path?token=private-query"}
+	freshEarlyData(t, cfg)
+	logs := captureLogs(t)
+	adviceFor(cfg)(obfs.AdviceDetails{Capabilities: obfs.CapWSEarlyData})
+	got := logs.String()
+	if !strings.Contains(got, "accepts early data") || strings.Contains(got, "private-") {
+		t.Fatalf("unexpected capability log: %s", got)
+	}
+}
+
 func TestTheCapabilityIsKeptOutOfTheAdvicePolicy(t *testing.T) {
 	cp := clientParams{Transport: "ws", WSUrl: "wss://node.invalid/ws"}
 	freshEarlyData(t, cp)
