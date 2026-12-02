@@ -1,14 +1,50 @@
 package main
 
 import (
+	"errors"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 )
+
+type finWritingPipe struct {
+	net.Conn
+	result chan error
+}
+
+func (c finWritingPipe) CloseWrite() error {
+	_, err := c.Write([]byte{1})
+	c.result <- err
+	return err
+}
+
+func TestUDPApplicationEOFBoundsTheFinalWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		result := make(chan error, 1)
+		app, server, done := pipeAssociation(t, false, func(c net.Conn) net.Conn {
+			return finWritingPipe{Conn: c, result: result}
+		})
+		written := serverWrites(server, udpTunnelReply)
+		readAppReply(t, app)
+		<-written
+		// The peer keeps the connection open but never reads the FIN.
+		_ = app.Close()
+		waitHandler(t, done)
+		select {
+		case err := <-result:
+			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("final write returned %v, want a timeout", err)
+			}
+		default:
+			t.Fatal("returned without attempting the final write")
+		}
+	})
+}
 
 // "UDP Tunnel established" and "UDP Tunnel closed" are each written from one
 // place in associateUDP, by the goroutine that runs the handler, so the second

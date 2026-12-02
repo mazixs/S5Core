@@ -318,7 +318,7 @@ func validateTelemetry(t *Telemetry) error {
 			continue
 		}
 		switch field.Name {
-		case "TCPStreamBytesIn", "TCPStreamBytesOut", "ObfsIdleCloses",
+		case "TCPStreamBytesIn", "TCPStreamBytesOut", "ObfsIdleCloses", "TLSHandshakeFailures",
 			"NativeUDPQueueDrops", "UDPDrops", "UDPRelayDatagrams", "NativeUDPLost", "NativeUDPLate", "TCPFastOpenPassive":
 			continue
 		}

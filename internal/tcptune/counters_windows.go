@@ -2,6 +2,8 @@ package tcptune
 
 import (
 	"encoding/binary"
+	"errors"
+	"net"
 	"syscall"
 	"time"
 	"unsafe"
@@ -18,21 +20,46 @@ const (
 
 type tcpInfoV0 [tcpInfoV0Len]byte
 
-// countersOf asks for TCP_INFO_v0. Only the sampler of the latency
-// recorder asks, twice a second, so the buffer may go to the heap.
-func countersOf(sc syscall.Conn) (Counters, error) {
-	var b tcpInfoV0
+func (b *tcpInfoV0) read(sc syscall.Conn) error {
 	var version, n uint32
 	err := control(sc, func(fd uintptr) error {
 		return windows.WSAIoctl(windows.Handle(fd), sioTCPInfo, (*byte)(unsafe.Pointer(&version)), 4, &b[0], tcpInfoV0Len, &n, nil, 0)
 	})
 	if err != nil {
-		return Counters{}, err
+		return err
 	}
 	if n != tcpInfoV0Len {
-		return Counters{}, errShortInfo
+		return errShortInfo
+	}
+	return nil
+}
+
+func countersOf(sc syscall.Conn) (Counters, error) {
+	var b tcpInfoV0
+	if err := b.read(sc); err != nil {
+		return Counters{}, err
 	}
 	return decodeTCPInfoV0(&b), nil
+}
+
+// PeerClosed reports whether a previously established Windows socket has
+// started closing. A FIN can follow unread TLS records on a spare connection.
+// Querying its TCP state leaves those records intact.
+func PeerClosed(c net.Conn) bool {
+	sc, err := Socket(c)
+	if err != nil {
+		return false
+	}
+	var b tcpInfoV0
+	if err := b.read(sc); err != nil {
+		return errors.Is(err, net.ErrClosed) || errors.Is(err, windows.WSAENOTCONN) || errors.Is(err, windows.WSAECONNRESET)
+	}
+	// TCP_INFO_v0 starts with a TCPSTATE (mstcpip.h), distinct from the MIB
+	// and Linux state numbers. Ignore unrecognized values.
+	// https://learn.microsoft.com/en-us/windows/win32/api/mstcpip/ne-mstcpip-tcpstate
+	const closed, finWait1, timeWait = 0, 5, 10
+	state := binary.LittleEndian.Uint32(b[:])
+	return state == closed || (state >= finWait1 && state <= timeWait)
 }
 
 // decodeTCPInfoV0 maps TCP_INFO_v0 onto the fields that mean the same as on

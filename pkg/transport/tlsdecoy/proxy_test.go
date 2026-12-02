@@ -1,8 +1,11 @@
 package tlsdecoy
 
 import (
+	"bytes"
 	"crypto/tls"
+	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -335,5 +338,28 @@ func TestAnUpstreamThatCannotBeUsedIsRefusedAtStartup(t *testing.T) {
 		if _, err := ValidateUpstream(raw); err != nil {
 			t.Errorf("upstream %q was refused: %v", raw, err)
 		}
+	}
+}
+
+func TestEndpointDiagnosticsKeepPrivatePathsOut(t *testing.T) {
+	if err := ValidatePath("/private-path?q=1"); err == nil || strings.Contains(err.Error(), "private-path") {
+		t.Fatalf("path diagnostic: %v", err)
+	}
+	for _, endpoint := range []string{"https://fixture.invalid/private-path?private-query", "https://fixture.invalid/private-path/%zz"} {
+		if _, err := ValidateUpstream(endpoint); err == nil || strings.Contains(err.Error(), "private-") {
+			t.Fatalf("upstream diagnostic: %v", err)
+		}
+	}
+	req := httptest.NewRequest(http.MethodGet, "/private-visit?private-query", nil)
+	rec := httptest.NewRecorder()
+	up := ws.NewUpgrader(ws.UpgraderOpts{Path: "/private-tunnel"})
+	if _, err := up.Upgrade(rec, req); err == nil || strings.Contains(err.Error(), "private-") {
+		t.Fatalf("upgrade diagnostic: %v", err)
+	}
+	var logs bytes.Buffer
+	proxy := newDecoyProxy(&url.URL{Scheme: "https", Host: "fixture.invalid"}, slog.New(slog.NewTextHandler(&logs, nil)))
+	proxy.ErrorHandler(rec, req, errors.New("connection refused"))
+	if rec.Code != http.StatusBadGateway || !strings.Contains(logs.String(), "connection refused") || strings.Contains(logs.String(), "private-") {
+		t.Fatalf("unexpected HTTP %d with log %s", rec.Code, logs.String())
 	}
 }

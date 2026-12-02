@@ -16,6 +16,8 @@ func TestWireConfigRefusesMalformedAndUnsafeSettings(t *testing.T) {
 		{"MTU overflow", clientParams{MTU: obfs.MaxMTU + 1}},
 		{"negative MTU", clientParams{MTU: -1}},
 		{"pin", clientParams{WSPins: []string{"not-hex"}}},
+		{"empty pin among valid pins", clientParams{WSPins: []string{strings.Repeat("01", 32), " "}}},
+		{"pin without digits", clientParams{WSPins: []string{"::"}}},
 		{"cleartext pin", clientParams{WSUrl: "ws://example.invalid/ws", WSPins: []string{strings.Repeat("01", 32)}}},
 		{"broken URL", clientParams{WSUrl: "wss://secret:private@["}},
 		{"URL credentials", clientParams{WSUrl: "wss://secret:private@example.invalid/ws"}},
@@ -36,6 +38,13 @@ func TestWireConfigRefusesMalformedAndUnsafeSettings(t *testing.T) {
 	}
 	if err := validateClientWireConfig(clientParams{MTU: obfs.MaxMTU, WSUrl: "wss://example.invalid/ws", WSPins: []string{strings.Repeat("01", 32)}, ProxyUser: strings.Repeat("u", 255), ProxyPass: strings.Repeat("p", 255), UDPRouteCandidates: maxRouteCandidates}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestWireConfigAcceptsColonSeparatedPins(t *testing.T) {
+	pins := []string{strings.Repeat("AB:", 31) + "AB", strings.Repeat("cd", 32)}
+	if err := validateClientWireConfig(clientParams{WSUrl: "wss://example.invalid/ws", WSPins: pins}); err != nil {
+		t.Fatalf("valid pin rotation list: %v", err)
 	}
 }
 

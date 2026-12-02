@@ -494,7 +494,7 @@ func TestAFailedDialEndsTheAssociation(t *testing.T) {
 		t.Fatalf("the association's UDP port is still taken: %v", err)
 	}
 	_ = freed.Close()
-	if logged(logs, `msg="Tunnel setup failed"`, "phase=dial") != 1 {
+	if logged(logs, `msg="Tunnel setup failed"`, "phase=dial") != 1 || logged(logs, "dial_stage=") != 0 {
 		t.Fatalf("the failure was logged as:\n%s", logs)
 	}
 	noGoroutineOf(t, "main.associateUDP")

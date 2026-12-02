@@ -170,6 +170,23 @@ func TestWhoEndedARelay(t *testing.T) {
 	}
 }
 
+func TestRefusedPlainTCPDialIsReportedAsTCP(t *testing.T) {
+	logs := captureLogs(t)
+	cfg := testClientParams()
+	// A connected local application's port stays allocated without listening.
+	app, _ := tcpPair(t)
+	cfg.ServerAddr = app.LocalAddr().String()
+	c, used, err := dialAttempt(cfg, connectRequest())
+	if err == nil {
+		c.Close()
+		t.Fatal("dial unexpectedly succeeded")
+	}
+	logTunnelFailure(err, "example.com:443", used)
+	if logged(logs, "Tunnel setup failed", "phase=dial", "dial_stage=tcp_connect", "dial_reason=refused") != 1 {
+		t.Fatalf("unexpected dial diagnostics:\n%s", logs)
+	}
+}
+
 // relayCopy tells a failed read from a failed write.
 func TestARelayDirectionSaysWhichSideFailed(t *testing.T) {
 	broken := errors.New("broken")
