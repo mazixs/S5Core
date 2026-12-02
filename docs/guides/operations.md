@@ -213,6 +213,22 @@ Per-account traffic accounting is separate from telemetry. Its batching threshol
 
 ---
 
+### Tunnel setup failures on the client
+
+In a failed SOCKS tunnel setup, `s5client` records the outer connection step in `dial_stage` when it can identify it. Use this alongside the existing `phase`. For example, `dial_stage=tls_handshake` with `dial_reason=timeout` means the client established TCP and its TLS handshake timed out. The same timeout at `ws_upgrade` on WSS means TLS finished and the WebSocket upgrade did not complete.
+
+| `dial_stage` | What the client observed |
+| --- | --- |
+| `dns` | A name lookup failed. |
+| `tcp_connect` | The dial failed before the client obtained a connected socket. |
+| `tls_handshake` | The TCP socket connected and the TLS handshake failed. |
+| `tls_verify` | The TLS peer failed a recognized certificate or key-pin check. |
+| `ws_upgrade` | The WebSocket opening exchange failed. A plain WS connection skips TLS. |
+
+For the direct TCP transport the client can also identify an explicit socket dial or DNS failure. Deferred Fast Open and later tunnel errors keep their existing phase when the dial stage is uncertain. The reason is `timeout`, `refused`, `canceled`, or `other`. The value `refused` records a connection-refused socket error.
+
+A timeout can result from packet loss in either direction, a slow or unavailable peer, or filtering. To narrow it down, compare the client event with observations at the VPS at the same time. A successful WSS upgrade still leaves application data delivery and the separate native UDP path to verify.
+
 ## Latency diagnostics
 
 The latency recorder is a black box for latency that comes and goes. While it is on, it keeps the last two minutes of measurements in memory: of the outer sockets, of the other side of their CONNECT relays, of the queue in front of the socket of a native UDP association and, on the client, of the setup of each CONNECT and of the native UDP path beside an association. When a spike starts, a native UDP path is lost or the operator asks, it saves those two minutes and the 90 seconds after to disk as an incident. It is off unless `S5_DIAGNOSTICS_DIR` is set, and it works the same in `s5core` and `s5client`. Off, each place that could record costs one atomic load: an accepted connection of the server, a tunnel of the client, a CONNECT relay and a native UDP association on both ends, and on the client also an accepted CONNECT and the native path of an association; an answered probe of a native path costs one check of a pointer. On, it also reads the clock twice on every read and write of a recorded socket, and the writer of a recorded queue updates three atomics per frame without reading the clock again.

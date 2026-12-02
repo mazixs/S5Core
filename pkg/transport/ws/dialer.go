@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -150,16 +151,17 @@ func DialContext(ctx context.Context, opts DialOpts) (*Conn, error) {
 	} else {
 		dialer.NetDialContext = wrapDial(dialer.NetDialContext)
 	}
-	wsConn, resp, err := dialer.DialContext(ctx, target, headers)
+	var progress dialProgress
+	traceCtx := progress.trace(ctx, strings.HasPrefix(target, "wss:"), dialer.NetDialTLSContext != nil)
+	wsConn, resp, err := dialer.DialContext(traceCtx, target, headers)
 	if stopCancel != nil && !stopCancel() {
 		<-canceled
 	}
-	if ctx.Err() != nil {
-		if wsConn != nil {
-			_ = wsConn.Close()
-		}
-		err = ctx.Err()
+	ctxErr := ctx.Err()
+	if ctxErr != nil && wsConn != nil {
+		_ = wsConn.Close()
 	}
+	err = progress.failure(err, ctxErr)
 	if resp != nil && resp.Body != nil {
 		// Тело ответа на апгрейд не читается ни в одной ветке; без закрытия
 		// соединение с неудачным рукопожатием остается в пуле keep-alive.
@@ -256,26 +258,30 @@ func newGorillaDialer(opts DialOpts, ownTLS bool) (*websocket.Dialer, string, ht
 		if opts.RootCAs != nil {
 			tlsCfg.RootCAs = opts.RootCAs
 		}
-		if pinCheck != nil {
-			if tlsCfg.InsecureSkipVerify {
-				return nil, "", nil, fmt.Errorf("ws dial: TLS pins require certificate verification. Set RootCAs for a private CA")
+		// A caller-supplied verification callback can reject with any error,
+		// including one without an x509 type.
+		if verify := tlsCfg.VerifyPeerCertificate; verify != nil {
+			tlsCfg.VerifyPeerCertificate = func(rawCerts [][]byte, chains [][]*x509.Certificate) error {
+				return verificationFailure(verify(rawCerts, chains))
 			}
-			// On VerifyConnection, so that a connection resumed from a
-			// session ticket is pinned like any other (see NewPinChecker),
-			// and chained onto whatever the caller already set rather than
-			// over it: this is the caller's own tls.Config, and silently
-			// dropping a check it installed would be a worse surprise than
-			// the one being fixed.
-			if prev := tlsCfg.VerifyConnection; prev != nil {
-				tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
-					if err := prev(cs); err != nil {
-						return err
-					}
+		}
+		if pinCheck != nil && tlsCfg.InsecureSkipVerify {
+			return nil, "", nil, fmt.Errorf("ws dial: TLS pins require certificate verification. Set RootCAs for a private CA")
+		}
+		// VerifyConnection also runs on resumed sessions. Honor the caller's
+		// policy before checking our pin.
+		if verify := tlsCfg.VerifyConnection; verify != nil {
+			tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
+				if err := verify(cs); err != nil {
+					return verificationFailure(err)
+				}
+				if pinCheck != nil {
 					return pinCheck(cs)
 				}
-			} else {
-				tlsCfg.VerifyConnection = pinCheck
+				return nil
 			}
+		} else {
+			tlsCfg.VerifyConnection = pinCheck
 		}
 		if ownTLS && u.Scheme == "wss" {
 			dialer.NetDialTLSContext = dialTLS(tlsCfg)
@@ -298,12 +304,12 @@ func dialTLS(cfg *tls.Config) func(context.Context, string, string) (net.Conn, e
 		tc := tls.Client(raw, cfg.Clone())
 		if err := tc.HandshakeContext(ctx); err != nil {
 			_ = raw.Close()
-			return nil, err
+			return nil, &stageError{stageTLS, err}
 		}
 		if !cfg.InsecureSkipVerify {
 			if err := tc.VerifyHostname(cfg.ServerName); err != nil {
 				_ = tc.Close()
-				return nil, err
+				return nil, &stageError{stageVerify, err}
 			}
 		}
 		return tc, nil

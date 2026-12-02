@@ -56,6 +56,7 @@ func TestInvalidEndpointDoesNotAppearInDialErrors(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "invalid URL") || strings.Contains(err.Error(), "private-") {
 			t.Fatalf("unexpected URL diagnostic: %v", err)
 		}
+		requireDialStage(t, err, "")
 		if _, ok := errors.AsType[*url.Error](err); !ok {
 			t.Fatalf("missing URL parse cause: %v", err)
 		}

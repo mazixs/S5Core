@@ -56,6 +56,12 @@ type Options struct {
 	SessionCache utls.ClientSessionCache
 }
 
+// HandshakeError reports a TLS failure after the TCP dial returned a socket.
+type HandshakeError struct{ Err error }
+
+func (e *HandshakeError) Error() string { return "utls handshake: " + e.Err.Error() }
+func (e *HandshakeError) Unwrap() error { return e.Err }
+
 // DialContext dials TCP and performs a uTLS handshake using the specified
 // browser fingerprint. The returned net.Conn is a *utls.UConn and satisfies
 // the standard net.Conn interface.
@@ -105,7 +111,7 @@ func DialContext(ctx context.Context, network, addr string, opts Options) (net.C
 	uconn := utls.UClient(tcpConn, config, clientHelloID)
 	if err := uconn.HandshakeContext(ctx); err != nil {
 		_ = tcpConn.Close()
-		return nil, fmt.Errorf("utls handshake: %w", err)
+		return nil, &HandshakeError{Err: err}
 	}
 
 	return uconn, nil
