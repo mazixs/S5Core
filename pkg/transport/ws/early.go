@@ -312,10 +312,13 @@ func (*upgradeReadTimeout) Temporary() bool { return true }
 var waitingForUpgradeTimeout = &upgradeReadTimeout{&stageError{stageUpgrade, os.ErrDeadlineExceeded}}
 
 func (e *EarlyConn) upgradeReadDeadline() error {
-	if _, _, settled := e.settled(); settled {
-		return os.ErrDeadlineExceeded
+	_, err, settled := e.settled()
+	if !settled || DialFailureStage(err) == "ws_upgrade" {
+		// The deadline can win the select just as a failed Upgrade settles.
+		// Keep the timeout semantics and the evidence about its stage.
+		return waitingForUpgradeTimeout
 	}
-	return waitingForUpgradeTimeout
+	return os.ErrDeadlineExceeded
 }
 
 func (e *EarlyConn) Read(b []byte) (int, error) {

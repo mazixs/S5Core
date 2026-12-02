@@ -690,3 +690,31 @@ func TestDialFramesCarriesFramesAfterTheAnswer(t *testing.T) {
 		t.Fatal("the echo differs from what was sent")
 	}
 }
+
+func TestReadDeadlineRacingTheUpgradeResult(t *testing.T) {
+	// Read has already selected its deadline. The upgrade goroutine can publish
+	// a result before Read inspects the stage of that timeout.
+	for _, tc := range []struct {
+		name  string
+		err   error
+		stage string
+	}{
+		{"accepted", nil, ""},
+		{"upgrade timed out", &UpgradeError{Err: context.DeadlineExceeded}, "ws_upgrade"},
+		{"upgrade refused", &UpgradeError{Status: http.StatusForbidden, Err: websocket.ErrBadHandshake}, "ws_upgrade"},
+		{"closed locally", net.ErrClosed, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := &EarlyConn{ready: make(chan struct{}), err: tc.err}
+			close(e.ready)
+			got := e.upgradeReadDeadline()
+			if !errors.Is(got, os.ErrDeadlineExceeded) {
+				t.Fatalf("read deadline changed to %v", got)
+			}
+			if _, refused := errors.AsType[*UpgradeError](got); refused {
+				t.Fatalf("a read timeout exposed a retryable HTTP response: %v", got)
+			}
+			requireDialStage(t, got, tc.stage)
+		})
+	}
+}
