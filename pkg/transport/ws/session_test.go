@@ -124,6 +124,7 @@ func TestUTLSResumedSessionStillChecksPin(t *testing.T) {
 	if c != nil {
 		_ = c.Close()
 	}
+	requireDialStage(t, e, "tls_verify")
 	if !errors.Is(e, utls.ErrPinMismatch) {
 		t.Fatalf("resumed pin check: %v", e)
 	}

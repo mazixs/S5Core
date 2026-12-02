@@ -269,6 +269,7 @@ func TestARefusedEarlyUpgradeIsAnUpgradeError(t *testing.T) {
 	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
 	_, err = c.Read(make([]byte, 1))
 	var ue *UpgradeError
+	requireDialStage(t, err, "ws_upgrade")
 	if !errors.As(err, &ue) || ue.Status != http.StatusNotFound {
 		t.Fatalf("got %v, want an UpgradeError with status 404", err)
 	}
@@ -346,8 +347,10 @@ func TestAReadBeforeTheAnswerKeepsItsDeadline(t *testing.T) {
 	_ = c.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
 	select {
 	case err := <-done:
-		if !errors.Is(err, os.ErrDeadlineExceeded) {
-			t.Fatalf("got %v, want a deadline error", err)
+		requireDialStage(t, err, "ws_upgrade")
+		networkErr, ok := err.(net.Error) //nolint:errorlint // net.Conn.Read returns the timeout as a net.Error directly.
+		if !ok || !networkErr.Timeout() || !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("got %v, want a net.Conn deadline error", err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("a moved deadline did not end the waiting read")
