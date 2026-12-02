@@ -260,7 +260,10 @@ func (p *ingressPool) probeIfAllowed(ctx context.Context, cfg clientParams) (err
 	p.mu.Lock()
 	paused := time.Now().Before(p.authRetryAfter)
 	p.mu.Unlock()
-	if paused || ctx.Err() != nil {
+	if err := ctx.Err(); err != nil {
+		return err, true
+	}
+	if paused {
 		return nil, true
 	}
 	err = p.probe(ctx, cfg)

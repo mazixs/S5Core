@@ -59,8 +59,8 @@ func TestIngressRetryBoundsProbeWithUnlimitedHandshake(t *testing.T) {
 			return original
 		}
 		_, used, err := pool.retryDial(cfg, connectRequest(), original, before)
-		if err != original || used.ingressIndex != 0 || probes != 1 || time.Since(before) != ingressRetryBudget {
-			t.Fatalf("unlimited handshake retry: changed error = %t, addr = %d, probes = %d, elapsed = %v", err != original, used.ingressIndex, probes, time.Since(before))
+		if kept := errors.Is(err, original); !kept || used.ingressIndex != 0 || probes != 1 || time.Since(before) != ingressRetryBudget {
+			t.Fatalf("unlimited handshake retry: original error = %t, addr = %d, probes = %d, elapsed = %v", kept, used.ingressIndex, probes, time.Since(before))
 		}
 	})
 }
@@ -86,8 +86,8 @@ func TestIngressRetryCanLeaveSharedCheck(t *testing.T) {
 		synctest.Wait()
 		before := time.Now()
 		_, used, err := pool.retryDial(cfg, connectRequest(), original, before)
-		if err != original || used.ingressIndex != 0 || time.Since(before) != cfg.HandshakeTimeout {
-			t.Fatalf("waiting caller: changed error = %t, addr = %d, elapsed = %v", err != original, used.ingressIndex, time.Since(before))
+		if kept := errors.Is(err, original); !kept || used.ingressIndex != 0 || time.Since(before) != cfg.HandshakeTimeout {
+			t.Fatalf("waiting caller: original error = %t, addr = %d, elapsed = %v", kept, used.ingressIndex, time.Since(before))
 		}
 		close(proceed)
 		<-done
@@ -116,8 +116,8 @@ func TestIngressRetrySkipsAssociationThatLeftDuringCheck(t *testing.T) {
 		return nil, net.ErrClosed
 	}
 	_, used, err := pool.retryDial(cfg, connectRequest(), original, time.Now())
-	if err != original || used.ingressIndex != 0 || pool.apply(cfg).ingressIndex != 1 {
-		t.Fatalf("changed error = %t, application addr = %d, confirmed addr = %d", err != original, used.ingressIndex, pool.apply(cfg).ingressIndex)
+	if kept := errors.Is(err, original); !kept || used.ingressIndex != 0 || pool.apply(cfg).ingressIndex != 1 {
+		t.Fatalf("original error = %t, application addr = %d, confirmed addr = %d", kept, used.ingressIndex, pool.apply(cfg).ingressIndex)
 	}
 }
 
@@ -139,8 +139,8 @@ func TestIngressRetrySkipsExpiredOrPossiblyDeliveredRequests(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, used, err := pool.retryDial(cfg, connectRequest(), tc.failure, tc.start)
-			if err != tc.failure || used.ingressIndex != 0 {
-				t.Fatalf("changed error = %t, addr = %d", err != tc.failure, used.ingressIndex)
+			if kept := errors.Is(err, tc.failure); !kept || used.ingressIndex != 0 {
+				t.Fatalf("original error = %t, addr = %d", kept, used.ingressIndex)
 			}
 		})
 	}
