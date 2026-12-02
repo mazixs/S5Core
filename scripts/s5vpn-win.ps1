@@ -27,7 +27,7 @@ $Config = [ordered]@{
     TunName           = "wintun"
     TunIp             = "198.18.0.1"
     TunPrefixLength   = 15
-    DnsServers        = @("192.0.2.200", "1.0.0.1")
+    DnsServers        = @("1.1.1.1", "1.0.0.1")
     DisableIPv6       = $true
     RouteLanRanges    = $true
     AutoBuildS5Client = $true
@@ -139,12 +139,42 @@ function Resolve-ServerIPv4([string]$HostOrIp) {
         return $ip.IPAddressToString
     }
 
-    $addresses = [System.Net.Dns]::GetHostAddresses($HostOrIp) |
-        Where-Object { $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork }
-    if (-not $addresses -or $addresses.Count -eq 0) {
+    $ip = [System.Net.Dns]::GetHostAddresses($HostOrIp) |
+        Where-Object { $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork } |
+        Select-Object -First 1
+    if ($null -eq $ip) {
         throw "Failed to resolve an IPv4 address for server host '$HostOrIp'."
     }
-    return $addresses[0].IPAddressToString
+    return $ip.IPAddressToString
+}
+
+function Resolve-WssEndpoint([string]$Url, [string]$ServerHost, [string]$ServerIp) {
+    if (-not $Url) { return }
+    $uri = $null
+    if (-not [Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$uri) -or
+        $uri.Scheme -notin @('ws', 'wss') -or -not $uri.Host -or
+        $Url -match '[\\#\s]' -or $Url -notmatch '^wss?://(?<authority>[^/?#]+)(?<suffix>.*)$') {
+        throw 'WS_URL must be an absolute ws or wss endpoint without credentials or a fragment.'
+    }
+    $authority = $Matches['authority']
+    $suffix = $Matches['suffix']
+    if ($authority.Contains('@') -or $uri.Port -le 0) {
+        throw 'WS_URL has an invalid authority.'
+    }
+    if ($uri.Scheme -eq 'ws') { return }
+
+    $hostName = $uri.DnsSafeHost
+    $ip = if ($hostName -eq $ServerHost) { $ServerIp } else { Resolve-ServerIPv4 $hostName }
+    $environment = @{}
+    if ($hostName -ne $ip) {
+        # Preserve the raw path and query, including escaped and signed URLs.
+        $environment.WS_URL = 'wss://{0}:{1}{2}' -f $ip, $uri.Port, $suffix
+        if (-not $env:WS_HOST) {
+            $environment.WS_HOST = $authority
+            if (-not $env:SERVER_NAME) { $environment.SERVER_NAME = $hostName }
+        }
+    }
+    return [pscustomobject]@{ IP = $ip; Port = $uri.Port; Environment = $environment }
 }
 
 function Get-PrimaryRoute {
@@ -485,14 +515,13 @@ function Add-ManagedRoute {
     $existing = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix $DestinationPrefix -InterfaceIndex $InterfaceIndex -ErrorAction SilentlyContinue |
         Where-Object { $_.NextHop -eq $NextHop }
 
-    if (-not $existing) {
-        New-NetRoute -AddressFamily IPv4 `
-            -DestinationPrefix $DestinationPrefix `
-            -InterfaceIndex $InterfaceIndex `
-            -NextHop $NextHop `
-            -RouteMetric $RouteMetric `
-            -PolicyStore ActiveStore | Out-Null
-    }
+    if ($existing) { return }
+    New-NetRoute -AddressFamily IPv4 `
+        -DestinationPrefix $DestinationPrefix `
+        -InterfaceIndex $InterfaceIndex `
+        -NextHop $NextHop `
+        -RouteMetric $RouteMetric `
+        -PolicyStore ActiveStore | Out-Null
 
     $State.AddedRoutes.Add([pscustomobject]@{
         DestinationPrefix = $DestinationPrefix
@@ -614,6 +643,8 @@ function Start-S5Client {
         [Parameter(Mandatory = $true)]
         [string]$ServerIp,
 
+        $WssEndpoint,
+
         [Parameter(Mandatory = $true)]
         $State
     )
@@ -631,6 +662,11 @@ function Start-S5Client {
         PROXY_USER         = [string]$Config.ProxyUser
         PROXY_PASS         = [string]$Config.ProxyPass
         ROUTE_DOMAINS      = ""
+    }
+    if ($WssEndpoint) {
+        foreach ($key in $WssEndpoint.Environment.Keys) {
+            $envMap[$key] = $WssEndpoint.Environment[$key]
+        }
     }
 
     $proc = Start-ProcessWithEnvironment `
@@ -780,11 +816,13 @@ function Start-Tunnel {
 
     $primary = Get-PrimaryRoute
     $serverIp = Resolve-ServerIPv4 $Config.ServerHost
+    $wss = if ($env:TRANSPORT -ne 'obfs') { Resolve-WssEndpoint $env:WS_URL $Config.ServerHost $serverIp }
 
     $state = [pscustomobject]@{
         StartedAt            = Get-Date
         ServerIp             = $serverIp
         ServerPort           = $Config.ServerPort
+        WssEndpoint          = $(if ($wss) { '{0}:{1}' -f $wss.IP, $wss.Port })
         LocalProxyUri        = ("socks5://{0}" -f $Config.ClientListenAddr)
         PrimaryInterfaceAlias = $primary.InterfaceAlias
         PrimaryInterfaceIndex = $primary.InterfaceIndex
@@ -813,7 +851,7 @@ function Start-Tunnel {
         Write-Info "Default uplink: $($primary.InterfaceAlias) via $($primary.Gateway)"
         Write-Info "Server route pin: $serverIp`:$($Config.ServerPort)"
 
-        Start-S5Client -ServerIp $serverIp -State $state
+        Start-S5Client -ServerIp $serverIp -WssEndpoint $wss -State $state
         Write-Ok "s5client is running on $($Config.ClientListenAddr)"
 
         Start-Tun2Socks -PrimaryRoute $primary -State $state
@@ -825,6 +863,10 @@ function Start-Tunnel {
         Export-DefaultRoutes -State $state
 
         Add-ManagedRoute -State $state -DestinationPrefix "$serverIp/32" -InterfaceIndex $primary.InterfaceIndex -NextHop $primary.Gateway -RouteMetric 1
+        if ($wss -and $wss.IP -ne $serverIp) {
+            Add-ManagedRoute -State $state -DestinationPrefix "$($wss.IP)/32" -InterfaceIndex $primary.InterfaceIndex -NextHop $primary.Gateway -RouteMetric 1
+        }
+        Export-State $state
 
         if ($Config.RouteLanRanges) {
             Add-ManagedRoute -State $state -DestinationPrefix "10.0.0.0/8" -InterfaceIndex $primary.InterfaceIndex -NextHop $primary.Gateway -RouteMetric 5
@@ -840,8 +882,8 @@ function Start-Tunnel {
         Write-Ok "Full-tunnel mode is active."
         Write-Host ""
         Write-Host ("Server obfs endpoint : {0}:{1}" -f $serverIp, $Config.ServerPort)
+        if ($state.WssEndpoint) { Write-Host ("Server WSS endpoint  : {0}" -f $state.WssEndpoint) }
         Write-Host ("Local SOCKS endpoint : {0}" -f $Config.ClientListenAddr)
-        Write-Host ("Chain                : tun2socks -> {0} -> obfs -> {1}:{2}" -f $state.LocalProxyUri, $serverIp, $Config.ServerPort)
         Write-Host ("TUN adapter          : {0} ({1}/{2})" -f $Config.TunName, $Config.TunIp, $Config.TunPrefixLength)
         Write-Host ("Logs                 : {0}" -f $LogsRoot)
     } catch {
@@ -872,8 +914,11 @@ function Show-Status {
     if ($state) {
         Write-Host ("State file           : {0}" -f $StatePath)
         Write-Host ("Started at           : {0}" -f $state.StartedAt)
-        Write-Host ("Server pin           : {0}:{1}" -f $state.ServerIp, $state.ServerPort)
-        Write-Host ("Chain                : tun2socks -> {0} -> obfs -> {1}:{2}" -f (Format-Optional $state.LocalProxyUri), $state.ServerIp, $state.ServerPort)
+        Write-Host ("Server obfs endpoint : {0}:{1}" -f $state.ServerIp, $state.ServerPort)
+        if ($state.PSObject.Properties['WssEndpoint'] -and $state.WssEndpoint) {
+            Write-Host ("Server WSS endpoint  : {0}" -f $state.WssEndpoint)
+        }
+        Write-Host ("Local SOCKS endpoint : {0}" -f (Format-Optional $state.LocalProxyUri))
         Write-Host ("Uplink               : {0}" -f $state.PrimaryInterfaceAlias)
         Write-Host ("s5client PID         : {0}" -f (Format-Optional $state.S5ClientPid))
         Write-Host ("tun2socks PID        : {0}" -f (Format-Optional $state.Tun2SocksPid))
@@ -903,7 +948,7 @@ function Test-Tunnel {
         throw "Tunnel is not active."
     }
 
-    Write-Info ("Configured chain: tun2socks -> {0} -> obfs -> {1}:{2}" -f (Format-Optional $state.LocalProxyUri), $state.ServerIp, $state.ServerPort)
+    Write-Info ("Checking full tunnel via {0}" -f (Format-Optional $state.LocalProxyUri))
 
     Write-Info "External IPv4:"
     try {
@@ -913,7 +958,7 @@ function Test-Tunnel {
         Write-WarnMsg "Failed to fetch external IP: $($_.Exception.Message)"
     }
 
-    Write-Info "Route to 192.0.2.200:"
+    Write-Info "IPv4 split default route through the tunnel:"
     Get-NetRoute -AddressFamily IPv4 -DestinationPrefix "0.0.0.0/1" -ErrorAction SilentlyContinue |
         Where-Object { $_.InterfaceAlias -eq $Config.TunName } |
         Format-Table DestinationPrefix, NextHop, InterfaceAlias, InterfaceIndex, RouteMetric -AutoSize

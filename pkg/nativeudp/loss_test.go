@@ -317,6 +317,15 @@ func TestTheHubSumsTheLossOfItsSessionsWhileTheyMove(t *testing.T) {
 		sessions = append(sessions, registered)
 		c := dialHub(t, hub)
 		wires := sealRun(t, client, 2*window)
+		if _, err := c.Write(wires[0]); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case first := <-registered.Packets():
+			first.Release()
+		case <-time.After(3 * time.Second):
+			t.Fatal("hub did not receive the session's first datagram")
+		}
 		// Every fifth is lost, and every ninth comes after the next one.
 		order := span(0, len(wires)-1)
 		for i := 4; i+1 < len(order); i += 9 {
@@ -324,12 +333,15 @@ func TestTheHubSumsTheLossOfItsSessionsWhileTheyMove(t *testing.T) {
 		}
 		wg.Go(func() {
 			for i, counter := range order {
-				if counter%5 == 1 {
-					continue
-				}
-				_, _ = c.Write(wires[counter])
+				// Resync even when this particular datagram is deliberately lost.
 				if i == window {
 					hub.Resync(registered, uint64(i+lookAhead))
+				}
+				if counter != 0 && counter%5 != 1 {
+					if _, err := c.Write(wires[counter]); err != nil {
+						t.Error(err)
+						return
+					}
 				}
 			}
 		})
@@ -357,7 +369,6 @@ func TestTheHubSumsTheLossOfItsSessionsWhileTheyMove(t *testing.T) {
 		}
 	}()
 	wg.Wait()
-	time.Sleep(20 * time.Millisecond)
 	for _, s := range sessions {
 		hub.Remove(s)
 	}

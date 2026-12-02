@@ -10,9 +10,9 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
-	"uuid"
 
 	"github.com/mazixs/S5Core/internal/diagnostics"
+	"github.com/mazixs/S5Core/internal/diagnostics/diagnosticstest"
 	"github.com/mazixs/S5Core/pkg/obfs"
 )
 
@@ -60,24 +60,10 @@ type latencyEvent struct {
 	} `json:"data"`
 }
 
-// saveIncident has the recorder save what it holds - a marker, the tick that
-// takes it, the stop that finishes the incident - and reads its events.
+// saveIncident requests an incident and reads its events once the recorder commits it.
 func saveIncident(t *testing.T, dir string, stop func()) []latencyEvent {
 	t.Helper()
-	id := uuid.New().String()
-	if err := os.WriteFile(filepath.Join(dir, "trigger.json"), []byte(`{"incident_id":"`+id+`"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		if partial, _ := filepath.Glob(filepath.Join(dir, id+".events.jsonl.*.partial")); len(partial) > 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the recorder did not take the marker")
-		}
-	}
-	stop()
-	return readEvents(t, filepath.Join(dir, id+".events.jsonl"))
+	return readEvents(t, diagnosticstest.SaveIncident(t, dir, stop))
 }
 
 func readEvents(t *testing.T, path string) []latencyEvent {

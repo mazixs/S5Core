@@ -2,6 +2,7 @@ package ws
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -70,7 +71,7 @@ func NewUpgraderWithEarlyData(opts UpgraderOpts, earlyData bool) *Upgrader {
 // matches. Returns the upgraded Conn or an error.
 func (u *Upgrader) Upgrade(w http.ResponseWriter, r *http.Request) (*Conn, error) {
 	if r.URL.Path != u.opts.Path {
-		return nil, fmt.Errorf("ws upgrade: path %q does not match %q", r.URL.Path, u.opts.Path)
+		return nil, errors.New("ws upgrade: request path does not match the endpoint")
 	}
 	if u.earlyData {
 		if h, ok := w.(http.Hijacker); ok {

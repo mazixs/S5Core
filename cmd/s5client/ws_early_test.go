@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mazixs/S5Core/internal/socks5"
 	"github.com/mazixs/S5Core/internal/testcert"
 	"github.com/mazixs/S5Core/pkg/obfs"
 	"github.com/mazixs/S5Core/pkg/s5server"
@@ -206,6 +207,17 @@ func TestEarlyDataIsTrustedForTenMinutes(t *testing.T) {
 	earlyData.Store(key, time.Now().Add(-earlyDataFor-time.Second))
 	if earlyDataKnown(cp) {
 		t.Fatal("an announcement older than ten minutes was trusted")
+	}
+}
+
+func TestEarlyDataLogDoesNotRevealTheEndpoint(t *testing.T) {
+	cfg := clientParams{Transport: "ws", WSUrl: "wss://fixture.invalid/private-path?token=private-query"}
+	freshEarlyData(t, cfg)
+	logs := captureLogs(t)
+	adviceFor(cfg)(obfs.AdviceDetails{Capabilities: obfs.CapWSEarlyData})
+	got := logs.String()
+	if !strings.Contains(got, "accepts early data") || strings.Contains(got, "private-") {
+		t.Fatalf("unexpected capability log: %s", got)
 	}
 }
 
@@ -507,6 +519,7 @@ func TestAFrontThatLosesEarlyFramesIsForgotten(t *testing.T) {
 // as it did before early data, whichever of the greeting's read deadline and
 // the dial budget comes first: the two are equal here.
 func TestAnEarlyUpgradeWithoutAnAnswerIsADialTimeout(t *testing.T) {
+	logs := captureLogs(t)
 	stop := make(chan struct{})
 	var seen atomic.Int32
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
@@ -539,5 +552,43 @@ func TestAnEarlyUpgradeWithoutAnAnswerIsADialTimeout(t *testing.T) {
 	}
 	if n := seen.Load(); n != 1 {
 		t.Fatalf("the front saw %d upgrades: a timeout is not dialled again", n)
+	}
+	logTunnelFailure(err, "example.com:443", cp)
+	if logged(logs, "Tunnel setup timed out", "phase=dial", "dial_stage=ws_upgrade", "dial_reason=timeout") != 1 {
+		t.Fatalf("missing upgrade timeout in the client log:\n%s", logs)
+	}
+}
+
+func TestSOCKSRequestsLogTheFailedWSSStageOnce(t *testing.T) {
+	srv := httptest.NewTLSServer(http.NotFoundHandler())
+	t.Cleanup(srv.Close)
+	for _, tc := range []struct {
+		name       string
+		command    byte
+		optimistic bool
+	}{
+		{"CONNECT", socks5.ConnectCommand, false},
+		{"optimistic CONNECT", socks5.ConnectCommand, true},
+		{"UDP ASSOCIATE", socks5.AssociateCommand, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLogs(t)
+			cfg := testClientParams()
+			cfg.OptimisticConnect = tc.optimistic
+			cfg.WSUrl = "wss://" + srv.Listener.Addr().String() + "/private-fixture?token=private-fixture"
+			cfg.rootCAs = x509.NewCertPool() // Reject the test server's certificate.
+
+			app, local := tcpPair(t)
+			req := connectTo(t, "127.0.0.1:9")
+			req[1] = tc.command
+			if _, err := app.Write(append([]byte{socks5Ver, 1, socks5NoAuth}, req...)); err != nil {
+				t.Fatal(err)
+			}
+			handleClient(local, cfg, nil)
+			if logged(logs, "Tunnel setup failed", "phase=dial", "dial_stage=tls_verify", "dial_reason=other") != 1 ||
+				logged(logs, "dial_stage=") != 1 || strings.Contains(logs.String(), "private-fixture") {
+				t.Fatalf("unexpected setup diagnostics:\n%s", logs)
+			}
+		})
 	}
 }
