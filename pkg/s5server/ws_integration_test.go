@@ -8,6 +8,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"testing"
@@ -16,7 +18,73 @@ import (
 	"github.com/mazixs/S5Core/internal/testcert"
 	"github.com/mazixs/S5Core/pkg/obfs"
 	"github.com/mazixs/S5Core/pkg/transport/ws"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 )
+
+func TestOuterTLSFailuresAtInfo(t *testing.T) {
+	if tlsHandshakeFailureHook(nil) != nil || tlsHandshakeFailureHook(&Telemetry{}) != nil {
+		t.Fatal("configured a failure hook without a metric")
+	}
+	certFile, keyFile, err := testcert.Generate(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := sdkmetric.NewManualReader()
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
+	telemetry, err := InitTelemetry(provider)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := startServer(t, Config{
+		Port: anyPort, ListenIP: "127.0.0.1", WSEnabled: true, WSAddr: "127.0.0.1:0",
+		WSCertFile: certFile, WSKeyFile: keyFile, WSPath: "/ws", ObfsPSK: testPSK,
+		Telemetry: telemetry, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	addr := waitForWSAddr(t, srv)
+	client := decoyClient()
+	defer client.CloseIdleConnections()
+	resp, err := client.Get("https://" + addr + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("ordinary HTTPS request returned %s", resp.Status)
+	}
+	conn, err := ws.Dial(ws.DialOpts{
+		URL: "wss://" + addr + "/ws", TLSConfig: client.Transport.(*http.Transport).TLSClientConfig,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	const metricName = "s5core_tls_handshake_failures_total"
+	if series := endedSeries(t, reader, metricName); !maps.Equal(series, map[string]int64{"": 0}) {
+		t.Fatalf("after successful TLS: got %v, want one unlabeled zero", series)
+	}
+
+	// A peer may close its sending side before the handshake. Reading until
+	// the server closes synchronizes with its failure report.
+	raw, err := net.DialTimeout("tcp", addr, 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	_ = raw.SetDeadline(time.Now().Add(3 * time.Second))
+	if err := raw.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.Copy(io.Discard, raw); err != nil {
+		t.Fatal(err)
+	}
+	if series := endedSeries(t, reader, metricName); !maps.Equal(series, map[string]int64{"": 1}) {
+		t.Fatalf("after incomplete TLS: got %v, want one unlabeled failure", series)
+	}
+	if n := counterValue(t, reader, "s5core_obfs_handshake_failures_total"); n != 0 {
+		t.Fatalf("outer TLS failure reached the Veil counter: %d", n)
+	}
+}
 
 func TestWSStealth_EndToEnd(t *testing.T) {
 	tmpDir := t.TempDir()

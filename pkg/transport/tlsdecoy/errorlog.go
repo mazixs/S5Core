@@ -1,6 +1,7 @@
 package tlsdecoy
 
 import (
+	"context"
 	"log"
 	"log/slog"
 	"regexp"
@@ -18,11 +19,11 @@ const (
 // address into the INFO log. The observability policy allows no client address
 // in the log at any level, and net/http puts one into the messages it writes,
 // so serverErrorWriter cuts it out.
-func newServerErrorLog(logger *slog.Logger) *log.Logger {
+func newServerErrorLog(logger *slog.Logger, onHandshakeFailure func()) *log.Logger {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return log.New(serverErrorWriter{logger}, "", 0)
+	return log.New(serverErrorWriter{logger: logger, onHandshakeFailure: onHandshakeFailure}, "", 0)
 }
 
 // serverErrorWriter turns each line of the standard logger into one slog
@@ -30,12 +31,21 @@ func newServerErrorLog(logger *slog.Logger) *log.Logger {
 // a fixed message and the cause as an attribute; a handler panic goes to WARN
 // without the address of its client; whatever else the server reports (a
 // failing Accept) is a fault of this process and goes to WARN as it is.
-type serverErrorWriter struct{ logger *slog.Logger }
+type serverErrorWriter struct {
+	logger             *slog.Logger
+	onHandshakeFailure func()
+}
 
 func (w serverErrorWriter) Write(p []byte) (int, error) {
 	msg := strings.TrimRight(string(p), "\n")
 	switch {
 	case strings.HasPrefix(msg, handshakeErrorPrefix):
+		if w.onHandshakeFailure != nil && strings.HasPrefix(msg, handshakeErrorPrefix+" from ") {
+			w.onHandshakeFailure()
+		}
+		if !w.logger.Enabled(context.Background(), slog.LevelDebug) {
+			break
+		}
 		if reason, ok := handshakeReason(msg); ok {
 			w.logger.Debug("TLS handshake failed", "reason", reason)
 		} else {
@@ -55,9 +65,8 @@ func (w serverErrorWriter) Write(p []byte) (int, error) {
 var netOpError = regexp.MustCompile(`^(read|write) \S+ \S+->\S+: (.+)$`)
 
 // handshakeReason returns the cause of a handshake error line without any
-// address. Only shapes known to be free of one pass: a TLS alert or error, an
-// EOF, and a network error once its addresses are dropped. Anything else
-// yields no reason, so a line that does not fit leaks nothing.
+// address. Allow only fixed causes. TLS errors and nested socket errors can
+// contain peer-supplied values even after the leading addresses are removed.
 func handshakeReason(msg string) (string, bool) {
 	rest, ok := strings.CutPrefix(msg, handshakeErrorPrefix+" from ")
 	if !ok {
@@ -69,17 +78,21 @@ func handshakeReason(msg string) (string, bool) {
 		return "", false
 	}
 	if m := netOpError.FindStringSubmatch(cause); m != nil {
-		op, reason := m[1], m[2]
+		op := m[1]
 		// The cause of a socket error often repeats the operation.
-		if strings.HasPrefix(reason, op+": ") {
-			return reason, true
+		reason := strings.TrimPrefix(m[2], op+": ")
+		switch reason {
+		case "i/o timeout", "connection reset by peer", "broken pipe":
+			return op + ": " + reason, true
 		}
-		return op + ": " + reason, true
+		return "", false
 	}
-	switch {
-	case cause == "EOF", cause == "unexpected EOF",
-		strings.HasPrefix(cause, "tls: "),
-		strings.HasPrefix(cause, "remote error: tls: "):
+	switch cause {
+	case "EOF", "unexpected EOF", "tls: first record does not look like a TLS handshake",
+		"client sent an HTTP request to an HTTPS server",
+		"remote error: tls: bad certificate", "remote error: tls: unknown certificate authority",
+		"remote error: tls: certificate expired", "remote error: tls: certificate unknown",
+		"remote error: tls: handshake failure", "remote error: tls: protocol version not supported":
 		return cause, true
 	}
 	return "", false

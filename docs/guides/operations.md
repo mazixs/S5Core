@@ -9,6 +9,7 @@ Available metrics:
 - `s5core_auth_failures_total` (Counter): Total number of failed authentication attempts.
 - `s5core_traffic_bytes_in` (Counter): Total volume of incoming traffic in bytes (TCP + UDP).
 - `s5core_traffic_bytes_out` (Counter): Total volume of outgoing traffic in bytes (TCP + UDP).
+- `s5core_tls_handshake_failures_total` counts incoming TLS handshakes that failed before HTTP on the WSS listener. It has no labels and works at every log level. Compare its increase during an incident with the Veil failures below. An increase alone cannot identify the peer or establish why it disconnected.
 - `s5core_obfs_handshake_failures_total` (Counter, labels `reason`, `transport`): Obfuscated frames rejected before they reached SOCKS5.
 - `s5core_obfs_bytes_before_failure` (Histogram, bytes, same labels): How much a peer sent before its connection was rejected.
 - `s5core_obfs_idle_closes_total` (Counter, label `transport`): Obfuscated connections the peer closed without sending a byte: a client's spare connection that was not needed (`PREWARM`) or a connect-and-drop scan. They are not failures and are not counted in `s5core_obfs_handshake_failures_total`.
@@ -211,6 +212,22 @@ Per-account traffic accounting is separate from telemetry. Its batching threshol
 `http://<IP>:8080/health` is an HTTP liveness probe for the metrics service. It does not authenticate a tunnel or check destination reachability; use a request through `s5client` to verify the complete proxy path.
 
 ---
+
+### Tunnel setup failures on the client
+
+In a failed SOCKS tunnel setup, `s5client` records the outer connection step in `dial_stage` when it can identify it. Use this alongside the existing `phase`. For example, `dial_stage=tls_handshake` with `dial_reason=timeout` means the client established TCP and its TLS handshake timed out. The same timeout at `ws_upgrade` on WSS means TLS finished and the WebSocket upgrade did not complete.
+
+| `dial_stage` | What the client observed |
+| --- | --- |
+| `dns` | A name lookup failed. |
+| `tcp_connect` | The dial failed before the client obtained a connected socket. |
+| `tls_handshake` | The TCP socket connected and the TLS handshake failed. |
+| `tls_verify` | The TLS peer failed a recognized certificate or key-pin check. |
+| `ws_upgrade` | The WebSocket opening exchange failed. A plain WS connection skips TLS. |
+
+For the direct TCP transport the client can also identify an explicit socket dial or DNS failure. Deferred Fast Open and later tunnel errors keep their existing phase when the dial stage is uncertain. The reason is `timeout`, `refused`, `canceled`, or `other`. The value `refused` records a connection-refused socket error.
+
+A timeout can result from packet loss in either direction, a slow or unavailable peer, or filtering. To narrow it down, compare the client event with observations at the VPS at the same time. A successful WSS upgrade still leaves application data delivery and the separate native UDP path to verify.
 
 ## Latency diagnostics
 

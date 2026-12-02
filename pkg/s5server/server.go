@@ -777,7 +777,7 @@ func (s *Server) Start(ctx context.Context) (err error) {
 		}
 
 		earlyData := s.opts.WSEarlyData != WSEarlyDataOff
-		tdl, err := tlsdecoy.NewListenerWithEarlyData(tlsdecoy.Config{
+		tdl, err := tlsdecoy.NewListenerWithOptions(tlsdecoy.Config{
 			Addr:          wsAddr,
 			CertFile:      s.cfg.WSCertFile,
 			KeyFile:       s.cfg.WSKeyFile,
@@ -786,7 +786,7 @@ func (s *Server) Start(ctx context.Context) (err error) {
 			Subprotocols:  subprotocols,
 			MaxFrame:      s.cfg.WSMaxFrame,
 			Logger:        s.logger,
-		}, earlyData)
+		}, tlsdecoy.ListenerOptions{EarlyData: earlyData, OnTLSHandshakeFailure: tlsHandshakeFailureHook(s.cfg.Telemetry)})
 		if err != nil {
 			return fmt.Errorf("failed to start WS listener on %s: %w", wsAddr, err)
 		}
@@ -804,10 +804,7 @@ func (s *Server) Start(ctx context.Context) (err error) {
 		s.wsListen = tdl
 		s.mu.Unlock()
 
-		s.logger.Info("WebSocket stealth transport ENABLED",
-			"ws_addr", wsAddr,
-			"ws_path", s.cfg.WSPath,
-		)
+		s.logger.Info("WebSocket stealth transport ENABLED", "ws_addr", wsAddr)
 		serve(wl)
 	}
 
@@ -961,9 +958,9 @@ func transportSummary(cfg Config) string {
 	case !cfg.WSEnabled:
 		parts = append(parts, TransportWS+":off")
 	case cfg.WSAddr != "":
-		parts = append(parts, TransportWS+":"+cfg.WSAddr+cfg.WSPath)
+		parts = append(parts, TransportWS+":"+cfg.WSAddr)
 	default:
-		parts = append(parts, TransportWS+":443"+cfg.WSPath)
+		parts = append(parts, TransportWS+":443")
 	}
 
 	return strings.Join(parts, ", ")

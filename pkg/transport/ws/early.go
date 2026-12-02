@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -112,18 +113,19 @@ func DialEarly(ctx context.Context, opts DialOpts, shape Shape) (*EarlyConn, err
 		dialer.NetDialContext = hook(dialer.NetDialContext)
 	}
 
+	var progress dialProgress
+	traceCtx := progress.trace(gctx, strings.HasPrefix(target, "wss:"), dialer.NetDialTLSContext != nil)
 	go func() {
 		defer gcancel()
-		wsConn, resp, err := dialer.DialContext(gctx, target, headers)
+		wsConn, resp, err := dialer.DialContext(traceCtx, target, headers)
 		if stopCancel != nil && !stopCancel() {
 			<-canceled
 		}
-		if gctx.Err() != nil {
-			if wsConn != nil {
-				_ = wsConn.Close()
-			}
-			err = gctx.Err()
+		ctxErr := gctx.Err()
+		if ctxErr != nil && wsConn != nil {
+			_ = wsConn.Close()
 		}
+		err = progress.failure(err, ctxErr)
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
 		}
@@ -149,7 +151,7 @@ func DialEarly(ctx context.Context, opts DialOpts, shape Shape) (*EarlyConn, err
 		}
 		<-e.ready
 		_ = e.Close()
-		return nil, ctx.Err()
+		return nil, progress.failure(e.err, ctx.Err())
 	}
 }
 
@@ -298,6 +300,27 @@ func maskedFrame(p []byte) []byte {
 	return frame
 }
 
+// A caller's read deadline can fire while the 101 reader still owns the
+// socket. Preserve the net.Conn timeout contract and report that pending
+// upgrade even if the handshake goroutine has no error to return yet.
+type upgradeReadTimeout struct{ *stageError }
+
+func (e *upgradeReadTimeout) Unwrap() error { return e.stageError }
+func (*upgradeReadTimeout) Timeout() bool   { return true }
+func (*upgradeReadTimeout) Temporary() bool { return true }
+
+var waitingForUpgradeTimeout = &upgradeReadTimeout{&stageError{stageUpgrade, os.ErrDeadlineExceeded}}
+
+func (e *EarlyConn) upgradeReadDeadline() error {
+	_, err, settled := e.settled()
+	if !settled || DialFailureStage(err) == "ws_upgrade" {
+		// The deadline can win the select just as a failed Upgrade settles.
+		// Keep the timeout semantics and the evidence about its stage.
+		return waitingForUpgradeTimeout
+	}
+	return os.ErrDeadlineExceeded
+}
+
 func (e *EarlyConn) Read(b []byte) (int, error) {
 	for {
 		if c, err, ok := e.settled(); ok {
@@ -314,7 +337,7 @@ func (e *EarlyConn) Read(b []byte) (int, error) {
 		if !dl.IsZero() {
 			d := time.Until(dl)
 			if d <= 0 {
-				return 0, os.ErrDeadlineExceeded
+				return 0, e.upgradeReadDeadline()
 			}
 			timer = time.NewTimer(d)
 			expired = timer.C
@@ -327,7 +350,7 @@ func (e *EarlyConn) Read(b []byte) (int, error) {
 			}
 			return 0, net.ErrClosed
 		case <-expired:
-			return 0, os.ErrDeadlineExceeded
+			return 0, e.upgradeReadDeadline()
 		case <-wake:
 		}
 		if timer != nil {

@@ -748,8 +748,16 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 	// it otherwise. They are stopped by closing the tunnel and by a read
 	// deadline on the application's socket, which stays open: an answer still
 	// being written to it would fail on a closed one and count as an error.
-	_ = obfsConn.Close()
 	_ = udpConn.SetReadDeadline(time.Now())
+	if end.by == endApplication && errors.Is(end.err, io.EOF) {
+		// Tell the server the application left using Veil's authenticated FIN.
+		// Bound the write even if a pending datagram already holds the writer.
+		const finBudget = 150 * time.Millisecond
+		if err := obfsConn.SetWriteDeadline(time.Now().Add(finBudget)); err == nil {
+			endWrite(obfsConn)
+		}
+	}
+	_ = obfsConn.Close()
 	relays.Wait()
 	minutes.udp.Add(1)
 	logAssocClosed(end, opened, stats.totals(), extra(true))

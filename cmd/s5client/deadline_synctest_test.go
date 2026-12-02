@@ -201,6 +201,9 @@ func TestSilentServerFailsTheApplicationAtTheDeadline(t *testing.T) {
 		if !strings.Contains(out, "phase="+string(phaseGreeting)) {
 			t.Fatalf("the log does not name the phase that went silent:\n%s", out)
 		}
+		if strings.Contains(out, "dial_stage=") {
+			t.Fatalf("the greeting timed out after the TCP dial:\n%s", out)
+		}
 		if !strings.Contains(out, "dest=example.com") {
 			t.Fatalf("the log does not name the destination:\n%s", out)
 		}

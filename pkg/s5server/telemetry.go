@@ -35,6 +35,9 @@ type Telemetry struct {
 	// the metric cannot leak a peer address or blow up in cardinality. See
 	// docs/design/observability-policy.md.
 	ObfsFailures metric.Int64Counter
+	// TLSHandshakeFailures counts outer WSS listener handshakes rejected before HTTP.
+	// It has no attributes and is optional for manually constructed Telemetry.
+	TLSHandshakeFailures metric.Int64Counter
 	// ObfsBytesBeforeFailure records how many bytes arrived on a connection
 	// before it was rejected. A probe that gives up on the first frame and a
 	// client with a wrong PSK that keeps sending look different here.
@@ -240,6 +243,11 @@ func InitTelemetry(meterProvider metric.MeterProvider) (*Telemetry, error) {
 
 	obfsFailures, err := meter.Int64Counter("s5core_obfs_handshake_failures_total",
 		metric.WithDescription("Obfuscated frames rejected, by failure reason"))
+	if err != nil {
+		return nil, err
+	}
+	tlsFailures, err := meter.Int64Counter("s5core_tls_handshake_failures_total",
+		metric.WithDescription("Failed incoming TLS handshakes on the WSS listener before HTTP"))
 	if err != nil {
 		return nil, err
 	}
@@ -453,6 +461,7 @@ func InitTelemetry(meterProvider metric.MeterProvider) (*Telemetry, error) {
 		TCPStreamBytesOut: tcpStreamBytesOut,
 
 		ObfsFailures:           obfsFailures,
+		TLSHandshakeFailures:   tlsFailures,
 		ObfsBytesBeforeFailure: obfsBytes,
 		ObfsClockSkew:          obfsClockSkew,
 		ObfsIdleCloses:         obfsIdleCloses,
@@ -492,6 +501,15 @@ func InitTelemetry(meterProvider metric.MeterProvider) (*Telemetry, error) {
 
 		meter: meter,
 	}, nil
+}
+
+func tlsHandshakeFailureHook(t *Telemetry) func() {
+	if t == nil || t.TLSHandshakeFailures == nil {
+		return nil
+	}
+	counter := t.TLSHandshakeFailures
+	counter.Add(context.Background(), 0)
+	return func() { counter.Add(context.Background(), 1) }
 }
 
 // sessionTransitionObserver turns every state change of every session into a

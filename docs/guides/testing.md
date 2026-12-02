@@ -187,7 +187,7 @@ $Config = [ordered]@{
     TunName           = "wintun"
     TunIp             = "198.18.0.1"
     TunPrefixLength   = 15
-    DnsServers        = @("YOUR_PRIMARY_DNS_IP", "YOUR_SECONDARY_DNS_IP")
+    DnsServers        = @("1.1.1.1", "1.0.0.1")
     DisableIPv6       = $true
     RouteLanRanges    = $true
     AutoBuildS5Client = $true
@@ -201,7 +201,20 @@ Notes:
 - Leave `Tun2SocksExe` empty to let the script auto-detect a `winget` installation.
 - Leave `WintunDll` empty if `wintun.dll` is already next to `tun2socks.exe`.
 - The `ObfsPsk` placeholder above is exactly 32 bytes long; replace it with your real PSK.
-- Replace both DNS placeholders with the resolver addresses you want to use.
+- `DnsServers` defaults to [Cloudflare's public IPv4 resolvers](https://developers.cloudflare.com/1.1.1.1/ip-addresses/). Change these addresses if your setup uses a different resolver.
+
+For WSS, set `$env:WS_URL` in the shell that starts the helper, for example
+`wss://vpn.example.com/ws`. Include the HTTPS port in the URL if it differs
+from 443. Keep `ServerHost` and `ServerPort` pointed at the obfs listener
+for automatic fallback. To use WSS exclusively, set `$env:TRANSPORT = "ws"`.
+The certificate must cover the WSS hostname and chain to a trusted CA.
+Use `WS_CA_FILE` for a private CA.
+
+Before changing the routes, the helper selects an IPv4 address for each
+endpoint and pins it to the physical uplink. The WSS client keeps that
+address on reconnects and uses the original hostname for the TLS certificate
+and HTTP request. Explicit `WS_HOST` and `SERVER_NAME` settings take
+precedence. Restart the helper to pick up a DNS address change.
 
 #### Commands
 

@@ -65,7 +65,7 @@ func adviceFor(cfg clientParams) func(obfs.AdviceDetails) {
 			key := nativeKey(cfg)
 			if a.Capabilities&obfs.CapWSEarlyData != 0 && !distrusted(key) {
 				if _, known := earlyData.Swap(key, time.Now()); !known {
-					slog.Debug("The WebSocket node accepts early data", "url", cfg.WSUrl)
+					slog.Debug("The WebSocket node accepts early data")
 				}
 			} else {
 				earlyData.Delete(key)
