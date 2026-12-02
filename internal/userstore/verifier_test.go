@@ -214,10 +214,33 @@ func TestEvictionKeepsTheCacheBounded(t *testing.T) {
 	c.max = 4
 	now := time.Now()
 	for i := 0; i < 20; i++ {
-		c.remember(string(rune('a'+i)), "password", "hash", now.Add(time.Duration(i)*time.Minute))
+		username := string(rune('a' + i))
+		c.remember(username, "hash", c.tag(username, "password"), now.Add(time.Duration(i)*time.Minute))
 	}
 	if c.size() > c.max {
 		t.Fatalf("cache holds %d entries, want at most %d", c.size(), c.max)
+	}
+}
+
+// A caller may be descheduled after preparing its credential tag. A login
+// that finishes in the meantime has both filled the cache and retired its flight.
+func TestDelayedVerifierUsesCompletedLogin(t *testing.T) {
+	c := newVerifierCache()
+	now := time.Now()
+	const username, password, hash = "alice", "secret", "stored hash"
+	delayedTag := c.tag(username, password)
+
+	ok, path := c.verify(username, password, hash, now, func() bool { return true })
+	if !ok || path != VerifyPathKDF {
+		t.Fatalf("first login = (%t, %q), want a successful KDF check", ok, path)
+	}
+
+	ok, path, err := c.verifyTagged(username, hash, delayedTag, now, func() (bool, error) {
+		t.Fatal("delayed login ran a second KDF after the first one completed")
+		return false, nil
+	})
+	if !ok || path != VerifyPathCache || err != nil {
+		t.Fatalf("delayed login = (%t, %q, %v), want a successful cache hit", ok, path, err)
 	}
 }
 

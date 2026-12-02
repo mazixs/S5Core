@@ -126,35 +126,22 @@ func (c *verifierCache) tag(username, password string) []byte {
 	return mac.Sum(nil)
 }
 
-// check answers whether the password is correct without running the KDF.
-// known is false when the cache cannot answer and the caller must fall back to
-// Argon2id.
-func (c *verifierCache) check(username, password, hash string, now time.Time) (ok, known bool) {
-	if c == nil || c.items == nil {
-		return false, false
-	}
-
-	c.mu.Lock()
+// checkLocked answers from a current verifier while the caller holds c.mu.
+func (c *verifierCache) checkLocked(username, hash string, tag []byte, now time.Time) (ok, known bool) {
 	entry, found := c.items[username]
-	if found && (entry.against != hash || now.After(entry.expires)) {
-		delete(c.items, username)
-		found = false
-	}
-	c.mu.Unlock()
-
 	if !found {
 		return false, false
 	}
-	ok = hmac.Equal(entry.tag, c.tag(username, password))
+	if entry.against != hash || now.After(entry.expires) {
+		delete(c.items, username)
+		return false, false
+	}
+	ok = hmac.Equal(entry.tag, tag)
 	if ok {
 		// Only an accepted credential renews an active verifier. Wrong
 		// guesses cannot keep a dormant credential in memory indefinitely.
-		c.mu.Lock()
-		if current, exists := c.items[username]; exists && current.against == hash && hmac.Equal(current.tag, entry.tag) {
-			current.expires = now.Add(c.ttl)
-			c.items[username] = current
-		}
-		c.mu.Unlock()
+		entry.expires = now.Add(c.ttl)
+		c.items[username] = entry
 	}
 	return ok, true
 }
@@ -169,7 +156,15 @@ func (c *verifierCache) verifyResult(username, password, hash string, now time.T
 		return ok, VerifyPathKDF, err
 	}
 
-	if ok, known := c.check(username, password, hash, now); known {
+	return c.verifyTagged(username, hash, c.tag(username, password), now, slow)
+}
+
+func (c *verifierCache) verifyTagged(username, hash string, tag []byte, now time.Time, slow func() (bool, error)) (ok bool, path VerifyPath, err error) {
+	// A completed flight publishes its verifier before it leaves the map.
+	// Check both under one lock so a caller cannot miss both transitions.
+	c.mu.Lock()
+	if ok, known := c.checkLocked(username, hash, tag, now); known {
+		c.mu.Unlock()
 		return ok, VerifyPathCache, nil
 	}
 
@@ -178,9 +173,8 @@ func (c *verifierCache) verifyResult(username, password, hash string, now time.T
 	// answer to a question nobody asked (audit finding F11) - a reload can
 	// replace the hash while the KDF runs, and a check of the old password
 	// against the new hash would join the running flight and be told yes.
-	key := username + "\x00" + hash + "\x00" + hex.EncodeToString(c.tag(username, password))
+	key := username + "\x00" + hash + "\x00" + hex.EncodeToString(tag)
 
-	c.mu.Lock()
 	if existing, running := c.flights[key]; running {
 		c.mu.Unlock()
 		<-existing.done
@@ -205,19 +199,19 @@ func (c *verifierCache) verifyResult(username, password, hash string, now time.T
 
 	f.ok, f.err = slow()
 	if f.ok {
-		c.remember(username, password, hash, now)
+		c.remember(username, hash, tag, now)
 	}
 
 	return f.ok, VerifyPathKDF, f.err
 }
 
 // remember records a password that Argon2id has just accepted.
-func (c *verifierCache) remember(username, password, hash string, now time.Time) {
+func (c *verifierCache) remember(username, hash string, tag []byte, now time.Time) {
 	if c == nil || c.items == nil {
 		return
 	}
 	entry := verifierEntry{
-		tag:     c.tag(username, password),
+		tag:     tag,
 		against: hash,
 		expires: now.Add(c.ttl),
 	}
