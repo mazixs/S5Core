@@ -38,12 +38,13 @@ func TestUDPClosureOverWSS(t *testing.T) {
 		t.Fatal(err)
 	}
 	echo := udpEcho(t)
-	for _, tc := range []struct{ name, kind, wantEnd, wantResult string }{
-		{"native application EOF", socks5.AssociationNative, socks5.EndedByClient, socks5.ResultOK},
-		{"stream application EOF", socks5.AssociationTunnel, socks5.EndedByClient, socks5.ResultOK},
+	for _, tc := range []struct{ action, kind, wantEnd, wantResult string }{
+		{"application EOF", socks5.AssociationNative, socks5.EndedByClient, socks5.ResultOK},
+		{"application EOF", socks5.AssociationTunnel, socks5.EndedByClient, socks5.ResultOK},
+		{"application reset", socks5.AssociationNative, socks5.EndedByError, socks5.ResultError},
 		{"broken tunnel", socks5.AssociationNative, socks5.EndedByError, socks5.ResultError},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(tc.kind+"/"+tc.action, func(t *testing.T) {
 			logs := captureLogs(t)
 			app, handler := tcpPair(t)
 			connected := make(chan net.Conn, 1)
@@ -74,9 +75,14 @@ func TestUDPClosureOverWSS(t *testing.T) {
 			tick(t, sender, local, echo, 1)
 			conn := <-connected
 			id := obfs.LogIDOf(conn)
-			closing := conn
-			if tc.wantEnd == socks5.EndedByClient {
-				closing = app
+			closing := app
+			switch tc.action {
+			case "application reset":
+				if err := app.(*net.TCPConn).SetLinger(0); err != nil {
+					t.Fatal(err)
+				}
+			case "broken tunnel":
+				closing = conn
 			}
 			if err := closing.Close(); err != nil {
 				t.Fatal(err)
