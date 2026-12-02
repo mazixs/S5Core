@@ -130,6 +130,7 @@ func TestAResumedConnectionIsPinnedLikeAnyOther(t *testing.T) {
 		_ = second.Close()
 		t.Fatal("a connection resumed from a session ticket was accepted against a pin it does not match")
 	}
+	requireDialStage(t, err, "tls_verify")
 	if !errors.Is(err, utls.ErrPinMismatch) {
 		t.Fatalf("the refusal is not a pin mismatch: %v", err)
 	}
@@ -208,6 +209,7 @@ func TestTheCallersOwnConnectionCheckSurvivesPinning(t *testing.T) {
 			_ = conn.Close()
 			t.Fatal("a connection the caller's own check refused was made anyway")
 		}
+		requireDialStage(t, err, "tls_verify")
 		if !strings.Contains(err.Error(), "the caller said no") {
 			t.Fatalf("the refusal lost the caller's reason: %v", err)
 		}

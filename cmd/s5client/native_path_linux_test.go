@@ -24,10 +24,27 @@ import (
 // 127.0.0.2, which Linux routes to loopback without any setup; the client is
 // sent there by the address of its control connection.
 
+// A hop listens on the hub's port on a second loopback address. Reserve its
+// front socket first on every server start attempt, so both sides use the
+// same port and a retry is free to pick another one.
+func startHopServer(t *testing.T) (string, s5server.Config, *net.UDPConn) {
+	t.Helper()
+	var front *net.UDPConn
+	addr, cfg := startTunnelServerWith(t, func(c *s5server.Config) {
+		next, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = next.Close() })
+		front = next
+		c.UDPPort = strconv.Itoa(next.LocalAddr().(*net.UDPAddr).Port)
+	})
+	return addr, cfg, front
+}
+
 // nativeHop forwards datagrams between the client (on its front, bound to
 // 127.0.0.2 and the hub's port) and the hub (from an ephemeral back socket).
 type nativeHop struct {
-	t        *testing.T
 	frontAt  *net.UDPAddr
 	back     *net.UDPConn
 	hub      netip.AddrPort
@@ -41,15 +58,14 @@ type nativeHop struct {
 	passed   atomic.Int64 // server -> client
 }
 
-func newNativeHop(t *testing.T, hubPort int) *nativeHop {
+func newNativeHop(t *testing.T, front *net.UDPConn, cfg s5server.Config) *nativeHop {
 	t.Helper()
 	back, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := &nativeHop{t: t, frontAt: &net.UDPAddr{IP: net.ParseIP("127.0.0.2"), Port: hubPort}, back: back,
-		hub: netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(hubPort))}
-	h.open()
+	h := &nativeHop{frontAt: front.LocalAddr().(*net.UDPAddr), back: back, hub: netip.MustParseAddrPort(net.JoinHostPort(cfg.ListenIP, cfg.UDPPort))}
+	h.forward(front)
 	t.Cleanup(func() { h.close(); _ = back.Close() })
 	go func() {
 		var b [2048]byte
@@ -76,12 +92,7 @@ func newNativeHop(t *testing.T, hubPort int) *nativeHop {
 	return h
 }
 
-// open binds the front, which the client's connected socket expects replies from.
-func (h *nativeHop) open() {
-	front, err := net.ListenUDP("udp", h.frontAt)
-	if err != nil {
-		h.t.Fatalf("the hop cannot bind %v: %v", h.frontAt, err)
-	}
+func (h *nativeHop) forward(front *net.UDPConn) {
 	h.mu.Lock()
 	h.front = front
 	h.mu.Unlock()
@@ -184,9 +195,8 @@ type nativeRig struct {
 
 func newNativeRig(t *testing.T) *nativeRig {
 	t.Helper()
-	udpPort := freeUDPPort(t)
-	addr, cfg := startTunnelServerWith(t, func(c *s5server.Config) { c.UDPPort = strconv.Itoa(udpPort) })
-	hop := newNativeHop(t, udpPort)
+	addr, cfg, front := startHopServer(t)
+	hop := newNativeHop(t, front, cfg)
 	target := newStreamer(t)
 
 	clientCfg := clientParams{ServerAddr: addr, PSK: cfg.ObfsPSK, MTU: 1400, MaxPadding: 32, Transport: "obfs", UDPNative: true, HandshakeTimeout: 3 * time.Second, OptimisticConnect: true}
@@ -457,8 +467,9 @@ type servedPort struct {
 
 func newServedPort(t *testing.T, session *nativeudp.Session) *servedPort {
 	t.Helper()
-	p := &servedPort{t: t, at: &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: freeUDPPort(t)}, session: session, data: make(chan string, 16)}
+	p := &servedPort{t: t, at: &net.UDPAddr{IP: net.ParseIP("127.0.0.1")}, session: session, data: make(chan string, 16)}
 	p.open()
+	p.at = p.conn.LocalAddr().(*net.UDPAddr)
 	t.Cleanup(p.close)
 	return p
 }

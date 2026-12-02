@@ -1,0 +1,107 @@
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+# Load the functions without running the VPN commands or reading a live session.
+$scriptPath = Join-Path $PSScriptRoot '../s5vpn-win.ps1'
+$tokens = $null
+$errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile(
+    (Resolve-Path $scriptPath).Path, [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw $errors[0] }
+foreach ($function in $ast.FindAll({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst]
+}, $false)) {
+    . ([scriptblock]::Create($function.Extent.Text))
+}
+
+if ((Resolve-ServerIPv4 'localhost') -ne '127.0.0.1') {
+    throw 'Expected an IPv4 loopback address for localhost.'
+}
+if ((Resolve-ServerIPv4 '192.0.2.12') -ne '192.0.2.12') {
+    throw 'An IPv4 literal must keep its address.'
+}
+try {
+    $null = Resolve-ServerIPv4 '::1'
+    throw 'Expected the IPv6 literal to be rejected.'
+} catch {
+    if ($_.Exception.Message -notlike 'IPv6 server addresses are not supported*') { throw }
+}
+
+# Exercise startup, rollback and status with in-memory routes and no network commands.
+$Config = @{
+    ServerHost = '192.0.2.12'; ServerPort = 28479; ClientListenAddr = '127.0.0.1:1080'
+    ObfsPsk = 'x' * 32; ObfsMtu = 1400; ObfsMaxPadding = 0; ProxyUser = ''; ProxyPass = ''
+    S5ClientExe = Join-Path $PSScriptRoot 's5client.exe'; RouteLanRanges = $false
+    TunName = 'test'; TunIp = '198.18.0.1'; TunPrefixLength = 15; DnsServers = @('192.0.2.53')
+}
+$LogsRoot = $PSScriptRoot
+$StatePath = 'fixture'
+$routes = @{}
+$gateway = '192.0.2.254'
+$routes['192.0.2.12/32'] = [pscustomobject]@{ DestinationPrefix = '192.0.2.12/32'; NextHop = $gateway }
+function Assert-Administrator {}
+function New-DirectoryIfMissing {}
+function Initialize-S5ClientBinary {}
+function Initialize-Tun2SocksDependencies {}
+function Get-PrimaryRoute { @{ InterfaceAlias = 'test'; InterfaceIndex = 5; Gateway = $gateway } }
+function Export-State($State) { $script:saved = $State }
+function Import-State { $script:saved }
+function Remove-State { $script:saved = $null }
+function Start-ProcessWithEnvironment($Environment) {
+    $script:childEnvironment = $Environment
+    [pscustomobject]@{ Id = 123; Path = 'test'; StartTime = Get-Date }
+}
+function Wait-TcpPort {}
+function Start-Tun2Socks($State) { $State.TunInterfaceIndex = 6 }
+function Set-TunInterface {}
+function Set-PrimaryMetricForTunnel {}
+function Disable-PhysicalIPv6 {}
+function Export-DefaultRoutes {}
+function Remove-DefaultRoutes {}
+function Restore-DefaultRoutes {}
+function Restore-PrimaryMetric {}
+function Restore-PhysicalIPv6 {}
+function Stop-ManagedProcesses {}
+function Set-DnsClientServerAddress {}
+function Get-NetRoute($DestinationPrefix) { if ($routes.ContainsKey($DestinationPrefix)) { $routes[$DestinationPrefix] } }
+function New-NetRoute($DestinationPrefix, $NextHop) {
+    $routes.Add($DestinationPrefix, [pscustomobject]@{ DestinationPrefix = $DestinationPrefix; NextHop = $NextHop; InterfaceAlias = 'test' })
+}
+function Remove-NetRoute { process { $routes.Remove($_.DestinationPrefix) } }
+function Get-NetAdapter { $null }
+$saved = $null
+$originalUrl, $originalHost, $originalName, $originalTransport = $env:WS_URL, $env:WS_HOST, $env:SERVER_NAME, $env:TRANSPORT
+try {
+    $env:TRANSPORT = 'auto'
+    $env:WS_HOST = $null
+    $env:SERVER_NAME = $null
+    $env:WS_URL = 'wss://localhost:8443/path%2Fpart?token=sample-marker&x=%2B'
+    $display = @(Start-Tunnel 6>&1; Show-Status 6>&1) -join ' '
+    if ($childEnvironment.WS_URL -cne 'wss://127.0.0.1:8443/path%2Fpart?token=sample-marker&x=%2B' -or
+        $childEnvironment.WS_HOST -cne 'localhost:8443' -or $childEnvironment.SERVER_NAME -cne 'localhost' -or
+        $childEnvironment.SERVER_ADDR -ne '192.0.2.12:28479') { throw 'Incorrect WSS routing or transport identity.' }
+    if ($display -notmatch '127\.0\.0\.1:8443' -or $display.Contains('sample-marker') -or
+        ($saved | ConvertTo-Json -Depth 4).Contains('sample-marker')) { throw 'Unexpected endpoint display or saved URL.' }
+    if (-not $routes.ContainsKey('127.0.0.1/32') -or $saved.AddedRoutes.Count -ne 3) { throw 'Incorrect tunnel routes.' }
+    Stop-TunnelInternal $saved
+    if ($routes.Count -ne 1 -or -not $routes.ContainsKey('192.0.2.12/32')) { throw 'Original routes were not restored.' }
+
+    $env:WS_HOST = 'http.example.test:8443'
+    $env:SERVER_NAME = 'tls.example.test'
+    $wss = Resolve-WssEndpoint 'wss://same.example.test/' 'same.example.test' '192.0.2.12'
+    if ($wss.Port -ne 443 -or $wss.IP -ne '192.0.2.12' -or $wss.Environment.Count -ne 1) {
+        throw 'Same-host selection or explicit Host/SNI overrides changed.'
+    }
+    if (Resolve-WssEndpoint 'ws://same.example.test/' 'same.example.test' '192.0.2.12') { throw 'Plain WS changed.' }
+    foreach ($bad in 'https://localhost/', 'wss://user:sample-marker@localhost/', 'wss://localhost/#sample-marker', 'wss://localhost:999999/') {
+        try {
+            $null = Resolve-WssEndpoint $bad 'localhost' '127.0.0.1'
+            throw 'Invalid endpoint was accepted.'
+        } catch {
+            if ($_.Exception.Message -notlike 'WS_URL*' -or $_.Exception.Message.Contains('sample-marker')) { throw }
+        }
+    }
+} finally {
+    $env:WS_URL, $env:WS_HOST, $env:SERVER_NAME, $env:TRANSPORT = $originalUrl, $originalHost, $originalName, $originalTransport
+}

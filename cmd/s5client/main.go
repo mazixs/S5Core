@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/caarlos0/env/v11"
@@ -958,24 +959,60 @@ func replyForTunnelError(err error) byte {
 	return socks5GenFailure
 }
 
+// Plain TCP has no TLS or Upgrade. Its broad dial phase also covers local
+// setup and deferred Fast Open failures, so only label an actual dial operation.
+func failedDialStage(err error, cfg clientParams, phase tunnelPhase) string {
+	if cfg.usesWS() {
+		return ws.DialFailureStage(err)
+	}
+	if phase != phaseDial {
+		return ""
+	}
+	op, ok := errors.AsType[*net.OpError](err)
+	if !ok || op.Op != "dial" || op.Net != "tcp" {
+		return ""
+	}
+	if _, ok := errors.AsType[*net.DNSError](op.Err); ok {
+		return "dns"
+	}
+	if _, ok := op.Addr.(*net.TCPAddr); ok {
+		return "tcp_connect"
+	}
+	return ""
+}
+
 // logTunnelFailure records a failed tunnel setup at the level that matches
 // what happened: a timeout is a warning about a specific phase, anything else
 // is an error. The destination is included because this log lives on the
 // user's own machine, where it is the only way to tell which site stalled;
 // docs/design/observability-policy.md governs the server, not the client.
 func logTunnelFailure(err error, dest string, cfg clientParams) {
-	minutes.setupFailed(tunnelPhaseOf(err))
+	phase := tunnelPhaseOf(err)
+	minutes.setupFailed(phase)
 	attrs := []any{
-		"phase", string(tunnelPhaseOf(err)),
+		"phase", string(phase),
 		"dest", dest,
 		"server", cfg.ServerAddr,
 		"transport", cfg.effectiveTransport(),
 		"error", err,
 	}
+	timedOut := isTimeout(err)
+	if stage := failedDialStage(err, cfg, phase); stage != "" {
+		reason := "other"
+		switch {
+		case timedOut:
+			reason = "timeout"
+		case errors.Is(err, context.Canceled):
+			reason = "canceled"
+		case sockerr.Is(err, syscall.ECONNREFUSED):
+			reason = "refused"
+		}
+		attrs = append(attrs, "dial_stage", stage, "dial_reason", reason)
+	}
 	if hint := setupHint(err, cfg); hint != "" {
 		attrs = append(attrs, "hint", hint)
 	}
-	if isTimeout(err) {
+	if timedOut {
 		attrs = append(attrs, "dial_timeout", cfg.DialTimeout, "handshake_timeout", cfg.HandshakeTimeout)
 		slog.Warn("Tunnel setup timed out", attrs...)
 		return

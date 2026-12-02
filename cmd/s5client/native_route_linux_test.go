@@ -38,13 +38,9 @@ type ecmpFlow struct {
 	up, down atomic.Int64
 }
 
-func newECMPHop(t *testing.T, hubPort int, slow time.Duration) *ecmpHop {
+func newECMPHop(t *testing.T, front *net.UDPConn, cfg s5server.Config, slow time.Duration) *ecmpHop {
 	t.Helper()
-	front, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.2"), Port: hubPort})
-	if err != nil {
-		t.Fatalf("the hop cannot bind 127.0.0.2:%d: %v", hubPort, err)
-	}
-	h := &ecmpHop{front: front, hub: netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(hubPort)), slow: slow}
+	h := &ecmpHop{front: front, hub: netip.MustParseAddrPort(net.JoinHostPort(cfg.ListenIP, cfg.UDPPort)), slow: slow}
 	t.Cleanup(func() {
 		_ = front.Close()
 		h.mu.Lock()
@@ -167,9 +163,8 @@ func (r *recorder) count(d string) int {
 // which is why the move goes by 0x83.
 func TestTheHubFollowsTheAssociationToAFasterRoute(t *testing.T) {
 	t.Parallel()
-	udpPort := freeUDPPort(t)
-	addr, cfg := startTunnelServerWith(t, func(c *s5server.Config) { c.UDPPort = strconv.Itoa(udpPort) })
-	hop := newECMPHop(t, udpPort, 40*time.Millisecond)
+	addr, cfg, front := startHopServer(t)
+	hop := newECMPHop(t, front, cfg, 40*time.Millisecond)
 	target := newRecorder(t)
 
 	clientCfg := clientParams{ServerAddr: addr, PSK: cfg.ObfsPSK, MTU: 1400, MaxPadding: 32, Transport: "obfs", UDPNative: true,

@@ -1,7 +1,6 @@
 package ws
 
 import (
-	"crypto/tls"
 	"net"
 	"testing"
 	"time"
@@ -71,7 +70,6 @@ func firstPacketOfADial(t *testing.T, fingerprint string) []byte {
 	_, _ = Dial(DialOpts{
 		URL:            "wss://" + l.Addr().String() + "/ws",
 		TLSFingerprint: fingerprint,
-		TLSConfig:      &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // соединение до рукопожатия не доходит
 	})
 
 	select {

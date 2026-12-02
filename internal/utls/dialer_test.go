@@ -153,7 +153,7 @@ func TestHandshakeAcceptsTheMatchingPin(t *testing.T) {
 // before the connection is made rather than silently ignored - a silently
 // ignored pin is worse than no pin, because it is believed.
 func TestMalformedPinIsRejectedUpFront(t *testing.T) {
-	for _, bad := range []string{"not-hex", "abcd"} {
+	for _, bad := range []string{"not-hex", "abcd", "", "  ", "::"} {
 		if _, err := NewPinChecker([]string{bad}); err == nil {
 			t.Fatalf("pin %q was accepted", bad)
 		}
