@@ -96,6 +96,11 @@ jobs:
         crlf="$(git ls-files --eol | grep -E 'w/(crlf|mixed)' || true)"
         [ -z "$crlf" ] || { printf 'CRLF in the checkout:\n%s\n' "$crlf"; exit 1; }
 
+    - name: Test full-tunnel server name resolution in Windows PowerShell and PowerShell 7
+      run: |
+        powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/tests/test_windows_dns.ps1
+        pwsh.exe -NoProfile -NonInteractive -File scripts/tests/test_windows_dns.ps1
+
     - name: go vet
       run: go vet ./...
 

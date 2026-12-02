@@ -42,6 +42,7 @@ func TestDialContextCancelsUpgrade(t *testing.T) {
 			cancel()
 			select {
 			case err := <-done:
+				requireDialStage(t, err, "ws_upgrade")
 				if !errors.Is(err, context.Canceled) {
 					t.Fatalf("wrong cancellation: %v", err)
 				}

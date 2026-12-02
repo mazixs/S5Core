@@ -221,6 +221,8 @@ behaviour: `Config.DenyPrivateDest` is false unless the application sets it.
 | `LOG_MAX_SIZE_MB` | Integer | `10` | Size at which the log file rotates within a run. `0` turns it off. |
 | `LOG_CONSOLE_LEVEL` | String | `warn` | Console level when `LOG_FILE` is set. |
 
+Before using a spare connection on Windows, the client checks whether the peer has closed its TCP socket. If Windows reports a close, the client dials a fresh connection, even when unread TLS records are still buffered. This check uses [Windows TCP socket statistics](https://learn.microsoft.com/en-us/windows/win32/api/mstcpip/ns-mstcpip-tcp_info_v0).
+
 > **Certificate verification:** the WebSocket transport verifies the server
 > certificate against the system roots. Until now it did not: the uTLS dialer
 > was built with `InsecureSkipVerify` and a comment saying the caller should

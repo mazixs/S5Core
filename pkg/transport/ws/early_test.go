@@ -269,6 +269,7 @@ func TestARefusedEarlyUpgradeIsAnUpgradeError(t *testing.T) {
 	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
 	_, err = c.Read(make([]byte, 1))
 	var ue *UpgradeError
+	requireDialStage(t, err, "ws_upgrade")
 	if !errors.As(err, &ue) || ue.Status != http.StatusNotFound {
 		t.Fatalf("got %v, want an UpgradeError with status 404", err)
 	}
@@ -346,8 +347,10 @@ func TestAReadBeforeTheAnswerKeepsItsDeadline(t *testing.T) {
 	_ = c.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
 	select {
 	case err := <-done:
-		if !errors.Is(err, os.ErrDeadlineExceeded) {
-			t.Fatalf("got %v, want a deadline error", err)
+		requireDialStage(t, err, "ws_upgrade")
+		networkErr, ok := err.(net.Error) //nolint:errorlint // net.Conn.Read returns the timeout as a net.Error directly.
+		if !ok || !networkErr.Timeout() || !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("got %v, want a net.Conn deadline error", err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("a moved deadline did not end the waiting read")
@@ -685,5 +688,33 @@ func TestDialFramesCarriesFramesAfterTheAnswer(t *testing.T) {
 	}
 	if !bytes.Equal(got, msg) {
 		t.Fatal("the echo differs from what was sent")
+	}
+}
+
+func TestReadDeadlineRacingTheUpgradeResult(t *testing.T) {
+	// Read has already selected its deadline. The upgrade goroutine can publish
+	// a result before Read inspects the stage of that timeout.
+	for _, tc := range []struct {
+		name  string
+		err   error
+		stage string
+	}{
+		{"accepted", nil, ""},
+		{"upgrade timed out", &UpgradeError{Err: context.DeadlineExceeded}, "ws_upgrade"},
+		{"upgrade refused", &UpgradeError{Status: http.StatusForbidden, Err: websocket.ErrBadHandshake}, "ws_upgrade"},
+		{"closed locally", net.ErrClosed, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := &EarlyConn{ready: make(chan struct{}), err: tc.err}
+			close(e.ready)
+			got := e.upgradeReadDeadline()
+			if !errors.Is(got, os.ErrDeadlineExceeded) {
+				t.Fatalf("read deadline changed to %v", got)
+			}
+			if _, refused := errors.AsType[*UpgradeError](got); refused {
+				t.Fatalf("a read timeout exposed a retryable HTTP response: %v", got)
+			}
+			requireDialStage(t, got, tc.stage)
+		})
 	}
 }

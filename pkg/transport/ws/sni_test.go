@@ -2,8 +2,12 @@ package ws
 
 import (
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -39,6 +43,44 @@ func sniListener(t *testing.T) (addr string, names <-chan string) {
 		_ = tlsConn.Handshake()
 	}()
 	return ln.Addr().String(), seen
+}
+
+func TestWSSHostAuthority(t *testing.T) {
+	type received struct{ host, sni string }
+	requests := make(chan received, 1)
+	up := NewUpgrader(UpgraderOpts{Path: "/ws"})
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- received{r.Host, r.TLS.ServerName}
+		if c, err := up.Upgrade(w, r); err == nil {
+			_ = c.Close()
+		}
+	}))
+	defer server.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	target := strings.Replace(server.URL, "https://", "wss://", 1) + "/ws"
+
+	for _, tc := range []struct{ host, serverName, wantSNI string }{
+		{"example.com:8443", "", "example.com"},
+		{"example.com:8443", "www.example.com", "www.example.com"},
+		{"127.0.0.1:8443", "", ""},
+		{"[::1]:8443", "", ""},
+		{"[::1]", "", ""},
+	} {
+		for _, fp := range []string{"", "chrome"} {
+			t.Run(tc.host+"/"+tc.serverName+"/"+fp, func(t *testing.T) {
+				c, err := DialContext(t.Context(), DialOpts{URL: target, Host: tc.host,
+					ServerName: tc.serverName, RootCAs: roots, TLSFingerprint: fp})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer c.Close()
+				if got := <-requests; got != (received{tc.host, tc.wantSNI}) {
+					t.Errorf("received HTTP host %q and SNI %q, want %q and %q", got.host, got.sni, tc.host, tc.wantSNI)
+				}
+			})
+		}
+	}
 }
 
 func sniFor(t *testing.T, opts DialOpts) string {

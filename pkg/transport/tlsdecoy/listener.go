@@ -100,28 +100,28 @@ func ValidatePath(path string) error {
 	case path == "":
 		return errors.New("tlsdecoy: WebSocket path is empty, use something like /ws")
 	case !strings.HasPrefix(path, "/"):
-		return fmt.Errorf("tlsdecoy: WebSocket path %q must start with /", path)
+		return errors.New("tlsdecoy: WebSocket path must start with /")
 	case path == "/":
 		return errors.New(`tlsdecoy: WebSocket path cannot be "/" - that is the decoy site's own path`)
 	case path == "/favicon.ico":
 		return errors.New("tlsdecoy: WebSocket path cannot be /favicon.ico - the decoy serves it")
 	case strings.HasSuffix(path, "/"):
-		return fmt.Errorf("tlsdecoy: WebSocket path %q must not end with / - a trailing slash claims the whole subtree and hides it from the decoy", path)
+		return errors.New("tlsdecoy: WebSocket path must not end with / - a trailing slash claims the whole subtree and hides it from the decoy")
 	case strings.ContainsAny(path, " \t"):
-		return fmt.Errorf("tlsdecoy: WebSocket path %q must not contain whitespace", path)
+		return errors.New("tlsdecoy: WebSocket path must not contain whitespace")
 	case strings.ContainsAny(path, "{}"):
-		return fmt.Errorf("tlsdecoy: WebSocket path %q uses the ServeMux wildcard syntax; the endpoint is compared literally, so a wildcard matches requests the upgrade then refuses", path)
+		return errors.New("tlsdecoy: WebSocket path uses ServeMux wildcard syntax and must be literal")
 	case strings.ContainsAny(path, "?#"):
-		return fmt.Errorf("tlsdecoy: WebSocket path %q contains %q or %q, which are not part of a path - the query and the fragment never reach the server's path comparison", path, "?", "#")
+		return errors.New("tlsdecoy: query and fragment are not part of a path")
 	case strings.Contains(path, "%"):
-		return fmt.Errorf("tlsdecoy: WebSocket path %q is percent-encoded; the comparison is against the decoded path, so write the decoded form", path)
+		return errors.New("tlsdecoy: WebSocket path is percent-encoded, use the decoded path")
 	}
 
 	if i := strings.IndexFunc(path, func(r rune) bool { return r < 0x20 || r == 0x7f }); i >= 0 {
-		return fmt.Errorf("tlsdecoy: WebSocket path %q contains a control character at offset %d", path, i)
+		return fmt.Errorf("tlsdecoy: WebSocket path contains a control character at offset %d", i)
 	}
 	if cleaned := stdpath.Clean(path); cleaned != path {
-		return fmt.Errorf("tlsdecoy: WebSocket path %q is not canonical (net/http would redirect it to %q, and the upgrade compares the path exactly)", path, cleaned)
+		return errors.New("tlsdecoy: WebSocket path is not canonical, remove redundant slashes and dot segments")
 	}
 
 	return registrable(path)
@@ -134,8 +134,8 @@ func ValidatePath(path string) error {
 // incomplete for a release.
 func registrable(pattern string) (err error) {
 	defer func() {
-		if r := recover(); r != nil {
-			err = fmt.Errorf("tlsdecoy: WebSocket path %q is not a pattern net/http accepts: %v", pattern, r)
+		if recover() != nil {
+			err = errors.New("tlsdecoy: WebSocket path is not a pattern net/http accepts")
 		}
 	}()
 	http.NewServeMux().Handle(pattern, http.NotFoundHandler())
@@ -150,6 +150,19 @@ func NewListener(cfg Config) (*Listener, error) {
 
 // NewListenerWithEarlyData can accept WebSocket frames before the upgrade response.
 func NewListenerWithEarlyData(cfg Config, earlyData bool) (*Listener, error) {
+	return NewListenerWithOptions(cfg, ListenerOptions{EarlyData: earlyData})
+}
+
+// ListenerOptions controls early WebSocket frames and TLS failure reporting.
+type ListenerOptions struct {
+	EarlyData bool
+	// OnTLSHandshakeFailure runs once per handshake failure reported by net/http.
+	// It may run concurrently and must return promptly.
+	OnTLSHandshakeFailure func()
+}
+
+// NewListenerWithOptions starts the listener with the supplied options.
+func NewListenerWithOptions(cfg Config, opts ListenerOptions) (*Listener, error) {
 	if err := ValidatePath(cfg.WSPath); err != nil {
 		return nil, err
 	}
@@ -174,7 +187,7 @@ func NewListenerWithEarlyData(cfg Config, earlyData bool) (*Listener, error) {
 		tlsListener: tlsListener,
 		conns:       make(chan net.Conn, 64),
 		done:        make(chan struct{}),
-		upgrader:    ws.NewUpgraderWithEarlyData(ws.UpgraderOpts{Path: cfg.WSPath, Subprotocols: cfg.Subprotocols, WriteBufferSize: cfg.MaxFrame}, earlyData),
+		upgrader:    ws.NewUpgraderWithEarlyData(ws.UpgraderOpts{Path: cfg.WSPath, Subprotocols: cfg.Subprotocols, WriteBufferSize: cfg.MaxFrame}, opts.EarlyData),
 	}
 
 	decoy, err := newDecoyHandler(cfg)
@@ -202,7 +215,7 @@ func NewListenerWithEarlyData(cfg Config, earlyData bool) (*Listener, error) {
 	l.cancelHTTP = cancelHTTP
 	l.server = &http.Server{
 		Handler:     l.trackHandlers(mux),
-		ErrorLog:    newServerErrorLog(cfg.Logger),
+		ErrorLog:    newServerErrorLog(cfg.Logger, opts.OnTLSHandshakeFailure),
 		BaseContext: func(net.Listener) context.Context { return httpCtx },
 		ConnContext: func(ctx context.Context, conn net.Conn) context.Context {
 			return context.WithValue(ctx, listenerConnKey{}, conn)

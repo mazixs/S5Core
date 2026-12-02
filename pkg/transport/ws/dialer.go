@@ -7,10 +7,11 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"net/url"
+	"strings"
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/mazixs/S5Core/internal/redactedurl"
 	"github.com/mazixs/S5Core/internal/utls"
 	utlslib "github.com/refraction-networking/utls"
 )
@@ -22,7 +23,7 @@ type DialOpts struct {
 	// Host overrides the Host header (optional, for domain fronting).
 	Host string
 	// ServerName is the name sent in SNI and verified against the
-	// certificate. Empty falls back to Host and then to the host in URL.
+	// certificate. Empty falls back to the hostname in Host and then in URL.
 	//
 	// Host used to decide the SNI on its own, which made one setting do two
 	// unrelated things: a deployment that set Host to front a CDN silently
@@ -35,7 +36,9 @@ type DialOpts struct {
 	UserAgent string
 	// Subprotocols requested via Sec-WebSocket-Protocol.
 	Subprotocols []string
-	// TLSConfig for the underlying TLS connection.
+	// TLSConfig configures standard crypto/tls. With TLSFingerprint, use
+	// RootCAs, ServerName and PinSHA256 instead. A non-nil TLSConfig
+	// together with a fingerprint is a configuration error.
 	TLSConfig *tls.Config
 	// TLSFingerprint selects a browser TLS fingerprint (e.g. "chrome", "firefox").
 	// Requires a wss URL. If empty, standard crypto/tls is used.
@@ -44,8 +47,8 @@ type DialOpts struct {
 	// else: it replaces the system roots rather than adding to them, which is
 	// what a self-signed deployment wants. Nil keeps the system roots.
 	RootCAs *x509.CertPool
-	// PinSHA256 pins the server's public key (hex SHA-256 of its SPKI). The
-	// chain still has to verify; a pin only narrows what is accepted.
+	// PinSHA256 pins the server's public key (hex SHA-256 of its SPKI).
+	// Pins require a wss URL with certificate verification enabled.
 	PinSHA256 []string
 	// ReadLimit bounds one message from the server. Zero means
 	// DefaultReadLimit; a negative value removes the limit.
@@ -58,12 +61,11 @@ type DialOpts struct {
 
 // Dialer owns TLS session caches for one immutable endpoint and trust
 // configuration. Construct a new Dialer when endpoint, SNI, CA, pin or browser
-// fingerprint changes. Each instance has independent crypto/tls and uTLS caches.
+// fingerprint changes. Each instance has its own cache for its TLS stack.
 //
-// Only the crypto/tls path ever resumes. Browser presets carry no resumption
-// extension, so with TLS_FINGERPRINT every dial is a full handshake with the
-// preset's JA4 and the uTLS cache stays unused. Without a fingerprint
-// crypto/tls does not spend a TLS 1.3 ticket: dials that start before a fresh
+// Browser presets carry no resumption extension, so each dial with such a
+// preset is a full handshake and the uTLS cache stays unused. Without a
+// fingerprint crypto/tls does not spend a TLS 1.3 ticket: dials that start before a fresh
 // ticket arrives offer the same PSK identity in clear text, which links them
 // for a passive observer (session_cache_test.go).
 type Dialer struct{ opts DialOpts }
@@ -78,6 +80,10 @@ func NewDialer(opts DialOpts) *Dialer {
 	if opts.RootCAs != nil {
 		opts.RootCAs = opts.RootCAs.Clone()
 	}
+	if opts.TLSFingerprint != "" {
+		opts.utlsSessionCache = utlslib.NewLRUClientSessionCache(16)
+		return &Dialer{opts: opts}
+	}
 	if opts.TLSConfig == nil {
 		opts.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 	} else {
@@ -88,7 +94,6 @@ func NewDialer(opts DialOpts) *Dialer {
 		opts.TLSConfig.NextProtos = append([]string(nil), opts.TLSConfig.NextProtos...)
 	}
 	opts.TLSConfig.ClientSessionCache = tls.NewLRUClientSessionCache(16)
-	opts.utlsSessionCache = utlslib.NewLRUClientSessionCache(16)
 	return &Dialer{opts: opts}
 }
 
@@ -146,16 +151,17 @@ func DialContext(ctx context.Context, opts DialOpts) (*Conn, error) {
 	} else {
 		dialer.NetDialContext = wrapDial(dialer.NetDialContext)
 	}
-	wsConn, resp, err := dialer.DialContext(ctx, target, headers)
+	var progress dialProgress
+	traceCtx := progress.trace(ctx, strings.HasPrefix(target, "wss:"), dialer.NetDialTLSContext != nil)
+	wsConn, resp, err := dialer.DialContext(traceCtx, target, headers)
 	if stopCancel != nil && !stopCancel() {
 		<-canceled
 	}
-	if ctx.Err() != nil {
-		if wsConn != nil {
-			_ = wsConn.Close()
-		}
-		err = ctx.Err()
+	ctxErr := ctx.Err()
+	if ctxErr != nil && wsConn != nil {
+		_ = wsConn.Close()
 	}
+	err = progress.failure(err, ctxErr)
 	if resp != nil && resp.Body != nil {
 		// Тело ответа на апгрейд не читается ни в одной ветке; без закрытия
 		// соединение с неудачным рукопожатием остается в пуле keep-alive.
@@ -179,9 +185,9 @@ func dialError(err error, resp *http.Response) error {
 // NetDialTLSContext, with the same configuration and the same checks, so
 // that the dial hook sees where the plaintext upgrade request ends.
 func newGorillaDialer(opts DialOpts, ownTLS bool) (*websocket.Dialer, string, http.Header, error) {
-	u, err := url.Parse(opts.URL)
+	u, err := redactedurl.Parse(opts.URL)
 	if err != nil {
-		return nil, "", nil, fmt.Errorf("ws dial: invalid url: %w", err)
+		return nil, "", nil, fmt.Errorf("ws dial: %w", err)
 	}
 
 	dialer := &websocket.Dialer{
@@ -203,8 +209,12 @@ func newGorillaDialer(opts DialOpts, ownTLS bool) (*websocket.Dialer, string, ht
 	}
 
 	serverName := opts.ServerName
-	if serverName == "" {
+	if serverName == "" && opts.Host != "" {
 		serverName = opts.Host
+		// HTTP Host can include a port. TLS verifies just the hostname.
+		if host, _, err := net.SplitHostPort(opts.Host); err == nil && host != "" {
+			serverName = host
+		}
 	}
 	if serverName == "" {
 		serverName = u.Hostname()
@@ -214,10 +224,16 @@ func newGorillaDialer(opts DialOpts, ownTLS bool) (*websocket.Dialer, string, ht
 	if err != nil {
 		return nil, "", nil, fmt.Errorf("ws dial: %w", err)
 	}
+	if pinCheck != nil && u.Scheme != "wss" {
+		return nil, "", nil, fmt.Errorf("ws dial: TLS pins require a wss URL")
+	}
 
 	if opts.TLSFingerprint != "" {
 		if u.Scheme != "wss" {
 			return nil, "", nil, fmt.Errorf("ws dial: TLS fingerprint requires a wss URL")
+		}
+		if opts.TLSConfig != nil {
+			return nil, "", nil, fmt.Errorf("ws dial: TLSFingerprint cannot use TLSConfig. Set RootCAs, ServerName or PinSHA256 on DialOpts")
 		}
 		// Gorilla skips its TLS layer when NetDialTLSContext supplies it.
 		dialer.NetDialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -242,23 +258,30 @@ func newGorillaDialer(opts DialOpts, ownTLS bool) (*websocket.Dialer, string, ht
 		if opts.RootCAs != nil {
 			tlsCfg.RootCAs = opts.RootCAs
 		}
-		if pinCheck != nil {
-			// On VerifyConnection, so that a connection resumed from a
-			// session ticket is pinned like any other (see NewPinChecker),
-			// and chained onto whatever the caller already set rather than
-			// over it: this is the caller's own tls.Config, and silently
-			// dropping a check it installed would be a worse surprise than
-			// the one being fixed.
-			if prev := tlsCfg.VerifyConnection; prev != nil {
-				tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
-					if err := prev(cs); err != nil {
-						return err
-					}
+		// A caller-supplied verification callback can reject with any error,
+		// including one without an x509 type.
+		if verify := tlsCfg.VerifyPeerCertificate; verify != nil {
+			tlsCfg.VerifyPeerCertificate = func(rawCerts [][]byte, chains [][]*x509.Certificate) error {
+				return verificationFailure(verify(rawCerts, chains))
+			}
+		}
+		if pinCheck != nil && tlsCfg.InsecureSkipVerify {
+			return nil, "", nil, fmt.Errorf("ws dial: TLS pins require certificate verification. Set RootCAs for a private CA")
+		}
+		// VerifyConnection also runs on resumed sessions. Honor the caller's
+		// policy before checking our pin.
+		if verify := tlsCfg.VerifyConnection; verify != nil {
+			tlsCfg.VerifyConnection = func(cs tls.ConnectionState) error {
+				if err := verify(cs); err != nil {
+					return verificationFailure(err)
+				}
+				if pinCheck != nil {
 					return pinCheck(cs)
 				}
-			} else {
-				tlsCfg.VerifyConnection = pinCheck
+				return nil
 			}
+		} else {
+			tlsCfg.VerifyConnection = pinCheck
 		}
 		if ownTLS && u.Scheme == "wss" {
 			dialer.NetDialTLSContext = dialTLS(tlsCfg)
@@ -269,7 +292,7 @@ func newGorillaDialer(opts DialOpts, ownTLS bool) (*websocket.Dialer, string, ht
 	return dialer, u.String(), headers, nil
 }
 
-// dialTLS is the handshake gorilla v1.5.3 performs itself (client.go,
+// dialTLS is the handshake gorilla performs itself (client.go,
 // tls_handshake.go): same configuration, same session cache, same
 // ClientHello.
 func dialTLS(cfg *tls.Config) func(context.Context, string, string) (net.Conn, error) {
@@ -281,12 +304,12 @@ func dialTLS(cfg *tls.Config) func(context.Context, string, string) (net.Conn, e
 		tc := tls.Client(raw, cfg.Clone())
 		if err := tc.HandshakeContext(ctx); err != nil {
 			_ = raw.Close()
-			return nil, err
+			return nil, &stageError{stageTLS, err}
 		}
 		if !cfg.InsecureSkipVerify {
 			if err := tc.VerifyHostname(cfg.ServerName); err != nil {
 				_ = tc.Close()
-				return nil, err
+				return nil, &stageError{stageVerify, err}
 			}
 		}
 		return tc, nil
