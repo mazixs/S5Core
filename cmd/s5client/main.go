@@ -45,15 +45,16 @@ const (
 )
 
 type clientParams struct {
-	MaxConnections int    `env:"CLIENT_MAX_CONNECTIONS" envDefault:"1024"`
-	ListenAddr     string `env:"CLIENT_LISTEN_ADDR" envDefault:"127.0.0.1:1080"`
-	ServerAddr     string `env:"SERVER_ADDR" envDefault:""`
-	ProxyUser      string `env:"PROXY_USER" envDefault:""`
-	ProxyPass      string `env:"PROXY_PASS" envDefault:""`
-	AuthMode       string `env:"PROXY_AUTH_MODE" envDefault:"auto"`
-	PSK            string `env:"OBFS_PSK" envDefault:""`
-	MaxPadding     int    `env:"OBFS_MAX_PADDING" envDefault:"256"`
-	MTU            int    `env:"OBFS_MTU" envDefault:"1400"`
+	MaxConnections   int    `env:"CLIENT_MAX_CONNECTIONS" envDefault:"1024"`
+	ListenAddr       string `env:"CLIENT_LISTEN_ADDR" envDefault:"127.0.0.1:1080"`
+	ServerAddr       string `env:"SERVER_ADDR" envDefault:""`
+	IngressFallbacks string `env:"INGRESS_FALLBACKS"`
+	ProxyUser        string `env:"PROXY_USER" envDefault:""`
+	ProxyPass        string `env:"PROXY_PASS" envDefault:""`
+	AuthMode         string `env:"PROXY_AUTH_MODE" envDefault:"auto"`
+	PSK              string `env:"OBFS_PSK" envDefault:""`
+	MaxPadding       int    `env:"OBFS_MAX_PADDING" envDefault:"256"`
+	MTU              int    `env:"OBFS_MTU" envDefault:"1400"`
 	// NodeID must match the server's OBFS_NODE_ID. It is not sent anywhere;
 	// it goes into the key derivation, so a wrong one fails like a wrong
 	// PSK (plan task Ф5-4).
@@ -206,8 +207,11 @@ type clientParams struct {
 	// policy is the shared decision state built from Transport; transport
 	// is what it chose for this attempt. Both are unexported for the same
 	// reason as rootCAs.
-	policy    *clientPolicy
-	transport transportKind
+	policy           *clientPolicy
+	transport        transportKind
+	ingressEndpoints []ingressEndpoint
+	ingress          *ingressPool
+	ingressIndex     int
 	// noFastOpen keeps this attempt off TCP Fast Open whatever FastOpen
 	// says (tfo.go).
 	noFastOpen bool
@@ -228,6 +232,8 @@ type clientParams struct {
 
 // tunnelSetup is what a setup keeps across its tunnels.
 type tunnelSetup interface {
+	// hasLeft includes an application that left before a tunnel was attached.
+	hasLeft() bool
 	// abandoned says the tunnel failed because the application it was for
 	// left and the setup closed it: that tells the transport policy nothing
 	// about the path.
@@ -378,6 +384,12 @@ func prepare(cfg *clientParams) bool {
 		return false
 	}
 	cfg.policy = policy
+	endpoints, err := ingressEndpoints(*cfg)
+	if err != nil {
+		slog.Error("Ingress failover configuration is not usable", "error", err)
+		return false
+	}
+	cfg.ingressEndpoints = endpoints
 	return true
 }
 
@@ -459,6 +471,10 @@ func run(ctx context.Context, cfg clientParams) error {
 	defer stopAccept()
 	go minutes.run(acceptCtx, boot)
 	spares.start(acceptCtx, cfg)
+	if len(cfg.ingressEndpoints) > 1 {
+		cfg.ingress = newIngressPool(acceptCtx, cfg.ingressEndpoints)
+		go cfg.ingress.monitor(cfg)
+	}
 
 	go func() {
 		select {
@@ -904,6 +920,9 @@ const (
 type tunnelError struct {
 	phase tunnelPhase
 	err   error
+	// beforeRequest marks an outer dial failure before application bytes
+	// could have been sent to this ingress.
+	beforeRequest bool
 	// retryable: the setup may be repeated on a fresh transport without the
 	// application or the transport policy hearing of it (mayRetry).
 	retryable bool
@@ -987,6 +1006,9 @@ func failedDialStage(err error, cfg clientParams, phase tunnelPhase) string {
 // user's own machine, where it is the only way to tell which site stalled;
 // docs/design/observability-policy.md governs the server, not the client.
 func logTunnelFailure(err error, dest string, cfg clientParams) {
+	if cfg.ingress != nil {
+		cfg.ingress.notify(cfg, err)
+	}
 	phase := tunnelPhaseOf(err)
 	minutes.setupFailed(phase)
 	attrs := []any{
@@ -1107,6 +1129,10 @@ var dialServer = func(cfg clientParams) (net.Conn, error) {
 		ctx, cancel = context.WithTimeout(ctx, budget)
 		defer cancel()
 	}
+	return dialTransport(ctx, cfg)
+}
+
+func dialTransport(ctx context.Context, cfg clientParams) (net.Conn, error) {
 	if cfg.usesWS() {
 		if earlyDataKnown(cfg) {
 			return dialWSEarly(ctx, cfg)
@@ -1209,7 +1235,7 @@ func handshakeTunnel(cfg clientParams, connectReq []byte, open func(clientParams
 	setupStart := time.Now()
 	serverConn, onSpare, err := open(cfg)
 	if err != nil {
-		return nil, onSpare, &tunnelError{phase: phaseDial, err: err}
+		return nil, onSpare, &tunnelError{phase: phaseDial, err: err, beforeRequest: true}
 	}
 	// Here, after the spare and the early upgrade are told apart by their
 	// type, and before anything is sent.
@@ -1296,6 +1322,9 @@ func handshakeTunnel(cfg clientParams, connectReq []byte, open func(clientParams
 		return nil, onSpare, methodRefused(method)
 	}
 
+	if len(connectReq) == 0 {
+		return obfsConn, onSpare, nil
+	}
 	// Forward CONNECT request
 	if _, err := obfsConn.Write(connectReq); err != nil {
 		obfsConn.Close()

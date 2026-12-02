@@ -173,6 +173,7 @@ behaviour: `Config.DenyPrivateDest` is false unless the application sets it.
 | `CLIENT_LISTEN_ADDR` | String | `127.0.0.1:1080` | Local address to accept plain SOCKS5 connections. There is no local authentication: a non-loopback address exposes a proxy to anyone who can reach it. Bind to loopback unless access is restricted externally. |
 | `CLIENT_MAX_CONNECTIONS` | Integer | `1024` | Maximum active local connections, including incomplete handshakes. Excess connections are closed. Non-positive values use the default. |
 | `SERVER_ADDR` | String | *Required* | Remote S5Core server obfs address (e.g., `203.0.113.10:27015`) - the host and port the server's `OBFS_PORT` listens on. |
+| `INGRESS_FALLBACKS` | String | *Empty* | Up to eight comma-separated backup IP addresses for the same S5Core server. Use an IP and port in `SERVER_ADDR`. For WebSocket, use that primary IP in `WS_URL`. Each backup uses the original transport port, URL path and query, HTTP Host and TLS certificate identity. The same CA, pins and credentials apply. |
 | `PROXY_USER` | String | *Empty* | Username for authenticating with the S5Core server. |
 | `PROXY_AUTH_MODE` | String | `auto` | `auto` preserves existing negotiation; `member-only` requires a valid member ID/key and no password fields, and pipelines CONNECT; `password-fallback` requires user/pass and waits for the selected method (one additional greeting RTT when member authentication wins). It cannot recover from an invalid tunnel key. |
 | `PROXY_PASS` | String | *Empty* | Password for authenticating with the S5Core server. The server calls the same setting `PROXY_PASSWORD`; it also accepts `PROXY_PASS` and says so in its log. |
@@ -244,6 +245,12 @@ Before using a spare connection on Windows, the client checks whether the peer h
 > application with a SOCKS5 error (`0x06`, TTL expired) and writes one WARN
 > naming the destination and the phase that expired: `dial`, `greeting`, `auth`,
 > `connect` or `connect_reply`. An explicit credential refusal is `auth_rejected`; it confirms a completed encrypted SOCKS5 exchange and is not evidence that UDP or the tunnel format failed.
+
+For example, set `SERVER_ADDR=192.0.2.10:28479` and `INGRESS_FALLBACKS=192.0.2.11,192.0.2.12` when all three addresses lead to the same server. In full-tunnel mode each address needs a route through the physical uplink. The bundled Windows launcher installs these routes for IPv4 addresses.
+
+With failover enabled, the client checks the selected transport at startup, 5 to 8 seconds after the last check, and after a setup failure. A probe has 1.5 seconds to open a fresh session and complete the encrypted SOCKS greeting and any password check. It then closes without requesting a destination. Two failed probes on the active address start a search through the backups. The first one to pass becomes active for that transport. An explicit SOCKS credential refusal stops the search and pauses automatic probes on both transports for ten minutes. Applications can still connect during that pause. A destination error does not trigger a switch.
+
+Existing TCP streams and UDP associations keep their original connection. A new request can retry once on a confirmed backup if its initial dial failed before sending the request. The client stays on a working backup until that address fails.
 
 > **UDP support:** `s5client` handles an application's SOCKS5 UDP Associate
 > (`0x03`) through a local UDP socket. With `UDP_PORT` enabled on the server

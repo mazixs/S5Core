@@ -570,6 +570,7 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 		// that one is accepted. The datagrams held for it follow the new
 		// request.
 		refusal := serverReply[1]
+		refusingEndpoint := nativeKey(cfg)
 		setup.detach()
 		_ = obfsConn.Close()
 		if setup.hasLeft() {
@@ -589,7 +590,9 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 			failed(&tunnelError{phase: phaseConnectReply, err: err})
 			return
 		}
-		if serverReply[1] == socks5Success {
+		// A retry accepted on another ingress says nothing about whether
+		// either endpoint supports native UDP.
+		if serverReply[1] == socks5Success && nativeKey(cfg) == refusingEndpoint {
 			rememberNoNative(cfg, fmt.Sprintf("0x84 refused with %#x", refusal))
 		}
 	}

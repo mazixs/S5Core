@@ -177,6 +177,27 @@ function Resolve-WssEndpoint([string]$Url, [string]$ServerHost, [string]$ServerI
     return [pscustomobject]@{ IP = $ip; Port = $uri.Port; Environment = $environment }
 }
 
+function Get-IngressFallbackIPv4([string]$Fallbacks, [string]$ServerIp) {
+    if ([string]::IsNullOrWhiteSpace($Fallbacks)) { return }
+    $values = $Fallbacks.Split(',')
+    if ($values.Count -gt 8) { throw 'INGRESS_FALLBACKS supports at most eight alternate addresses.' }
+    $seen = @{ $ServerIp = $true }
+    foreach ($value in $values) {
+        $address = $value.Trim()
+        $ip = $null
+        # TryParse also accepts legacy IPv4 forms that the Go client rejects.
+        if (-not [Net.IPAddress]::TryParse($address, [ref]$ip) -or
+            $ip.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetwork -or
+            $ip.IPAddressToString -cne $address -or $address -eq '0.0.0.0' -or
+            $ip.GetAddressBytes()[0] -in (224..239)) {
+            throw 'INGRESS_FALLBACKS requires individual IPv4 server addresses in the Windows tunnel.'
+        }
+        if ($seen.ContainsKey($address)) { throw 'INGRESS_FALLBACKS contains a duplicate ingress address.' }
+        $seen[$address] = $true
+        $address
+    }
+}
+
 function Get-PrimaryRoute {
     $route = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix "0.0.0.0/0" |
         Where-Object { $_.NextHop -and $_.NextHop -ne "0.0.0.0" } |
@@ -817,6 +838,8 @@ function Start-Tunnel {
     $primary = Get-PrimaryRoute
     $serverIp = Resolve-ServerIPv4 $Config.ServerHost
     $wss = if ($env:TRANSPORT -ne 'obfs') { Resolve-WssEndpoint $env:WS_URL $Config.ServerHost $serverIp }
+    $ingressAddresses = @($serverIp) + @(Get-IngressFallbackIPv4 $env:INGRESS_FALLBACKS $serverIp)
+    if ($wss -and $wss.IP -notin $ingressAddresses) { $ingressAddresses += $wss.IP }
 
     $state = [pscustomobject]@{
         StartedAt            = Get-Date
@@ -862,9 +885,8 @@ function Start-Tunnel {
         Disable-PhysicalIPv6 -State $state
         Export-DefaultRoutes -State $state
 
-        Add-ManagedRoute -State $state -DestinationPrefix "$serverIp/32" -InterfaceIndex $primary.InterfaceIndex -NextHop $primary.Gateway -RouteMetric 1
-        if ($wss -and $wss.IP -ne $serverIp) {
-            Add-ManagedRoute -State $state -DestinationPrefix "$($wss.IP)/32" -InterfaceIndex $primary.InterfaceIndex -NextHop $primary.Gateway -RouteMetric 1
+        foreach ($address in $ingressAddresses) {
+            Add-ManagedRoute -State $state -DestinationPrefix "$address/32" -InterfaceIndex $primary.InterfaceIndex -NextHop $primary.Gateway -RouteMetric 1
         }
         Export-State $state
 

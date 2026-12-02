@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -349,10 +351,13 @@ func (cfg clientParams) effectiveTransport() transportKind {
 // policy chooses now and the shape it was advised. A request that depends on
 // the transport is built from it before dialAttempt.
 func (cfg clientParams) attempt() clientParams {
-	if cfg.policy == nil {
-		return cfg
+	if cfg.policy != nil {
+		cfg = cfg.policy.apply(cfg)
 	}
-	return cfg.policy.apply(cfg)
+	if cfg.ingress != nil {
+		cfg = cfg.ingress.apply(cfg)
+	}
+	return cfg
 }
 
 // dialAttempt is dialObfsTunnel under the policy: the outcome is fed back so
@@ -361,7 +366,14 @@ func (cfg clientParams) attempt() clientParams {
 // tests build their configuration by hand - it is dialObfsTunnel and nothing
 // else.
 func dialAttempt(attempt clientParams, connectReq []byte) (net.Conn, clientParams, error) {
+	var setupStart time.Time
+	if attempt.ingress != nil {
+		setupStart = time.Now()
+	}
 	conn, err := dialObfsTunnel(attempt, connectReq)
+	if attempt.ingress != nil && err != nil {
+		conn, attempt, err = attempt.ingress.retryDial(attempt, connectReq, err, setupStart)
+	}
 	if attempt.policy == nil {
 		return conn, attempt, err
 	}
@@ -377,4 +389,33 @@ func dialAttempt(attempt clientParams, connectReq []byte) (net.Conn, clientParam
 		attempt.policy.onSuccess(attempt)
 	}
 	return conn, attempt, nil
+}
+
+// Retry only a request that could not have reached the server. Confirming
+// the alternate and completing its setup share the original setup deadline.
+func (p *ingressPool) retryDial(cfg clientParams, req []byte, original error, started time.Time) (net.Conn, clientParams, error) {
+	failure, ok := errors.AsType[*tunnelError](original)
+	if !ok || !failure.beforeRequest || (cfg.setup != nil && cfg.setup.hasLeft()) {
+		return nil, cfg, original
+	}
+	deadline := started.Add(cfg.HandshakeTimeout)
+	if cfg.HandshakeTimeout <= 0 {
+		// An unlimited primary handshake still bounds the extra failover work.
+		deadline = time.Now().Add(ingressRetryBudget)
+	}
+	ctx, cancel := context.WithDeadline(p.ctx, deadline)
+	defer cancel()
+	p.refreshContext(ctx, cfg)
+	next := p.apply(cfg)
+	remaining := time.Until(deadline)
+	if next.ingressIndex == cfg.ingressIndex || remaining <= 0 || ctx.Err() != nil || (cfg.setup != nil && cfg.setup.hasLeft()) {
+		return nil, cfg, original
+	}
+	// A fresh transport that waits for the upgrade cannot trigger another
+	// speculative spare/early replay. Keep the peer's CONNECT reply under
+	// the remaining deadline, without changing the caller's configuration.
+	retry := waitingForUpgrade(next)
+	retry.HandshakeTimeout = remaining
+	conn, _, err := handshakeTunnel(retry, req, dialFresh)
+	return conn, next, err
 }
