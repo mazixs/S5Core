@@ -66,14 +66,18 @@ function Stop-ManagedProcesses {}
 function Set-DnsClientServerAddress {}
 function Get-NetRoute($DestinationPrefix) { if ($routes.ContainsKey($DestinationPrefix)) { $routes[$DestinationPrefix] } }
 function New-NetRoute($DestinationPrefix, $NextHop) {
+    if ($DestinationPrefix -eq $failedPrefix) { throw 'Route creation failed for test.' }
     $routes.Add($DestinationPrefix, [pscustomobject]@{ DestinationPrefix = $DestinationPrefix; NextHop = $NextHop; InterfaceAlias = 'test' })
 }
 function Remove-NetRoute { process { $routes.Remove($_.DestinationPrefix) } }
 function Get-NetAdapter { $null }
 $saved = $null
+$failedPrefix = $null
+$originalFallbacks = $env:INGRESS_FALLBACKS
 $originalUrl, $originalHost, $originalName, $originalTransport = $env:WS_URL, $env:WS_HOST, $env:SERVER_NAME, $env:TRANSPORT
 try {
     $env:TRANSPORT = 'auto'
+    $env:INGRESS_FALLBACKS = $null
     $env:WS_HOST = $null
     $env:SERVER_NAME = $null
     $env:WS_URL = 'wss://localhost:8443/path%2Fpart?token=sample-marker&x=%2B'
@@ -86,6 +90,36 @@ try {
     if (-not $routes.ContainsKey('127.0.0.1/32') -or $saved.AddedRoutes.Count -ne 3) { throw 'Incorrect tunnel routes.' }
     Stop-TunnelInternal $saved
     if ($routes.Count -ne 1 -or -not $routes.ContainsKey('192.0.2.12/32')) { throw 'Original routes were not restored.' }
+
+    $env:TRANSPORT = 'obfs'
+    $env:WS_URL = 'wss://unused.invalid/ws'
+    $env:INGRESS_FALLBACKS = '192.0.2.14, 192.0.2.15'
+    $routes['192.0.2.15/32'] = [pscustomobject]@{ DestinationPrefix = '192.0.2.15/32'; NextHop = $gateway }
+    $null = Start-Tunnel 6>&1
+    if ($routes['192.0.2.14/32'].NextHop -ne $gateway -or
+        ($saved.AddedRoutes.DestinationPrefix -join ',') -ne '192.0.2.14/32,0.0.0.0/1,128.0.0.0/1') {
+        throw 'Ingress route did not use the physical gateway before the tunnel routes.'
+    }
+    Stop-TunnelInternal $saved
+    $failedPrefix = '0.0.0.0/1'
+    try {
+        $null = Start-Tunnel 6>&1
+        throw 'Expected a route error.'
+    } catch { if ($_.Exception.Message -ne 'Route creation failed for test.') { throw } }
+    if ($routes.Count -ne 2 -or -not $routes.ContainsKey('192.0.2.12/32') -or -not $routes.ContainsKey('192.0.2.15/32')) {
+        throw 'Failed startup did not restore existing ingress routes.'
+    }
+    $failedPrefix = $null
+    $tooMany = (1..9 | ForEach-Object { "192.0.2.$_" }) -join ','
+    foreach ($bad in '::1', 'not-an-ip', '192.0.2.014', '0.0.0.0', '239.0.0.1', '192.0.2.12', '192.0.2.14,192.0.2.14', '192.0.2.14,', $tooMany) {
+        $env:INGRESS_FALLBACKS = $bad
+        $childEnvironment = $null
+        try {
+            $null = Start-Tunnel 6>&1
+            throw 'Invalid fallback accepted.'
+        } catch { if ($_.Exception.Message -notlike 'INGRESS_FALLBACKS*') { throw } }
+        if ($null -ne $childEnvironment -or $saved -or $routes.Count -ne 2) { throw 'Invalid ingress changed tunnel state.' }
+    }
 
     $env:WS_HOST = 'http.example.test:8443'
     $env:SERVER_NAME = 'tls.example.test'
@@ -103,5 +137,6 @@ try {
         }
     }
 } finally {
+    $env:INGRESS_FALLBACKS = $originalFallbacks
     $env:WS_URL, $env:WS_HOST, $env:SERVER_NAME, $env:TRANSPORT = $originalUrl, $originalHost, $originalName, $originalTransport
 }

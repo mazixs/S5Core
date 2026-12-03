@@ -404,6 +404,34 @@ func TestAServerThatPredatesNativeIsAskedOnce(t *testing.T) {
 	}
 }
 
+func TestNativeRefusalAndRetryOnDifferentIngressesAreNotCached(t *testing.T) {
+	alternate, server := startTunnelServer(t, true)
+	primary, _ := startOldServer(t, server.ObfsPSK, nil, refuseUDP{})
+	cfg := nativeParams(primary, server.ObfsPSK)
+	cfg.OptimisticConnect = false // wait for the alternate's reply
+	endpoints := []clientParams{cfg, nativeParams(alternate, server.ObfsPSK)}
+	for _, endpoint := range endpoints {
+		t.Cleanup(func() { noNative.Delete(nativeKey(endpoint)) })
+	}
+	dial := func(attempt clientParams, req []byte) (net.Conn, clientParams, error) {
+		if req[1] == socks5.UDPTunnelCommand {
+			attempt.ServerAddr = alternate
+		}
+		return dialAttempt(attempt, req)
+	}
+	app, handler := tcpPair(t)
+	req := []byte{5, socks5.UDPNativeCommand, 0, 1, 0, 0, 0, 0, 0, 0}
+	runUDPAssociate(t, handler, "", cfg.attempt(), req, dial)
+	if reply := readAppReply(t, app); reply[1] != socks5Success {
+		t.Fatalf("alternate refused the UDP association: %x", reply)
+	}
+	for _, endpoint := range endpoints {
+		if got := udpCommandFor(endpoint); got != socks5.UDPNativeCommand {
+			t.Fatalf("next association to %s asks for %#x, want 0x84", endpoint.ServerAddr, got)
+		}
+	}
+}
+
 // A 2.3 server whose rules refuse UDP answers 0x84 as a 2.2 one does. The
 // retry by 0x83 is refused too, so the association ends for the application
 // and the server is not taken for one without native: the next association asks
