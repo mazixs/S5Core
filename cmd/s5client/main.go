@@ -473,7 +473,6 @@ func run(ctx context.Context, cfg clientParams) error {
 	spares.start(acceptCtx, cfg)
 	if len(cfg.ingressEndpoints) > 1 {
 		cfg.ingress = newIngressPool(acceptCtx, cfg.ingressEndpoints)
-		go cfg.ingress.monitor(cfg)
 	}
 
 	go func() {

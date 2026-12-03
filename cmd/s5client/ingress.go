@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"math/rand/v2"
 	"net"
 	"net/netip"
 	"net/url"
@@ -121,7 +120,6 @@ type ingressPool struct {
 	ctx            context.Context
 	endpoints      []ingressEndpoint
 	probe          func(context.Context, clientParams) error
-	wakeup         chan clientParams
 	mu             sync.Mutex
 	obfs, wss      ingressState
 	authRetryAfter time.Time
@@ -129,7 +127,7 @@ type ingressPool struct {
 
 func newIngressPool(ctx context.Context, endpoints []ingressEndpoint) *ingressPool {
 	return &ingressPool{
-		ctx: ctx, endpoints: endpoints, probe: probeIngress, wakeup: make(chan clientParams, 2),
+		ctx: ctx, endpoints: endpoints, probe: probeIngress,
 	}
 }
 
@@ -155,30 +153,12 @@ func (p *ingressPool) withEndpoint(cfg clientParams, index int) clientParams {
 	return cfg
 }
 
-func (p *ingressPool) monitor(cfg clientParams) {
-	p.refresh(cfg.attempt())
-	for {
-		timer := time.NewTimer(5*time.Second + rand.N(3*time.Second))
-		select {
-		case <-p.ctx.Done():
-			timer.Stop()
-			return
-		case attempt := <-p.wakeup:
-			timer.Stop()
-			p.refresh(attempt)
-		case <-timer.C:
-			p.refresh(cfg.attempt())
-		}
-	}
-}
-
 func (p *ingressPool) notify(cfg clientParams, err error) {
-	if !ingressPathFailure(err) || !countsAgainstThePath(err) {
-		return
-	}
-	select {
-	case p.wakeup <- cfg:
-	default:
+	switch {
+	case tunnelPhaseOf(err) == phaseAuthRejected:
+		p.pauseAfterRejection()
+	case ingressPathFailure(err) && countsAgainstThePath(err):
+		p.startCheck(cfg)
 	}
 }
 
@@ -195,32 +175,43 @@ func (p *ingressPool) refresh(cfg clientParams) {
 }
 
 func (p *ingressPool) refreshContext(ctx context.Context, cfg clientParams) {
-	s := p.state(cfg)
-	p.mu.Lock()
-	now := time.Now()
-	if s.active != cfg.ingressIndex || ctx.Err() != nil || now.Before(s.retryAfter) || now.Before(p.authRetryAfter) {
-		p.mu.Unlock()
+	if ctx.Err() != nil {
 		return
 	}
-	if pending := s.checking; pending != nil {
-		p.mu.Unlock()
+	if done := p.startCheck(cfg); done != nil {
 		select {
 		case <-ctx.Done():
-		case <-pending:
+		case <-done:
 		}
-		return
 	}
-	s.checking = make(chan struct{})
-	p.mu.Unlock()
+}
 
-	next, exhausted := p.findHealthy(ctx, cfg)
+// Each check follows a real setup failure. A caller may stop waiting at its own
+// deadline while the shared check continues for later requests.
+func (p *ingressPool) startCheck(cfg clientParams) <-chan struct{} {
+	s := p.state(cfg)
 	p.mu.Lock()
-	switched := ctx.Err() == nil && next != s.active && !time.Now().Before(p.authRetryAfter)
+	defer p.mu.Unlock()
+	now := time.Now()
+	if s.active != cfg.ingressIndex || p.ctx.Err() != nil || now.Before(s.retryAfter) || now.Before(p.authRetryAfter) {
+		return nil
+	}
+	if s.checking == nil {
+		s.checking = make(chan struct{})
+		go p.check(cfg, s)
+	}
+	return s.checking
+}
+
+func (p *ingressPool) check(cfg clientParams, s *ingressState) {
+	next := p.findHealthy(p.ctx, cfg)
+	p.mu.Lock()
+	now := time.Now()
+	switched := p.ctx.Err() == nil && next != s.active && !now.Before(p.authRetryAfter)
 	if switched {
 		s.active = next
-	}
-	if exhausted && ctx.Err() == nil {
-		s.retryAfter = time.Now().Add(ingressRetryDelay)
+	} else {
+		s.retryAfter = now.Add(ingressRetryDelay)
 	}
 	close(s.checking)
 	s.checking = nil
@@ -231,31 +222,37 @@ func (p *ingressPool) refreshContext(ctx context.Context, cfg clientParams) {
 	}
 }
 
-func (p *ingressPool) findHealthy(ctx context.Context, cfg clientParams) (index int, exhausted bool) {
+func (p *ingressPool) findHealthy(ctx context.Context, cfg clientParams) int {
 	current := cfg.ingressIndex
 	// A single failed exchange, including a timeout, does not change the route.
 	for range 2 {
 		err, stop := p.probeIfAllowed(ctx, cfg)
 		if stop || !ingressPathFailure(err) {
-			return current, false
+			return current
 		}
 	}
 	for step := 1; step < len(p.endpoints); step++ {
 		next := (current + step) % len(p.endpoints)
 		err, stop := p.probeIfAllowed(ctx, p.withEndpoint(cfg, next))
 		if stop {
-			return current, false
+			return current
 		}
 		if err == nil {
-			return next, false
+			return next
 		}
 	}
-	return current, true
+	return current
 }
 
 // All ingress addresses and transports use the same credentials. An explicit
-// rejection pauses probes across them so an idle client with a stale password
-// cannot repeatedly consume the server's authentication failure allowance.
+// rejection pauses checks across them to protect the server's authentication
+// failure allowance.
+func (p *ingressPool) pauseAfterRejection() {
+	p.mu.Lock()
+	p.authRetryAfter = time.Now().Add(ingressAuthBackoff)
+	p.mu.Unlock()
+}
+
 func (p *ingressPool) probeIfAllowed(ctx context.Context, cfg clientParams) (err error, stop bool) {
 	p.mu.Lock()
 	paused := time.Now().Before(p.authRetryAfter)
@@ -268,9 +265,7 @@ func (p *ingressPool) probeIfAllowed(ctx context.Context, cfg clientParams) (err
 	}
 	err = p.probe(ctx, cfg)
 	if tunnelPhaseOf(err) == phaseAuthRejected {
-		p.mu.Lock()
-		p.authRetryAfter = time.Now().Add(ingressAuthBackoff)
-		p.mu.Unlock()
+		p.pauseAfterRejection()
 		return err, true
 	}
 	return err, false

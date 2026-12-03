@@ -48,7 +48,9 @@ func TestIngressRetryUsesRemainingSetupTime(t *testing.T) {
 
 func TestIngressRetryBoundsProbeWithUnlimitedHandshake(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		pool := newIngressPool(t.Context(), []ingressEndpoint{{}, {}})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		pool := newIngressPool(ctx, []ingressEndpoint{{}, {}})
 		cfg := clientParams{}
 		before := time.Now()
 		original := &tunnelError{phase: phaseDial, beforeRequest: true}
@@ -59,6 +61,7 @@ func TestIngressRetryBoundsProbeWithUnlimitedHandshake(t *testing.T) {
 			return original
 		}
 		_, used, err := pool.retryDial(cfg, connectRequest(), original, before)
+		synctest.Wait()
 		if kept := errors.Is(err, original); !kept || used.ingressIndex != 0 || probes != 1 || time.Since(before) != ingressRetryBudget {
 			t.Fatalf("unlimited handshake retry: original error = %t, addr = %d, probes = %d, elapsed = %v", kept, used.ingressIndex, probes, time.Since(before))
 		}
@@ -179,7 +182,6 @@ func TestIngressAuthRejectionPausesAllProbes(t *testing.T) {
 					t.Fatalf("probes before rejection = %d, want %d", calls.Load(), tc.expected)
 				}
 				healthy.Store(true)
-				go pool.monitor(cfg)
 				pool.notify(wss, down)
 				pool.refresh(wss)
 				_, _, _ = pool.retryDial(cfg, connectRequest(), down, time.Now())
@@ -198,20 +200,27 @@ func TestIngressAuthRejectionPausesAllProbes(t *testing.T) {
 }
 
 func TestIngressAuthRejectionAtDeadlineStillPausesProbes(t *testing.T) {
-	pool := newIngressPool(t.Context(), []ingressEndpoint{{}, {}})
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	calls := 0
-	pool.probe = func(context.Context, clientParams) error {
-		calls++
-		cancel() // The caller's budget elapsed as the server sent its rejection.
-		return &tunnelError{phase: phaseAuthRejected}
-	}
-	pool.refreshContext(ctx, clientParams{})
-	pool.refresh(clientParams{transport: transportWS})
-	if calls != 1 {
-		t.Fatalf("made %d probes after an explicit rejection", calls)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		pool := newIngressPool(t.Context(), []ingressEndpoint{{}, {}})
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		calls := 0
+		pool.probe = func(context.Context, clientParams) error {
+			calls++
+			time.Sleep(2 * time.Second)
+			return &tunnelError{phase: phaseAuthRejected}
+		}
+		check := pool.startCheck(clientParams{})
+		pool.refreshContext(ctx, clientParams{})
+		if ctx.Err() == nil {
+			t.Fatal("returned before caller's deadline")
+		}
+		<-check
+		pool.refresh(clientParams{transport: transportWS})
+		if calls != 1 {
+			t.Fatalf("made %d probes after an explicit rejection", calls)
+		}
+	})
 }
 
 func TestIngressRejectionStopsOtherTransportCheckingAlternates(t *testing.T) {
