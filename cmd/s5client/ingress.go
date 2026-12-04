@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -17,11 +18,13 @@ import (
 )
 
 const (
-	maxIngressFallbacks = 8
-	ingressProbeTimeout = 1500 * time.Millisecond
-	ingressRetryBudget  = 5 * time.Second
-	ingressRetryDelay   = 2 * time.Second
-	ingressAuthBackoff  = 10 * time.Minute
+	maxIngressFallbacks     = 8
+	maxIngressIPs           = 8
+	ingressRotationCooldown = 5 * time.Second
+	ingressProbeTimeout     = 1500 * time.Millisecond
+	ingressRetryBudget      = 5 * time.Second
+	ingressRetryDelay       = 2 * time.Second
+	ingressAuthBackoff      = 10 * time.Minute
 )
 
 type ingressEndpoint struct {
@@ -33,75 +36,102 @@ type ingressEndpoint struct {
 }
 
 func ingressEndpoints(cfg clientParams) ([]ingressEndpoint, error) {
-	if strings.TrimSpace(cfg.IngressFallbacks) == "" {
+	option, list, limit := "INGRESS_FALLBACKS", strings.TrimSpace(cfg.IngressFallbacks), maxIngressFallbacks
+	if cfg.IngressRotation {
+		if list != "" {
+			return nil, fmt.Errorf("INGRESS_FALLBACKS cannot be combined with INGRESS_ROTATION")
+		}
+		option, list, limit = "INGRESS_IPS", strings.TrimSpace(cfg.IngressIPs), maxIngressIPs
+		if list == "" {
+			return nil, fmt.Errorf("INGRESS_ROTATION requires at least one address in INGRESS_IPS")
+		}
+	}
+	if list == "" {
 		return nil, nil
 	}
 	primary, err := netip.ParseAddrPort(cfg.ServerAddr)
 	if err != nil || primary.Port() == 0 || !validIngressIP(primary.Addr()) {
-		return nil, fmt.Errorf("INGRESS_FALLBACKS requires an IP and port in SERVER_ADDR")
+		return nil, fmt.Errorf("%s requires an IP and port in SERVER_ADDR", option)
 	}
-	if strings.Count(cfg.IngressFallbacks, ",") >= maxIngressFallbacks {
-		return nil, fmt.Errorf("INGRESS_FALLBACKS accepts at most %d addresses", maxIngressFallbacks)
+	numIPs := strings.Count(list, ",") + 1
+	if numIPs > limit {
+		return nil, fmt.Errorf("%s accepts at most %d addresses", option, limit)
 	}
 	var wsURL *url.URL
 	if cfg.WSUrl != "" && cfg.Transport != string(transportObfs) {
 		wsURL, err = redactedurl.Parse(cfg.WSUrl)
 		if err != nil {
-			return nil, fmt.Errorf("parse WS_URL for ingress failover: %w", err)
+			return nil, fmt.Errorf("parse WS_URL for ingress selection: %w", err)
 		}
 		if (wsURL.Scheme != "ws" && wsURL.Scheme != "wss") || wsURL.User != nil || wsURL.Fragment != "" {
-			return nil, fmt.Errorf("INGRESS_FALLBACKS requires a ws or wss endpoint without user info or a fragment")
+			return nil, fmt.Errorf("%s requires a ws or wss endpoint without user info or a fragment", option)
 		}
 		host, err := netip.ParseAddr(wsURL.Hostname())
 		if err != nil || host.Unmap() != primary.Addr().Unmap() {
-			return nil, fmt.Errorf("INGRESS_FALLBACKS requires WS_URL and SERVER_ADDR to use the same IP")
+			return nil, fmt.Errorf("%s requires WS_URL and SERVER_ADDR to use the same IP", option)
 		}
 	}
 
-	endpoints := []ingressEndpoint{{
+	original := ingressEndpoint{
 		serverAddr: cfg.ServerAddr, wsURL: cfg.WSUrl, wsDialer: cfg.wsDialer,
 		wsHost: cfg.WSHost, serverName: cfg.ServerName,
-	}}
-	seen := []netip.Addr{primary.Addr().Unmap()}
-	for entry := range strings.SplitSeq(cfg.IngressFallbacks, ",") {
+	}
+	primaryIP := primary.Addr().Unmap()
+	endpoints := make([]ingressEndpoint, 0, numIPs+1)
+	var seen []netip.Addr
+	if !cfg.IngressRotation {
+		endpoints = append(endpoints, original)
+		seen = append(seen, primaryIP)
+	}
+	for position, entry := range strings.Split(list, ",") {
 		ip, err := netip.ParseAddr(strings.TrimSpace(entry))
 		if err != nil || !validIngressIP(ip) {
-			return nil, fmt.Errorf("invalid IP address in INGRESS_FALLBACKS at position %d", len(endpoints))
+			return nil, fmt.Errorf("invalid IP address in %s at position %d", option, position+1)
 		}
 		ip = ip.Unmap()
 		if slices.Contains(seen, ip) {
-			return nil, fmt.Errorf("duplicate IP address in INGRESS_FALLBACKS: %s", ip)
+			return nil, fmt.Errorf("duplicate IP address in %s: %s", option, ip)
 		}
 		seen = append(seen, ip)
-		endpoint := ingressEndpoint{serverAddr: netip.AddrPortFrom(ip, primary.Port()).String()}
-		if wsURL != nil {
-			alternate := wsURL.Clone()
-			switch port := wsURL.Port(); {
-			case port != "":
-				alternate.Host = net.JoinHostPort(ip.String(), port)
-			case ip.Is6():
-				alternate.Host = "[" + ip.String() + "]"
-			default:
-				alternate.Host = ip.String()
-			}
-			opts := cfg.wsOptions()
-			opts.URL = alternate.String()
-			// Only the dial address changes. Keep the primary HTTP authority
-			// and certificate identity when the profile left them implicit.
-			if opts.Host == "" {
-				opts.Host = wsURL.Host
-				if opts.ServerName == "" {
-					opts.ServerName = wsURL.Hostname()
-				}
-			}
-			endpoint.wsURL, endpoint.wsHost, endpoint.serverName = opts.URL, opts.Host, opts.ServerName
-			if cfg.WSTLSSessionCache {
-				endpoint.wsDialer = ws.NewDialer(opts)
-			}
+		endpoint := original
+		if ip != primaryIP {
+			endpoint = alternateIngress(cfg, wsURL, netip.AddrPortFrom(ip, primary.Port()))
 		}
 		endpoints = append(endpoints, endpoint)
 	}
 	return endpoints, nil
+}
+
+func alternateIngress(cfg clientParams, wsURL *url.URL, addr netip.AddrPort) ingressEndpoint {
+	endpoint := ingressEndpoint{serverAddr: addr.String()}
+	if wsURL == nil {
+		return endpoint
+	}
+	ip := addr.Addr()
+	alternate := wsURL.Clone()
+	switch port := wsURL.Port(); {
+	case port != "":
+		alternate.Host = net.JoinHostPort(ip.String(), port)
+	case ip.Is6():
+		alternate.Host = "[" + ip.String() + "]"
+	default:
+		alternate.Host = ip.String()
+	}
+	opts := cfg.wsOptions()
+	opts.URL = alternate.String()
+	// Only the dial address changes. Keep the primary HTTP authority
+	// and certificate identity when the profile left them implicit.
+	if opts.Host == "" {
+		opts.Host = wsURL.Host
+		if opts.ServerName == "" {
+			opts.ServerName = wsURL.Hostname()
+		}
+	}
+	endpoint.wsURL, endpoint.wsHost, endpoint.serverName = opts.URL, opts.Host, opts.ServerName
+	if cfg.WSTLSSessionCache {
+		endpoint.wsDialer = ws.NewDialer(opts)
+	}
+	return endpoint
 }
 
 func validIngressIP(ip netip.Addr) bool {
@@ -112,6 +142,9 @@ type ingressState struct {
 	active     int
 	checking   chan struct{}
 	retryAfter time.Time
+
+	cursor    int
+	restUntil [maxIngressIPs]time.Time
 }
 
 // Both transports can require different addresses on the same network.
@@ -120,6 +153,7 @@ type ingressPool struct {
 	ctx            context.Context
 	endpoints      []ingressEndpoint
 	probe          func(context.Context, clientParams) error
+	rotate         bool
 	mu             sync.Mutex
 	obfs, wss      ingressState
 	authRetryAfter time.Time
@@ -140,9 +174,42 @@ func (p *ingressPool) state(cfg clientParams) *ingressState {
 
 func (p *ingressPool) apply(cfg clientParams) clientParams {
 	p.mu.Lock()
-	index := p.state(cfg).active
+	s := p.state(cfg)
+	index := s.active
+	if p.rotate {
+		cfg.ingressSelectedAt = time.Now()
+		index = p.availableIngress(s, s.cursor, -1, cfg.ingressSelectedAt)
+		if index < 0 {
+			// When every address is resting, give one the next real request.
+			index = s.cursor
+		}
+		s.cursor = (index + 1) % len(p.endpoints)
+	}
 	p.mu.Unlock()
 	return p.withEndpoint(cfg, index)
+}
+
+// availableIngress scans the ordered rotation once. The caller holds p.mu.
+func (p *ingressPool) availableIngress(state *ingressState, start, skip int, now time.Time) int {
+	for offset := range p.endpoints {
+		index := (start + offset) % len(p.endpoints)
+		if index != skip && !now.Before(state.restUntil[index]) {
+			return index
+		}
+	}
+	return -1
+}
+
+func (p *ingressPool) rotationRetry(cfg clientParams) clientParams {
+	p.mu.Lock()
+	selectedAt := time.Now()
+	next := p.availableIngress(p.state(cfg), cfg.ingressIndex+1, cfg.ingressIndex, selectedAt)
+	p.mu.Unlock()
+	if next < 0 {
+		return cfg
+	}
+	cfg.ingressSelectedAt = selectedAt
+	return p.withEndpoint(cfg, next)
 }
 
 func (p *ingressPool) withEndpoint(cfg clientParams, index int) clientParams {
@@ -154,6 +221,19 @@ func (p *ingressPool) withEndpoint(cfg clientParams, index int) clientParams {
 }
 
 func (p *ingressPool) notify(cfg clientParams, err error) {
+	if p.rotate {
+		if ingressPathFailure(err) && countsAgainstThePath(err) && !errors.Is(err, context.Canceled) {
+			p.mu.Lock()
+			restUntil := &p.state(cfg).restUntil[cfg.ingressIndex]
+			// A connection chosen before this cooldown ended can fail late.
+			// Only a selection made after it ended can start a new one.
+			if !cfg.ingressSelectedAt.Before(*restUntil) {
+				*restUntil = time.Now().Add(ingressRotationCooldown)
+			}
+			p.mu.Unlock()
+		}
+		return
+	}
 	switch {
 	case tunnelPhaseOf(err) == phaseAuthRejected:
 		p.pauseAfterRejection()
@@ -193,7 +273,7 @@ func (p *ingressPool) startCheck(cfg clientParams) <-chan struct{} {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
-	if s.active != cfg.ingressIndex || p.ctx.Err() != nil || now.Before(s.retryAfter) || now.Before(p.authRetryAfter) {
+	if p.rotate || s.active != cfg.ingressIndex || p.ctx.Err() != nil || now.Before(s.retryAfter) || now.Before(p.authRetryAfter) {
 		return nil
 	}
 	if s.checking == nil {
