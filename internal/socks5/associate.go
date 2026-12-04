@@ -710,13 +710,14 @@ func (s *Server) handleUDPTcpmux(ctx context.Context, conn conn, req *Request) e
 			s.udpDrop(req, UDPDropPrivate)
 			return true
 		}
-		nw, err := egress.current().WriteToUDPAddrPort(payload, dest)
+		socket := egress.current()
+		nw, err := socket.WriteToUDPAddrPort(payload, dest)
 		if err != nil {
 			s.udpTargetWriteError(req, err)
 			return true
 		}
+		egress.sentToTarget(socket)
 		s.udpTargetOut(req)
-		egress.sentToTarget()
 		req.end.target(dest)
 		if st := meter.inbound(nw); st != SessionAllowed {
 			t.stop(s.endOfAssociation(req, st))

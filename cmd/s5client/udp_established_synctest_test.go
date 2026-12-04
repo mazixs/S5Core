@@ -9,7 +9,6 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
-	"time"
 )
 
 type finWritingPipe struct {
@@ -111,19 +110,25 @@ func wantEstablished(t *testing.T, logs *syncBuffer, established bool) {
 	}
 }
 
-// gatedTunnel holds the handler where it clears the setup deadline, the first
-// thing it does once it has read the server's reply, until the test opens the
-// gate. closed says the setup closed the tunnel: the application had left.
+// gatedTunnel holds the last read of the server's reply before the setup
+// hands over the connection. Closed reports cancellation by the application.
 type gatedTunnel struct {
 	net.Conn
-	gate   chan struct{}
-	closed chan struct{}
-	once   sync.Once
+	remaining int
+	gate      chan struct{}
+	closed    chan struct{}
+	once      sync.Once
 }
 
-func (c *gatedTunnel) SetDeadline(t time.Time) error {
-	<-c.gate
-	return c.Conn.SetDeadline(t)
+func (c *gatedTunnel) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if c.remaining > 0 {
+		c.remaining -= n
+		if c.remaining == 0 {
+			<-c.gate
+		}
+	}
+	return n, err
 }
 
 func (c *gatedTunnel) Close() error {
@@ -166,7 +171,9 @@ func TestTheClosingLineNeverPrecedesEstablished(t *testing.T) {
 			logs := captureLogs(t)
 			var gated *gatedTunnel
 			app, server, done := pipeAssociation(t, true, func(c net.Conn) net.Conn {
-				gated = &gatedTunnel{Conn: c, gate: make(chan struct{}), closed: make(chan struct{})}
+				gated = &gatedTunnel{
+					Conn: c, remaining: len(udpTunnelReply), gate: make(chan struct{}), closed: make(chan struct{}),
+				}
 				return gated
 			})
 			readAppReply(t, app)

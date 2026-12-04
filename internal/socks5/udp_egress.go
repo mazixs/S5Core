@@ -30,17 +30,13 @@ type rotatingUDP struct {
 
 	conn atomic.Pointer[net.UDPConn]
 
-	// tx counts datagrams sent to targets since the current socket opened; rx
-	// counts replies from targets over the association's whole life; n counts
-	// rotations. openedAt is when the current socket opened, in unix
-	// nanoseconds.
-	tx       atomic.Int64
-	rx       atomic.Int64
-	n        atomic.Int64
-	openedAt atomic.Int64
+	rx atomic.Int64 // replies across the whole association
+	n  atomic.Int64 // rotations across the whole association
 
-	mu     sync.Mutex
-	closed bool
+	mu        sync.Mutex
+	closed    bool
+	tx        int64     // successful sends on the current socket
+	firstSend time.Time // when its reply window started
 }
 
 func newRotatingUDP(bindIP net.IP) (*rotatingUDP, error) {
@@ -50,7 +46,6 @@ func newRotatingUDP(bindIP net.IP) (*rotatingUDP, error) {
 		return nil, err
 	}
 	e.conn.Store(c)
-	e.openedAt.Store(time.Now().UnixNano())
 	return e, nil
 }
 
@@ -75,13 +70,35 @@ func (e *rotatingUDP) replaced(c *net.UDPConn) bool {
 	return !e.closed && e.conn.Load() != c
 }
 
-func (e *rotatingUDP) sentToTarget() { e.tx.Add(1) }
+func (e *rotatingUDP) sentToTarget(socket *net.UDPConn) {
+	if e.rx.Load() != 0 {
+		// Once any destination replies, rotation is permanently disarmed.
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed || e.current() != socket {
+		return
+	}
+	if e.tx == 0 {
+		e.firstSend = time.Now()
+	}
+	e.tx++
+}
 
 // gotReply counts a reply and reports whether it is the association's first.
 // The first reply after at least one rotation is the hole found and left,
 // the one event worth a line in the log, whenever it comes: the watcher may
 // have run out of draws by then.
-func (e *rotatingUDP) gotReply() bool { return e.rx.Add(1) == 1 }
+func (e *rotatingUDP) gotReply() bool {
+	if e.rx.Load() > 0 {
+		e.rx.Add(1)
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.rx.Add(1) == 1
+}
 
 // replied counts a reply and logs the first one that follows a rotation.
 func (e *rotatingUDP) replied(log *slog.Logger) {
@@ -101,27 +118,19 @@ func (e *rotatingUDP) rotations() int64 { return e.n.Load() }
 
 // deadLongEnough reports the rotation condition: nothing has ever answered,
 // at least minTx datagrams have gone out on the current socket, and it has
-// been open at least window. minTx keeps a single stray datagram from arming
-// the rotation.
-func (e *rotatingUDP) deadLongEnough(now time.Time, minTx int64, window time.Duration) bool {
-	if e.rx.Load() > 0 {
-		return false
-	}
-	if e.tx.Load() < minTx {
-		return false
-	}
-	opened := time.Unix(0, e.openedAt.Load())
-	return now.Sub(opened) >= window
+// been sending for at least one reply window. The caller holds mu.
+func (e *rotatingUDP) deadLongEnough(now time.Time) bool {
+	return e.rx.Load() == 0 && e.tx >= udpRotateMinTx && now.Sub(e.firstSend) >= udpRotateWindow
 }
 
 // rotate replaces the socket with a fresh one and reports whether it did. The
 // new socket is opened before the old is closed, so a reader blocked on the old
 // one wakes to find the new one already in place. A closed association does not
 // rotate.
-func (e *rotatingUDP) rotate() (bool, error) {
+func (e *rotatingUDP) rotate(now time.Time) (bool, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.closed {
+	if e.closed || !e.deadLongEnough(now) {
 		return false, nil
 	}
 	c, err := e.open()
@@ -130,8 +139,8 @@ func (e *rotatingUDP) rotate() (bool, error) {
 	}
 	old := e.conn.Swap(c)
 	e.n.Add(1)
-	e.tx.Store(0)
-	e.openedAt.Store(time.Now().UnixNano())
+	e.tx = 0
+	e.firstSend = time.Time{}
 	if old != nil {
 		_ = old.Close()
 	}
@@ -183,12 +192,12 @@ func watchDeadEgress(ctx context.Context, e *rotatingUDP, rotated func(int)) {
 			if e.recvCount() > 0 || rotations >= udpRotateMax {
 				return
 			}
-			if !e.deadLongEnough(now, udpRotateMinTx, udpRotateWindow) {
-				continue
-			}
-			ok, err := e.rotate()
-			if err != nil || !ok {
+			ok, err := e.rotate(now)
+			if err != nil {
 				return
+			}
+			if !ok {
+				continue
 			}
 			rotations++
 			if rotated != nil {

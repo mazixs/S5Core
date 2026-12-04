@@ -32,7 +32,7 @@ func TestARotatingSocketOpensAndCloses(t *testing.T) {
 }
 
 // Rotation only arms when nothing has answered, enough has been sent, and the
-// socket has been open long enough.
+// socket has sent long enough to see a reply.
 func TestTheRotationGate(t *testing.T) {
 	e, err := newRotatingUDP(net.IPv4zero)
 	if err != nil {
@@ -41,36 +41,39 @@ func TestTheRotationGate(t *testing.T) {
 	defer e.Close()
 
 	now := time.Now()
-	e.openedAt.Store(now.Add(-2 * time.Second).UnixNano())
 
-	if e.deadLongEnough(now, udpRotateMinTx, udpRotateWindow) {
+	if e.deadLongEnough(now) {
 		t.Fatal("armed with nothing sent")
 	}
-	e.sentToTarget()
-	if e.deadLongEnough(now, udpRotateMinTx, udpRotateWindow) {
+	e.sentToTarget(e.current())
+	if e.deadLongEnough(now) {
 		t.Fatal("armed below the minimum sent")
 	}
-	e.sentToTarget()
-	if !e.deadLongEnough(now, udpRotateMinTx, udpRotateWindow) {
+	e.sentToTarget(e.current())
+	if e.deadLongEnough(e.firstSend.Add(udpRotateWindow - time.Nanosecond)) {
+		t.Fatal("first sends did not get a reply window")
+	}
+	now = e.firstSend.Add(udpRotateWindow)
+	if !e.deadLongEnough(now) {
 		t.Fatal("did not arm although dead")
 	}
 	// A single reply disarms it for good.
 	e.gotReply()
-	if e.deadLongEnough(now, udpRotateMinTx, udpRotateWindow) {
+	if e.deadLongEnough(now) {
 		t.Fatal("still armed after a reply")
 	}
 }
 
-// A socket freshly open has not been dead long enough yet.
+// A socket that just sent its first datagrams must wait for replies.
 func TestAFreshSocketDoesNotRotate(t *testing.T) {
 	e, err := newRotatingUDP(net.IPv4zero)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer e.Close()
-	e.sentToTarget()
-	e.sentToTarget()
-	if e.deadLongEnough(time.Now(), udpRotateMinTx, udpRotateWindow) {
+	e.sentToTarget(e.current())
+	e.sentToTarget(e.current())
+	if e.deadLongEnough(time.Now()) {
 		t.Fatal("armed within the window")
 	}
 }
@@ -85,10 +88,10 @@ func TestRotateReplacesTheSocket(t *testing.T) {
 	}
 	defer e.Close()
 	old := e.current()
-	e.sentToTarget()
-	e.sentToTarget()
+	e.sentToTarget(e.current())
+	e.sentToTarget(e.current())
 
-	ok, err := e.rotate()
+	ok, err := e.rotate(e.firstSend.Add(udpRotateWindow))
 	if err != nil || !ok {
 		t.Fatalf("rotate: ok=%v err=%v", ok, err)
 	}
@@ -99,8 +102,12 @@ func TestRotateReplacesTheSocket(t *testing.T) {
 	if e.rotations() != 1 {
 		t.Fatalf("rotations %d, want 1", e.rotations())
 	}
-	if e.tx.Load() != 0 {
-		t.Fatalf("sent count %d, want 0 after rotation", e.tx.Load())
+	if e.tx != 0 {
+		t.Fatalf("sent count %d, want 0 after rotation", e.tx)
+	}
+	e.sentToTarget(old)
+	if e.tx != 0 || !e.firstSend.IsZero() {
+		t.Fatal("late send on replaced socket started the new socket reply window")
 	}
 	if !e.replaced(old) {
 		t.Fatal("replaced should see the old socket as replaced")
@@ -142,7 +149,7 @@ func TestAClosedEgressDoesNotRotate(t *testing.T) {
 	}
 	c := e.current()
 	_ = e.Close()
-	if ok, err := e.rotate(); ok || err != nil {
+	if ok, err := e.rotate(time.Now()); ok || err != nil {
 		t.Fatalf("rotate after close: ok=%v err=%v", ok, err)
 	}
 	if e.replaced(c) {
@@ -157,10 +164,10 @@ func TestTheWatcherRotatesUntilAReplyComes(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer e.Close()
-	// Pre-age the socket and mark it as sending, so the first tick arms.
-	e.sentToTarget()
-	e.sentToTarget()
-	e.openedAt.Store(time.Now().Add(-2 * time.Second).UnixNano())
+	// Give the first sends an expired reply window so the first tick arms.
+	e.sentToTarget(e.current())
+	e.sentToTarget(e.current())
+	e.firstSend = time.Now().Add(-2 * time.Second)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -196,9 +203,9 @@ func TestTheWatcherGivesUpAfterTheLastDraw(t *testing.T) {
 	}
 	defer e.Close()
 	arm := func() {
-		e.sentToTarget()
-		e.sentToTarget()
-		e.openedAt.Store(time.Now().Add(-2 * time.Second).UnixNano())
+		e.sentToTarget(e.current())
+		e.sentToTarget(e.current())
+		e.firstSend = time.Now().Add(-2 * time.Second)
 	}
 	arm()
 
@@ -249,7 +256,9 @@ func TestTheFirstReplyAfterARotationIsOneInfoLine(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer e.Close()
-	if ok, err := e.rotate(); !ok || err != nil {
+	e.sentToTarget(e.current())
+	e.sentToTarget(e.current())
+	if ok, err := e.rotate(e.firstSend.Add(udpRotateWindow)); !ok || err != nil {
 		t.Fatalf("rotate: ok=%v err=%v", ok, err)
 	}
 	e.replied(log)
