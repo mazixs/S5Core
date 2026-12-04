@@ -139,6 +139,31 @@ class UDPIncidentsTest(unittest.TestCase):
             flow.observe(220 + n / 10, False)
         self.assertFalse(any(flow.observe(223 + n * 2, True) for n in range(20)))
 
+    def test_sustained_gap_can_enter_the_queue_after_a_slot_frees(self):
+        reports = []
+        collector = watch.Collector(0, reports.append, lambda local, peer: None)
+        collector.update_network({("veth-a", LOCAL[0])}, frozenset())
+        second_peer = (PEER[0], PEER[1] + 1)
+        first = "veth-a", LOCAL, PEER
+        second = "veth-a", LOCAL, second_peer
+        for n in range(watch.MIN_DATAGRAMS):
+            for peer in (PEER, second_peer):
+                collector.observe(watch.Packet(200 + n / 10, "veth-a", False, LOCAL, peer), 0)
+                collector.observe(watch.Packet(200 + n / 10, "veth-a", True, peer, LOCAL), 0)
+
+        with patch.object(watch, "MAX_INCIDENTS", 1):
+            for n in range(160):
+                stamp = 201 + n / 2
+                collector.observe(watch.Packet(stamp, "veth-a", False, LOCAL, PEER), 0)
+                collector.observe(watch.Packet(stamp, "veth-a", False, LOCAL, second_peer), 0)
+            self.assertEqual(list(collector.pending), [first])
+            collector.advance(stamp)
+            self.assertEqual(len(reports), 1)
+            collector.observe(watch.Packet(stamp + .5, "veth-a", False, LOCAL, PEER), 0)
+            collector.observe(watch.Packet(stamp + .5, "veth-a", False, LOCAL, second_peer), 0)
+            self.assertEqual(list(collector.pending), [second])
+            self.assertEqual(collector.pending[second].gap_start, 201)
+
     def test_container_replacement_refreshes_addresses_and_excludes_listener(self):
         collector = watch.Collector(0, self.fail)
         collector.update_network({("veth-a", LOCAL[0])}, frozenset({LISTENER_PORT}))
