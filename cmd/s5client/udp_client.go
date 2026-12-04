@@ -306,11 +306,12 @@ type earlyCount struct {
 // close ends the setup. A write that failed behind an accepted request is
 // returned: the tunnel it closed is not one to relay over.
 func (e *udpSetup) close() earlyCount {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	// Keep the tunnel visible to abandon while any early write holds mu.
 	e.tunnelMu.Lock()
 	e.current = nil
 	e.tunnelMu.Unlock()
-	e.mu.Lock()
-	defer e.mu.Unlock()
 	e.closed, e.conn, e.queue = true, nil, nil
 	return earlyCount{taken: e.taken, lost: e.lost, sentBytes: e.takenBytes - e.lostBytes, writeErr: e.writeErr}
 }
@@ -571,8 +572,8 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 		// request.
 		refusal := serverReply[1]
 		refusingEndpoint := nativeKey(cfg)
-		setup.detach()
 		_ = obfsConn.Close()
+		setup.detach()
 		if setup.hasLeft() {
 			return
 		}
@@ -596,8 +597,6 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 			rememberNoNative(cfg, fmt.Sprintf("0x84 refused with %#x", refusal))
 		}
 	}
-	// The tunnel is up; the relay below must not inherit the setup deadline.
-	clearDeadline(obfsConn)
 	if serverReply[1] != 0x00 {
 		slog.Error("Server rejected the UDP association", "command", fmt.Sprintf("%#x", command), "status", serverReply[1])
 		refuse(serverReply)
@@ -625,6 +624,11 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 		failed(&tunnelError{phase: phaseConnectReply, err: early.writeErr})
 		return
 	}
+	if setup.hasLeft() {
+		return
+	}
+	// Early writes must keep the setup deadline until the relay takes over.
+	clearDeadline(obfsConn)
 	stats.sent.Add(uint64(early.taken - early.lost))
 	stats.sentBytes.Add(uint64(early.sentBytes))
 	stats.streamSent.Add(uint64(early.taken - early.lost))

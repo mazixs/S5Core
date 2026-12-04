@@ -351,6 +351,9 @@ func TestAWriteThatFailsAfterTheReplyEndsTheSetup(t *testing.T) {
 		t.Fatal(err)
 	}
 	associationEnded(t, app, done)
+	if tunnel.clearedDeadline {
+		t.Fatal("the setup cleared the deadline of a failed early writer")
+	}
 	if logged(logs, `msg="Tunnel setup failed"`, "writing a datagram behind the request", "broken pipe") != 1 {
 		t.Fatalf("the failed write was logged as:\n%s", logs)
 	}
@@ -363,10 +366,18 @@ func TestAWriteThatFailsAfterTheReplyEndsTheSetup(t *testing.T) {
 // failed, which puts the failure between the reply and the end of setup.
 type failsAfterReply struct {
 	net.Conn
-	remaining int
-	read      chan struct{}
-	failed    chan struct{}
-	once      sync.Once
+	remaining       int
+	read            chan struct{}
+	failed          chan struct{}
+	once            sync.Once
+	clearedDeadline bool
+}
+
+func (c *failsAfterReply) SetDeadline(deadline time.Time) error {
+	if deadline.IsZero() {
+		c.clearedDeadline = true
+	}
+	return c.Conn.SetDeadline(deadline)
 }
 
 func (c *failsAfterReply) Read(b []byte) (int, error) {
