@@ -39,11 +39,11 @@ func ingressEndpoints(cfg clientParams) ([]ingressEndpoint, error) {
 	option, list, limit := "INGRESS_FALLBACKS", strings.TrimSpace(cfg.IngressFallbacks), maxIngressFallbacks
 	if cfg.IngressRotation {
 		if list != "" {
-			return nil, fmt.Errorf("INGRESS_FALLBACKS cannot be combined with INGRESS_ROTATION")
+			return nil, fmt.Errorf("INGRESS_FALLBACKS cannot be combined with INGRESS_CAROUSEL")
 		}
 		option, list, limit = "INGRESS_IPS", strings.TrimSpace(cfg.IngressIPs), maxIngressIPs
 		if list == "" {
-			return nil, fmt.Errorf("INGRESS_ROTATION requires at least one address in INGRESS_IPS")
+			return nil, fmt.Errorf("INGRESS_CAROUSEL requires at least one address in INGRESS_IPS")
 		}
 	}
 	if list == "" {

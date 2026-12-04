@@ -272,7 +272,7 @@ func TestIngressRotationRunsWithOneConfiguredAddress(t *testing.T) {
 		"CLIENT_LISTEN_ADDR":   "127.0.0.1:" + streamPort(t),
 		"OBFS_PSK":             testPSK32,
 		"TRANSPORT":            "ws",
-		"INGRESS_ROTATION":     "true",
+		"INGRESS_CAROUSEL":     "true",
 		"INGRESS_IPS":          working.Hostname(),
 	}}); err != nil {
 		t.Fatal(err)

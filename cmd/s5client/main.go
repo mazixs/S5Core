@@ -49,7 +49,7 @@ type clientParams struct {
 	ListenAddr       string `env:"CLIENT_LISTEN_ADDR" envDefault:"127.0.0.1:1080"`
 	ServerAddr       string `env:"SERVER_ADDR" envDefault:""`
 	IngressFallbacks string `env:"INGRESS_FALLBACKS"`
-	IngressRotation  bool   `env:"INGRESS_ROTATION"`
+	IngressRotation  bool   `env:"INGRESS_CAROUSEL"`
 	IngressIPs       string `env:"INGRESS_IPS"`
 	ProxyUser        string `env:"PROXY_USER" envDefault:""`
 	ProxyPass        string `env:"PROXY_PASS" envDefault:""`

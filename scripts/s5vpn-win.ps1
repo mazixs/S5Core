@@ -181,12 +181,12 @@ function Read-IngressRotation([string]$Value) {
     # Keep the accepted spellings in sync with Go's strconv.ParseBool.
     if ($Value -cin @('1', 't', 'T', 'true', 'TRUE', 'True')) { return $true }
     if ($Value -cin @('', '0', 'f', 'F', 'false', 'FALSE', 'False')) { return $false }
-    throw 'INGRESS_ROTATION must be a boolean (true or false).'
+    throw 'INGRESS_CAROUSEL must be a boolean (true or false).'
 }
 
 function Get-IngressIPv4([string]$Addresses, [string]$Setting, [string]$Primary) {
     if ([string]::IsNullOrWhiteSpace($Addresses)) {
-        if ($Setting -eq 'INGRESS_IPS') { throw 'INGRESS_IPS requires at least one address when INGRESS_ROTATION is enabled.' }
+        if ($Setting -eq 'INGRESS_IPS') { throw 'INGRESS_IPS requires at least one address when INGRESS_CAROUSEL is enabled.' }
         return
     }
     $values = $Addresses.Split(',')
@@ -843,11 +843,11 @@ function Start-Tunnel {
         throw "Tunnel already appears to be active. Run '.\scripts\s5vpn-win.ps1 stop' first."
     }
 
-    $rotation = Read-IngressRotation $env:INGRESS_ROTATION
+    $rotation = Read-IngressRotation $env:INGRESS_CAROUSEL
     $serverIp = Resolve-ServerIPv4 $Config.ServerHost
     if ($rotation) {
         if (-not [string]::IsNullOrWhiteSpace($env:INGRESS_FALLBACKS)) {
-            throw 'INGRESS_ROTATION cannot be used with INGRESS_FALLBACKS. Use INGRESS_IPS for the complete pool.'
+            throw 'INGRESS_CAROUSEL cannot be used with INGRESS_FALLBACKS. Use INGRESS_IPS for the complete pool.'
         }
         $ingressAddresses = @(Get-IngressIPv4 $env:INGRESS_IPS 'INGRESS_IPS')
     } else {
@@ -857,7 +857,7 @@ function Start-Tunnel {
         Resolve-WssEndpoint $env:WS_URL $Config.ServerHost $serverIp -IncludePlain:$rotation
     }
     if ($rotation) {
-        if ($wss -and $wss.IP -ne $serverIp) { throw 'INGRESS_ROTATION requires WS_URL and SERVER_ADDR to use the same IP.' }
+        if ($wss -and $wss.IP -ne $serverIp) { throw 'INGRESS_CAROUSEL requires WS_URL and SERVER_ADDR to use the same IP.' }
     } elseif ($wss -and $wss.IP -notin $ingressAddresses) {
         $ingressAddresses += $wss.IP
     }
