@@ -23,6 +23,7 @@ import (
 type Listener struct {
 	tlsListener net.Listener
 	conns       chan net.Conn
+	pending     chan struct{}
 	server      *http.Server
 	upgrader    *ws.Upgrader
 
@@ -33,6 +34,7 @@ type Listener struct {
 	closeOnce sync.Once
 	closeErr  error
 	done      chan struct{}
+	serveErr  error // set under handlersMu before closing done
 
 	// HTTP shutdown does not wait for hijacked upgrade handlers. Register
 	// handlers under the same lock as closing done so Wait cannot race Add.
@@ -76,6 +78,7 @@ const (
 	decoyReadTimeout       = 30 * time.Second
 	decoyWriteTimeout      = 30 * time.Second
 	decoyIdleTimeout       = 60 * time.Second
+	handoverCapacity       = 64
 )
 
 // ValidatePath reports whether a path can serve as the WebSocket endpoint.
@@ -185,7 +188,8 @@ func NewListenerWithOptions(cfg Config, opts ListenerOptions) (*Listener, error)
 
 	l := &Listener{
 		tlsListener: tlsListener,
-		conns:       make(chan net.Conn, 64),
+		conns:       make(chan net.Conn, handoverCapacity),
+		pending:     make(chan struct{}, handoverCapacity),
 		done:        make(chan struct{}),
 		upgrader:    ws.NewUpgraderWithEarlyData(ws.UpgraderOpts{Path: cfg.WSPath, Subprotocols: cfg.Subprotocols, WriteBufferSize: cfg.MaxFrame}, opts.EarlyData),
 	}
@@ -227,7 +231,16 @@ func NewListenerWithOptions(cfg Config, opts ListenerOptions) (*Listener, error)
 	}
 
 	go func() {
-		_ = l.server.Serve(tlsListener)
+		if err := l.server.Serve(tlsListener); !errors.Is(err, http.ErrServerClosed) {
+			l.handlersMu.Lock()
+			select {
+			case <-l.done:
+			default:
+				l.serveErr = fmt.Errorf("tlsdecoy: serving TLS: %w", err)
+			}
+			l.handlersMu.Unlock()
+			_ = l.Close()
+		}
 	}()
 
 	return l, nil
@@ -239,15 +252,23 @@ func NewListenerWithOptions(cfg Config, opts ListenerOptions) (*Listener, error)
 func (l *Listener) Accept() (net.Conn, error) {
 	select {
 	case <-l.done:
-		return nil, net.ErrClosed
+		return nil, l.acceptError()
 	default:
 	}
 	select {
 	case c := <-l.conns:
+		<-l.pending
 		return c, nil
 	case <-l.done:
-		return nil, net.ErrClosed
+		return nil, l.acceptError()
 	}
+}
+
+func (l *Listener) acceptError() error {
+	if l.serveErr != nil {
+		return l.serveErr
+	}
+	return net.ErrClosed
 }
 
 // Close shuts down the listener and the underlying HTTP server. It is safe to
@@ -278,6 +299,7 @@ func (l *Listener) Close() error {
 		for {
 			select {
 			case c := <-l.conns:
+				<-l.pending
 				_ = c.Close()
 			default:
 				return
@@ -309,6 +331,21 @@ func (l *Listener) Addr() net.Addr {
 }
 
 func (l *Listener) handleWS(w http.ResponseWriter, r *http.Request) {
+	// Reserve a handover slot before Upgrade takes ownership of the socket.
+	// Queued connections and upgrades in flight share the same limit.
+	select {
+	case l.pending <- struct{}{}:
+	default:
+		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+		return
+	}
+	handedOver := false
+	defer func() {
+		if !handedOver {
+			<-l.pending
+		}
+	}()
+
 	// Upgrade hijacks the socket before writing its HTTP response. From
 	// that instant Server.Close no longer owns it, even if Upgrade is still
 	// blocked writing to the peer. Keep cancellation attached until the
@@ -324,6 +361,7 @@ func (l *Listener) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 	select {
 	case l.conns <- c:
+		handedOver = true
 	case <-l.done:
 		// The listener closed between the upgrade and the handover. The
 		// connection is ours to close; before, this send raced with

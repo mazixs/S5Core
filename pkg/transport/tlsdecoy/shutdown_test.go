@@ -167,10 +167,9 @@ func TestCloseDrainsUnacceptedWebSockets(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = l.Close() })
-	// One more than the queue can hold leaves an upgraded handler waiting
-	// to hand over its connection when Close begins.
-	peers := make([]*ws.Conn, 0, cap(l.conns)+1)
-	for range cap(l.conns) + 1 {
+	// Fill the handover queue with admitted connections.
+	peers := make([]*ws.Conn, 0, cap(l.conns))
+	for range cap(l.conns) {
 		peer, err := ws.Dial(ws.DialOpts{URL: "wss://" + l.Addr().String() + "/ws", TLSConfig: &tls.Config{InsecureSkipVerify: true}})
 		if err != nil {
 			t.Fatal(err)

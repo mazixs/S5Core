@@ -378,9 +378,7 @@ func dialAttempt(attempt clientParams, connectReq []byte) (net.Conn, clientParam
 		return conn, attempt, err
 	}
 	if err != nil {
-		if (attempt.setup == nil || !attempt.setup.abandoned()) && countsAgainstThePath(err) {
-			attempt.policy.onFailure(attempt, tunnelPhaseOf(err))
-		}
+		attempt.notePathFailure(err)
 		return nil, attempt, err
 	}
 	// A deferred greeting has not been answered yet: the success is the
@@ -389,6 +387,22 @@ func dialAttempt(attempt clientParams, connectReq []byte) (net.Conn, clientParam
 		attempt.policy.onSuccess(attempt)
 	}
 	return conn, attempt, nil
+}
+
+func (cfg clientParams) notePathFailure(err error) {
+	if cfg.policy == nil || !ingressPathFailure(err) || !countsAgainstThePath(err) ||
+		errors.Is(err, context.Canceled) || (cfg.setup != nil && cfg.setup.abandoned()) {
+		return
+	}
+	if cfg.ingress != nil && cfg.ingress.rotate {
+		cfg.ingress.notify(cfg, err)
+		// An address failed, but the next connection can still use this
+		// transport if the carousel has another eligible address.
+		if cfg.ingress.rotationRetry(cfg).ingressIndex != cfg.ingressIndex {
+			return
+		}
+	}
+	cfg.policy.onFailure(cfg, tunnelPhaseOf(err))
 }
 
 // Retry only a request that could not have reached the server. Confirming
