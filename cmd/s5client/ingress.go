@@ -143,8 +143,11 @@ type ingressState struct {
 	checking   chan struct{}
 	retryAfter time.Time
 
-	cursor    int
-	restUntil [maxIngressIPs]time.Time
+	cursor      int
+	restUntil   [maxIngressIPs]time.Time
+	failedIPs   uint16
+	succeededAt [maxIngressIPs]time.Time
+	round       uint64
 }
 
 // Both transports can require different addresses on the same network.
@@ -178,6 +181,7 @@ func (p *ingressPool) apply(cfg clientParams) clientParams {
 	index := s.active
 	if p.rotate {
 		cfg.ingressSelectedAt = time.Now()
+		cfg.ingressRound = s.round
 		index = p.availableIngress(s, s.cursor, -1, cfg.ingressSelectedAt)
 		if index < 0 {
 			// When every address is resting, give one the next real request.
@@ -203,12 +207,15 @@ func (p *ingressPool) availableIngress(state *ingressState, start, skip int, now
 func (p *ingressPool) rotationRetry(cfg clientParams) clientParams {
 	p.mu.Lock()
 	selectedAt := time.Now()
-	next := p.availableIngress(p.state(cfg), cfg.ingressIndex+1, cfg.ingressIndex, selectedAt)
+	s := p.state(cfg)
+	next := p.availableIngress(s, cfg.ingressIndex+1, cfg.ingressIndex, selectedAt)
+	round := s.round
 	p.mu.Unlock()
 	if next < 0 {
 		return cfg
 	}
 	cfg.ingressSelectedAt = selectedAt
+	cfg.ingressRound = round
 	return p.withEndpoint(cfg, next)
 }
 
@@ -224,7 +231,15 @@ func (p *ingressPool) notify(cfg clientParams, err error) {
 	if p.rotate {
 		if ingressPathFailure(err) && countsAgainstThePath(err) && !errors.Is(err, context.Canceled) {
 			p.mu.Lock()
-			restUntil := &p.state(cfg).restUntil[cfg.ingressIndex]
+			s := p.state(cfg)
+			if cfg.ingressRound != s.round || cfg.ingressSelectedAt.Before(s.succeededAt[cfg.ingressIndex]) {
+				p.mu.Unlock()
+				return
+			}
+			// Track failure evidence independently of the short cooldown.
+			// Slow dials can outlast the cooldown of the previous address.
+			s.failedIPs |= 1 << cfg.ingressIndex
+			restUntil := &s.restUntil[cfg.ingressIndex]
 			// A connection chosen before this cooldown ended can fail late.
 			// Only a selection made after it ended can start a new one.
 			if !cfg.ingressSelectedAt.Before(*restUntil) {
@@ -240,6 +255,31 @@ func (p *ingressPool) notify(cfg clientParams, err error) {
 	case ingressPathFailure(err) && countsAgainstThePath(err):
 		p.startCheck(cfg)
 	}
+}
+
+// rotationExhausted ends the current round once each address has failed.
+// In-flight results from that round cannot immediately rest the transport again.
+func (p *ingressPool) rotationExhausted(cfg clientParams) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s := p.state(cfg)
+	if cfg.ingressRound != s.round || s.failedIPs != (1<<len(p.endpoints))-1 {
+		return false
+	}
+	s.failedIPs = 0
+	s.round++
+	return true
+}
+
+func (p *ingressPool) rotationSucceeded(cfg clientParams) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s := p.state(cfg)
+	if cfg.ingressRound != s.round || cfg.ingressSelectedAt.Before(s.succeededAt[cfg.ingressIndex]) {
+		return
+	}
+	s.succeededAt[cfg.ingressIndex] = cfg.ingressSelectedAt
+	s.failedIPs &^= 1 << cfg.ingressIndex
 }
 
 func ingressPathFailure(err error) bool {

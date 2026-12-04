@@ -81,9 +81,7 @@ func connectOptimistically(clientConn net.Conn, cfg clientParams, req []byte, de
 		minutes.tcpClosed(closedByServer)
 		logTCPClosed(id, dest, cfg, time.Since(setupStart), 0, r.up.n, 0, closedByServer, nil, "reply", refused.code)
 	default:
-		if cfg.policy != nil && countsAgainstThePath(r.awaitErr) {
-			cfg.policy.onFailure(cfg, tunnelPhaseOf(r.awaitErr))
-		}
+		cfg.notePathFailure(r.awaitErr)
 		logTunnelFailure(r.awaitErr, dest, cfg)
 	}
 }

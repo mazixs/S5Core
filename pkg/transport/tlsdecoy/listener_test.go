@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -13,6 +14,39 @@ import (
 	"github.com/mazixs/S5Core/internal/testcert"
 	"github.com/mazixs/S5Core/pkg/transport/ws"
 )
+
+func TestWSHandoverRejectsWhenAdmissionIsFull(t *testing.T) {
+	l := &Listener{pending: make(chan struct{}, 1)}
+	l.pending <- struct{}{}
+	recorder := httptest.NewRecorder()
+	l.handleWS(recorder, httptest.NewRequest(http.MethodGet, "/ws", nil))
+	if recorder.Code != http.StatusServiceUnavailable || len(l.pending) != 1 {
+		t.Fatalf("status = %d, reserved slots = %d", recorder.Code, len(l.pending))
+	}
+}
+
+func TestAcceptReturnsUnexpectedServingError(t *testing.T) {
+	certFile, keyFile, err := testcert.Generate(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := NewListener(Config{Addr: "127.0.0.1:0", CertFile: certFile, KeyFile: keyFile, WSPath: "/ws"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if err := l.tlsListener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-l.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("TLS listener stopped without closing the WSS listener")
+	}
+	if _, err := l.Accept(); !errors.Is(err, net.ErrClosed) || !strings.Contains(err.Error(), "serving TLS") {
+		t.Fatalf("Accept returned %v, want the TLS listener failure", err)
+	}
+}
 
 func TestListener_DecoyAndWS(t *testing.T) {
 	tmpDir := t.TempDir()

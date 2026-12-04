@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -335,6 +336,7 @@ func TestValidateConfigRejectsAnUnusableWSPath(t *testing.T) {
 	base := Config{
 		Port:       "0",
 		WSEnabled:  true,
+		ObfsPSK:    testPSK,
 		WSCertFile: "cert.pem",
 		WSKeyFile:  "key.pem",
 	}
@@ -352,5 +354,16 @@ func TestValidateConfigRejectsAnUnusableWSPath(t *testing.T) {
 	cfg.WSPath = ""
 	if err := ValidateConfig(cfg); err != nil {
 		t.Errorf("an empty WS_PATH was rejected: %v", err)
+	}
+}
+
+func TestValidateConfigRejectsInvalidWSSOnlyKey(t *testing.T) {
+	cfg := Config{WSEnabled: true, WSCertFile: "cert.pem", WSKeyFile: "key.pem"}
+	if err := ValidateConfig(cfg); err == nil || !strings.Contains(err.Error(), "OBFS_PSK") {
+		t.Fatalf("WSS-only validation returned %v, want invalid PSK", err)
+	}
+	cfg.ObfsPSK = testPSK
+	if err := ValidateConfig(cfg); err != nil {
+		t.Fatal(err)
 	}
 }

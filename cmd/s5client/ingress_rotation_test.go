@@ -103,6 +103,37 @@ func TestIngressRotationSharesHostAndTLSServerName(t *testing.T) {
 	}
 }
 
+func TestIngressRotationKeepsTransportWhileAnAlternateIsAvailable(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := rotationConfig(t, clientParams{
+			ServerAddr: "192.0.2.1:28479", WSUrl: "wss://192.0.2.1:443/ws",
+			IngressIPs: "192.0.2.1,192.0.2.2", TransportCooldown: time.Minute,
+		})
+		policy, err := newClientPolicy(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.policy = policy
+
+		first := cfg.attempt()
+		if !first.usesWS() || first.ingressIndex != 0 {
+			t.Fatalf("first attempt = %s/%d, want WSS ingress 0", first.effectiveTransport(), first.ingressIndex)
+		}
+		failed := &tunnelError{phase: phaseGreeting, err: io.EOF}
+		first.notePathFailure(failed)
+		// The next ingress can use the whole handshake budget before failing.
+		time.Sleep(ingressRotationCooldown + time.Second)
+		second := cfg.attempt()
+		if !second.usesWS() || second.ingressIndex != 1 {
+			t.Fatalf("second attempt = %s/%d, want WSS ingress 1", second.effectiveTransport(), second.ingressIndex)
+		}
+		second.notePathFailure(failed)
+		if next := cfg.attempt(); next.usesWS() {
+			t.Fatal("auto transport kept using WSS after both addresses failed")
+		}
+	})
+}
+
 func TestIngressRotationOrdersAttemptsPerTransport(t *testing.T) {
 	t.Parallel()
 	cfg := rotationConfig(t, clientParams{ServerAddr: "192.0.2.1:28479", IngressIPs: "192.0.2.2,192.0.2.3,192.0.2.1"})

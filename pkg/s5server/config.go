@@ -237,7 +237,7 @@ func ValidateConfigWithOptions(cfg Config, opts ServerOptions) error {
 	if _, err := parseWhitelist(cfg.AllowedIPs); err != nil {
 		return err
 	}
-	if cfg.ObfsEnabled {
+	if cfg.ObfsEnabled || cfg.WSEnabled {
 		if len(cfg.ObfsPSK) != 32 {
 			return fmt.Errorf("OBFS_PSK must be exactly 32 bytes, got %d", len(cfg.ObfsPSK))
 		}

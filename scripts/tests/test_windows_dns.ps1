@@ -235,6 +235,23 @@ try {
     } catch { if ($_.Exception.Message -notlike 'INGRESS_CAROUSEL*WS_URL*SERVER_ADDR*') { throw } }
     if ($null -ne $childEnvironment -or $saved -or $routes.Count -ne 2) { throw 'Rejected option changed tunnel state.' }
 
+    $env:INGRESS_CAROUSEL = 'false'
+    $env:INGRESS_FALLBACKS = '192.0.2.14'
+    try {
+        $null = Start-Tunnel 6>&1
+        throw 'Different fallback WSS baseline accepted.'
+    } catch { if ($_.Exception.Message -notlike 'INGRESS_FALLBACKS*WS_URL*SERVER_ADDR*') { throw } }
+    if ($null -ne $childEnvironment -or $saved -or $routes.Count -ne 2) { throw 'Rejected fallback changed tunnel state.' }
+    $Config.ServerHost = 'localhost'
+    $env:WS_URL = 'ws://localhost:8443/path%2Fpart?x=%2B'
+    $null = Start-Tunnel 6>&1
+    if ($childEnvironment.WS_URL -cne 'ws://127.0.0.1:8443/path%2Fpart?x=%2B' -or
+        $childEnvironment.WS_HOST -cne 'localhost:8443' -or
+        ($saved.AddedRoutes.DestinationPrefix -join ',') -ne '127.0.0.1/32,192.0.2.14/32,0.0.0.0/1,128.0.0.0/1') {
+        throw 'Plain WebSocket fallback lost endpoint identity or routes.'
+    }
+    Stop-TunnelInternal $saved
+
     $env:WS_HOST = 'http.example.test:8443'
     $env:SERVER_NAME = 'tls.example.test'
     $wss = Resolve-WssEndpoint 'wss://same.example.test/' 'same.example.test' '192.0.2.12'

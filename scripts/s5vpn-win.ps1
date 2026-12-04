@@ -835,9 +835,10 @@ function Start-Tunnel {
     }
 
     $rotation = Read-IngressRotation $env:INGRESS_CAROUSEL
+    $failover = -not [string]::IsNullOrWhiteSpace($env:INGRESS_FALLBACKS)
     $serverIp = Resolve-ServerIPv4 $Config.ServerHost
     if ($rotation) {
-        if (-not [string]::IsNullOrWhiteSpace($env:INGRESS_FALLBACKS)) {
+        if ($failover) {
             throw 'INGRESS_CAROUSEL cannot be used with INGRESS_FALLBACKS. Use INGRESS_IPS for the complete pool.'
         }
         $ingressAddresses = @(Get-IngressIPv4 $env:INGRESS_IPS 'INGRESS_IPS')
@@ -845,10 +846,13 @@ function Start-Tunnel {
         $ingressAddresses = @($serverIp) + @(Get-IngressIPv4 $env:INGRESS_FALLBACKS 'INGRESS_FALLBACKS' $serverIp)
     }
     $wss = if ($env:TRANSPORT -ne 'obfs') {
-        Resolve-WssEndpoint $env:WS_URL $Config.ServerHost $serverIp -IncludePlain:$rotation
+        Resolve-WssEndpoint $env:WS_URL $Config.ServerHost $serverIp -IncludePlain:($rotation -or $failover)
     }
-    if ($rotation) {
-        if ($wss -and $wss.IP -ne $serverIp) { throw 'INGRESS_CAROUSEL requires WS_URL and SERVER_ADDR to use the same IP.' }
+    if ($rotation -or $failover) {
+        if ($wss -and $wss.IP -ne $serverIp) {
+            $setting = if ($rotation) { 'INGRESS_CAROUSEL' } else { 'INGRESS_FALLBACKS' }
+            throw "$setting requires WS_URL and SERVER_ADDR to use the same IP."
+        }
     } elseif ($wss -and $wss.IP -notin $ingressAddresses) {
         $ingressAddresses += $wss.IP
     }
