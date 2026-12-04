@@ -155,7 +155,6 @@ class Flow:
         if (self.triggered or self.replies < MIN_DATAGRAMS or self.sent_in_gap < MIN_DATAGRAMS
                 or at - self.gap_start < SILENCE):
             return False
-        self.triggered = True
         return True
 
 
@@ -221,6 +220,8 @@ class Collector:
         if flow.observe(packet.at, sending) and key not in self.pending and len(self.pending) < MAX_INCIDENTS:
             self.pending[key] = Incident(packet.at, flow.gap_start, flow.last_reply, key,
                                          self.resolve(local, peer), dropped)
+            # A gap can still be recorded later if the incident queue was full.
+            flow.triggered = True
 
     def evict(self, second):
         self.bucket_count -= len(self.seconds.pop(second))
