@@ -39,13 +39,16 @@ $LogsRoot = $PSScriptRoot
 $StatePath = 'fixture'
 $routes = @{}
 $gateway = '192.0.2.254'
-$routes['192.0.2.12/32'] = [pscustomobject]@{ DestinationPrefix = '192.0.2.12/32'; NextHop = $gateway }
+$routes['192.0.2.12/32'] = [pscustomobject]@{ DestinationPrefix = '192.0.2.12/32'; InterfaceIndex = 5; NextHop = $gateway }
 function Assert-Administrator {}
 function New-DirectoryIfMissing {}
 function Initialize-S5ClientBinary {}
 function Initialize-Tun2SocksDependencies {}
 function Get-PrimaryRoute { @{ InterfaceAlias = 'test'; InterfaceIndex = 5; Gateway = $gateway } }
-function Export-State($State) { $script:saved = $State }
+function Export-State($State) {
+    $script:saved = [Management.Automation.PSSerializer]::Deserialize(
+        [Management.Automation.PSSerializer]::Serialize($State, 6))
+}
 function Import-State { $script:saved }
 function Remove-State { $script:saved = $null }
 function Start-ProcessWithEnvironment($Environment) {
@@ -59,22 +62,32 @@ function Start-Tun2Socks($State) { $State.TunInterfaceIndex = 6 }
 function Set-TunInterface {}
 function Set-PrimaryMetricForTunnel {}
 function Disable-PhysicalIPv6 {}
-function Export-DefaultRoutes {}
-function Remove-DefaultRoutes {}
-function Restore-DefaultRoutes {}
 function Restore-PrimaryMetric {}
 function Restore-PhysicalIPv6 {}
-function Stop-ManagedProcesses {}
 function Set-DnsClientServerAddress {}
-function Get-NetRoute($DestinationPrefix) { if ($routes.ContainsKey($DestinationPrefix)) { $routes[$DestinationPrefix] } }
-function New-NetRoute($DestinationPrefix, $NextHop) {
+function Get-Process($Id) { if ($fakeProcess -and $fakeProcess.Id -eq $Id) { $fakeProcess } }
+function Stop-Process($InputObject) { $script:stoppedProcess = $InputObject }
+function Get-NetRoute($DestinationPrefix) {
+    if (-not $DestinationPrefix) { @($routes.Values) }
+    elseif ($routes.ContainsKey($DestinationPrefix)) { $routes[$DestinationPrefix] }
+}
+function New-NetRoute($DestinationPrefix, $InterfaceIndex, $NextHop, $RouteMetric) {
     if ($DestinationPrefix -eq $failedPrefix) { throw 'Route creation failed for test.' }
-    $routes.Add($DestinationPrefix, [pscustomobject]@{ DestinationPrefix = $DestinationPrefix; NextHop = $NextHop; InterfaceAlias = 'test' })
+    if ($saved -and $DestinationPrefix -ne '0.0.0.0/0' -and
+        $DestinationPrefix -notin @($saved.AddedRoutes | ForEach-Object DestinationPrefix)) {
+        throw 'Route was added before recording it in saved state.'
+    }
+    $routes.Add($DestinationPrefix, [pscustomobject]@{
+        DestinationPrefix = $DestinationPrefix; InterfaceIndex = $InterfaceIndex
+        NextHop = $NextHop; InterfaceAlias = 'physical'; RouteMetric = $RouteMetric
+    })
 }
 function Remove-NetRoute { process { $routes.Remove($_.DestinationPrefix) } }
-function Get-NetAdapter { $null }
+function Get-NetAdapter {}
 $saved = $null
 $failedPrefix = $null
+$fakeProcess = $null
+$stoppedProcess = $null
 $originalFallbacks = $env:INGRESS_FALLBACKS
 $originalRotation = $env:INGRESS_CAROUSEL
 $originalIps = $env:INGRESS_IPS
@@ -100,7 +113,7 @@ try {
     $env:TRANSPORT = 'obfs'
     $env:WS_URL = 'wss://unused.invalid/ws'
     $env:INGRESS_FALLBACKS = '192.0.2.14, 192.0.2.15'
-    $routes['192.0.2.15/32'] = [pscustomobject]@{ DestinationPrefix = '192.0.2.15/32'; NextHop = $gateway }
+    $routes['192.0.2.15/32'] = [pscustomobject]@{ DestinationPrefix = '192.0.2.15/32'; InterfaceIndex = 5; NextHop = $gateway }
     $null = Start-Tunnel 6>&1
     if ($routes['192.0.2.14/32'].NextHop -ne $gateway -or
         ($saved.AddedRoutes.DestinationPrefix -join ',') -ne '192.0.2.14/32,0.0.0.0/1,128.0.0.0/1') {
@@ -116,6 +129,33 @@ try {
         throw 'Failed startup did not restore existing ingress routes.'
     }
     $failedPrefix = $null
+
+    $routes['0.0.0.0/0'] = [pscustomobject]@{
+        DestinationPrefix = '0.0.0.0/0'; InterfaceIndex = 5; NextHop = $gateway; RouteMetric = 10; InterfaceAlias = 'physical'
+    }
+    $null = Start-Tunnel 6>&1
+    if ($routes.ContainsKey('0.0.0.0/0') -or $saved.SavedDefaultRoutes.Count -ne 1) {
+        throw 'Full tunnel failed to remove and record the original default route.'
+    }
+    $failedPrefix = '0.0.0.0/0'
+    try {
+        Stop-Tunnel
+        throw 'Failed restoration was reported as success.'
+    } catch { if ($_.Exception.Message -notlike 'Failed to restore default route*') { throw } }
+    if (-not $saved -or -not $routes.ContainsKey('128.0.0.0/1')) {
+        throw 'Failed restoration lost its journal or disabled the tunnel.'
+    }
+    try {
+        Start-Tunnel
+        throw 'Start overwrote a recoverable journal.'
+    } catch { if ($_.Exception.Message -notlike 'Saved tunnel state exists*') { throw } }
+    $failedPrefix = $null
+    $null = Stop-Tunnel 6>&1
+    if ($saved -or -not $routes.ContainsKey('0.0.0.0/0') -or $routes.ContainsKey('0.0.0.0/1') -or
+        $routes.ContainsKey('128.0.0.0/1')) {
+        throw 'Retry did not complete restoration and clear the journal.'
+    }
+    $routes.Remove('0.0.0.0/0')
     $tooMany = (1..9 | ForEach-Object { "192.0.2.$_" }) -join ','
     foreach ($bad in '::1', 'not-an-ip', '192.0.2.014', '0.0.0.0', '239.0.0.1', '192.0.2.12', '192.0.2.14,192.0.2.14', '192.0.2.14,', $tooMany) {
         $env:INGRESS_FALLBACKS = $bad
@@ -233,3 +273,19 @@ try {
     $env:INGRESS_IPS = $originalIps
     $env:WS_URL, $env:WS_HOST, $env:SERVER_NAME, $env:TRANSPORT = $originalUrl, $originalHost, $originalName, $originalTransport
 }
+
+$fakeProcess = [pscustomobject]@{
+    Id = 4321; ProcessName = 'tun2socks-windows-amd64'; Path = 'C:\Tools\tun2socks-windows-amd64.exe'; StartTime = Get-Date
+}
+$fakeProcess | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param($timeout) $true }
+$owned = [pscustomobject]@{
+    Tun2SocksPid = $fakeProcess.Id; Tun2SocksPath = $fakeProcess.Path
+    Tun2SocksStarted = $fakeProcess.StartTime.ToUniversalTime().ToString('o')
+    S5ClientPid = $null
+}
+Stop-ManagedProcesses $owned
+if ($stoppedProcess -ne $fakeProcess) { throw 'The packaged tun2socks process was not stopped.' }
+$stoppedProcess = $null
+$owned.Tun2SocksStarted = $fakeProcess.StartTime.AddSeconds(-1).ToUniversalTime().ToString('o')
+$null = Stop-ManagedProcesses $owned 6>&1
+if ($stoppedProcess) { throw 'A recycled PID was stopped.' }
