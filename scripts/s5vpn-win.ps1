@@ -105,7 +105,17 @@ function Join-ArgumentString([string[]]$Arguments) {
 
 function Export-State($State) {
     New-DirectoryIfMissing $StateRoot
-    $State | Export-Clixml -Path $StatePath
+    $pending = "$StatePath.$([Guid]::NewGuid().ToString('N')).tmp"
+    try {
+        $State | Export-Clixml -LiteralPath $pending
+        if ([IO.File]::Exists($StatePath)) {
+            [IO.File]::Replace($pending, $StatePath, "$pending.previous")
+        } else {
+            [IO.File]::Move($pending, $StatePath)
+        }
+    } finally {
+        Remove-Item -LiteralPath $pending, "$pending.previous" -Force -ErrorAction SilentlyContinue
+    }
 }
 
 function Import-State {
@@ -502,6 +512,7 @@ function Set-PrimaryMetricForTunnel {
 
     $State.PrimaryInterfaceMetric = $PrimaryRoute.InterfaceMetric
     $State.PrimaryAutomaticMetric = $PrimaryRoute.AutomaticMetric
+    Export-State $State
 
     Set-NetIPInterface -InterfaceAlias $PrimaryRoute.InterfaceAlias `
         -AddressFamily IPv4 `
@@ -511,72 +522,58 @@ function Set-PrimaryMetricForTunnel {
 
 function Restore-PrimaryMetric {
     param([Parameter(Mandatory = $true)]$State)
-
     if (-not $State.PrimaryInterfaceAlias -or $null -eq $State.PrimaryAutomaticMetric -or $null -eq $State.PrimaryInterfaceMetric) {
         return
     }
 
-    try {
-        Set-NetIPInterface -InterfaceAlias $State.PrimaryInterfaceAlias `
-            -AddressFamily IPv4 `
-            -AutomaticMetric $State.PrimaryAutomaticMetric `
-            -InterfaceMetric ([int]$State.PrimaryInterfaceMetric) | Out-Null
-    } catch {
-        Write-WarnMsg "Failed to restore interface metric on $($State.PrimaryInterfaceAlias): $($_.Exception.Message)"
+    $metric = @{
+        InterfaceAlias = $State.PrimaryInterfaceAlias
+        AddressFamily = 'IPv4'
+        AutomaticMetric = $State.PrimaryAutomaticMetric
+        InterfaceMetric = [int]$State.PrimaryInterfaceMetric
     }
+    Set-NetIPInterface @metric -ErrorAction Stop | Out-Null
+}
+
+function Get-ManagedRoute([string]$DestinationPrefix, [int]$InterfaceIndex, [string]$NextHop) {
+    # Query the active table so route absence is distinguishable from a failed lookup.
+    Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop |
+        Where-Object { $_.DestinationPrefix -eq $DestinationPrefix -and
+            $_.InterfaceIndex -eq $InterfaceIndex -and $_.NextHop -eq $NextHop }
 }
 
 function Add-ManagedRoute {
     param(
-        [Parameter(Mandatory = $true)]
-        $State,
-
-        [Parameter(Mandatory = $true)]
-        [string]$DestinationPrefix,
-
-        [Parameter(Mandatory = $true)]
-        [int]$InterfaceIndex,
-
-        [Parameter(Mandatory = $true)]
-        [string]$NextHop,
-
-        [Parameter(Mandatory = $true)]
-        [int]$RouteMetric
+        [Parameter(Mandatory = $true)]$State,
+        [Parameter(Mandatory = $true)][string]$DestinationPrefix,
+        [Parameter(Mandatory = $true)][int]$InterfaceIndex,
+        [Parameter(Mandatory = $true)][string]$NextHop,
+        [Parameter(Mandatory = $true)][int]$RouteMetric
     )
 
-    $existing = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix $DestinationPrefix -InterfaceIndex $InterfaceIndex -ErrorAction SilentlyContinue |
-        Where-Object { $_.NextHop -eq $NextHop }
-
-    if ($existing) { return }
-    New-NetRoute -AddressFamily IPv4 `
-        -DestinationPrefix $DestinationPrefix `
-        -InterfaceIndex $InterfaceIndex `
-        -NextHop $NextHop `
-        -RouteMetric $RouteMetric `
-        -PolicyStore ActiveStore | Out-Null
-
-    $State.AddedRoutes.Add([pscustomobject]@{
+    if (Get-ManagedRoute $DestinationPrefix $InterfaceIndex $NextHop) { return }
+    $route = @{
         DestinationPrefix = $DestinationPrefix
         InterfaceIndex    = $InterfaceIndex
         NextHop           = $NextHop
-    }) | Out-Null
+        RouteMetric       = $RouteMetric
+    }
+    $State.AddedRoutes.Add([pscustomobject]$route) | Out-Null
+    Export-State $State
+    New-NetRoute @route -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop | Out-Null
 }
 
 function Remove-ManagedRoutes {
     param([Parameter(Mandatory = $true)]$State)
-
-    foreach ($route in @($State.AddedRoutes) | Sort-Object DestinationPrefix -Descending) {
+    $errors = @(foreach ($route in @($State.AddedRoutes) | Sort-Object DestinationPrefix -Descending) {
         try {
-            Get-NetRoute -AddressFamily IPv4 `
-                -DestinationPrefix $route.DestinationPrefix `
-                -InterfaceIndex ([int]$route.InterfaceIndex) `
-                -ErrorAction SilentlyContinue |
-                Where-Object { $_.NextHop -eq $route.NextHop } |
-                Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
+            Get-ManagedRoute $route.DestinationPrefix $route.InterfaceIndex $route.NextHop |
+                Remove-NetRoute -Confirm:$false -ErrorAction Stop | Out-Null
         } catch {
-            Write-WarnMsg "Failed to remove route $($route.DestinationPrefix): $($_.Exception.Message)"
+            "Failed to remove route $($route.DestinationPrefix): $($_.Exception.Message)"
         }
-    }
+    })
+    if ($errors.Count) { throw ($errors -join "`n") }
 }
 
 function Export-DefaultRoutes {
@@ -594,41 +591,29 @@ function Export-DefaultRoutes {
 
 function Remove-DefaultRoutes {
     param([Parameter(Mandatory = $true)]$State)
-
     foreach ($route in @($State.SavedDefaultRoutes)) {
-        try {
-            Get-NetRoute -AddressFamily IPv4 `
-                -DestinationPrefix "0.0.0.0/0" `
-                -InterfaceIndex ([int]$route.InterfaceIndex) `
-                -ErrorAction SilentlyContinue |
-                Where-Object { $_.NextHop -eq $route.NextHop } |
-                Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
-        } catch {
-            Write-WarnMsg "Failed to remove default route via $($route.NextHop): $($_.Exception.Message)"
-        }
+        Get-ManagedRoute '0.0.0.0/0' $route.InterfaceIndex $route.NextHop |
+            Remove-NetRoute -Confirm:$false -ErrorAction Stop | Out-Null
     }
 }
 
 function Restore-DefaultRoutes {
     param([Parameter(Mandatory = $true)]$State)
-
-    foreach ($route in @($State.SavedDefaultRoutes)) {
-        $existing = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix "0.0.0.0/0" -InterfaceIndex ([int]$route.InterfaceIndex) -ErrorAction SilentlyContinue |
-            Where-Object { $_.NextHop -eq $route.NextHop }
-
-        if (-not $existing) {
-            try {
-                New-NetRoute -AddressFamily IPv4 `
-                    -DestinationPrefix "0.0.0.0/0" `
-                    -InterfaceIndex ([int]$route.InterfaceIndex) `
-                    -NextHop $route.NextHop `
-                    -RouteMetric ([int]$route.RouteMetric) `
-                    -PolicyStore ActiveStore | Out-Null
-            } catch {
-                Write-WarnMsg "Failed to restore default route via $($route.NextHop): $($_.Exception.Message)"
+    $errors = @(foreach ($route in @($State.SavedDefaultRoutes)) {
+        try {
+            if (Get-ManagedRoute '0.0.0.0/0' $route.InterfaceIndex $route.NextHop) { continue }
+            $default = @{
+                DestinationPrefix = '0.0.0.0/0'
+                InterfaceIndex    = [int]$route.InterfaceIndex
+                NextHop           = $route.NextHop
+                RouteMetric       = [int]$route.RouteMetric
             }
+            New-NetRoute @default -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop | Out-Null
+        } catch {
+            "Failed to restore default route via $($route.NextHop): $($_.Exception.Message)"
         }
-    }
+    })
+    if ($errors.Count) { throw ($errors -join "`n") }
 }
 
 function Disable-PhysicalIPv6 {
@@ -649,8 +634,9 @@ function Disable-PhysicalIPv6 {
         try {
             $binding = Get-NetAdapterBinding -Name $adapter.Name -ComponentID ms_tcpip6 -ErrorAction Stop
             if ($binding.Enabled) {
-                Disable-NetAdapterBinding -Name $adapter.Name -ComponentID ms_tcpip6 -PassThru:$false | Out-Null
                 $State.DisabledIpv6Adapters.Add($adapter.Name) | Out-Null
+                Export-State $State
+                Disable-NetAdapterBinding -Name $adapter.Name -ComponentID ms_tcpip6 -PassThru:$false -ErrorAction Stop | Out-Null
             }
         } catch {
             Write-WarnMsg "Failed to disable IPv6 on $($adapter.Name): $($_.Exception.Message)"
@@ -660,14 +646,14 @@ function Disable-PhysicalIPv6 {
 
 function Restore-PhysicalIPv6 {
     param([Parameter(Mandatory = $true)]$State)
-
-    foreach ($adapterName in @($State.DisabledIpv6Adapters)) {
+    $errors = @(foreach ($adapterName in @($State.DisabledIpv6Adapters)) {
         try {
-            Enable-NetAdapterBinding -Name $adapterName -ComponentID ms_tcpip6 -PassThru:$false | Out-Null
+            Enable-NetAdapterBinding -Name $adapterName -ComponentID ms_tcpip6 -PassThru:$false -ErrorAction Stop | Out-Null
         } catch {
-            Write-WarnMsg "Failed to re-enable IPv6 on $($adapterName): $($_.Exception.Message)"
+            "Failed to re-enable IPv6 on $($adapterName): $($_.Exception.Message)"
         }
-    }
+    })
+    if ($errors.Count) { throw ($errors -join "`n") }
 }
 
 function Start-S5Client {
@@ -714,6 +700,7 @@ function Start-S5Client {
     $State.S5ClientStarted = $proc.StartTime.ToUniversalTime().ToString("o")
     $State.S5ClientStdout = $stdout
     $State.S5ClientStderr = $stderr
+    Export-State $State
 
     Wait-TcpPort -TargetHost $endpoint.Host -Port $endpoint.Port -TimeoutSeconds 12 `
         -Process $proc -Name "s5client" -Logs @($stderr, $stdout)
@@ -753,15 +740,17 @@ function Start-Tun2Socks {
     $State.Tun2SocksStarted = $proc.StartTime.ToUniversalTime().ToString("o")
     $State.Tun2SocksStdout = $stdout
     $State.Tun2SocksStderr = $stderr
+    Export-State $State
 
     $adapter = Wait-ForTunInterface -Name $Config.TunName -TimeoutSeconds 12 -Process $proc -Logs @($stderr, $stdout)
     $State.TunInterfaceIndex = $adapter.ifIndex
+    Export-State $State
 }
 
 function Stop-ManagedProcesses {
     param([Parameter(Mandatory = $true)]$State)
 
-    foreach ($name in @("Tun2Socks", "S5Client")) {
+    $errors = @(foreach ($name in @("Tun2Socks", "S5Client")) {
         $pidValue = $State.("${name}Pid")
         if (-not $pidValue) { continue }
         try {
@@ -769,18 +758,21 @@ function Stop-ManagedProcesses {
             if (-not $process) { continue }
             $savedPath = $State.("${name}Path")
             $savedStart = $State.("${name}Started")
-            $expectedName = if ($name -eq "S5Client") { "s5client" } else { "tun2socks" }
-            if (-not $savedPath -or -not $savedStart -or $process.ProcessName -ne $expectedName -or
-                -not [String]::Equals($process.Path, $savedPath, [StringComparison]::OrdinalIgnoreCase) -or
+            if (-not $savedPath -or -not $savedStart -or -not $process.Path) {
+                throw "Could not verify process identity."
+            }
+            if (-not [String]::Equals($process.Path, $savedPath, [StringComparison]::OrdinalIgnoreCase) -or
                 $process.StartTime.ToUniversalTime().ToString("o") -ne $savedStart) {
-                Write-WarnMsg "Saved $name identity does not match the process; no signal sent."
+                Write-WarnMsg "PID $pidValue is no longer the saved $name process."
                 continue
             }
-            Stop-Process -InputObject $process -Force
+            Stop-Process -InputObject $process -Force -ErrorAction Stop
+            if (-not $process.WaitForExit(5000)) { throw "Process did not exit." }
         } catch {
-            Write-WarnMsg "Failed to stop owned $name process: $($_.Exception.Message)"
+            "Failed to stop owned $name process: $($_.Exception.Message)"
         }
-    }
+    })
+    if ($errors.Count) { throw ($errors -join "`n") }
 }
 
 function Test-Config {
@@ -808,39 +800,38 @@ function Test-Config {
 }
 
 function Stop-TunnelInternal {
-    param(
-        [Parameter(Mandatory = $true)]
-        $State,
+    param([Parameter(Mandatory = $true)]$State)
 
-        [switch]$KeepState
-    )
-
+    # Keep the tunnel available if the physical routes cannot be restored.
     Restore-DefaultRoutes -State $State
-    Remove-ManagedRoutes -State $State
-    Restore-PrimaryMetric -State $State
-    Restore-PhysicalIPv6 -State $State
-    Stop-ManagedProcesses -State $State
 
-    try {
-        if ($State.TunInterfaceIndex) {
-            Set-DnsClientServerAddress -InterfaceIndex ([int]$State.TunInterfaceIndex) -ResetServerAddresses -ErrorAction SilentlyContinue
+    $cleanup = @(
+        { Remove-ManagedRoutes -State $State }
+        { Restore-PrimaryMetric -State $State }
+        { Restore-PhysicalIPv6 -State $State }
+        {
+            if ($State.TunInterfaceIndex -and (Get-NetAdapter -IncludeHidden -ErrorAction Stop |
+                    Where-Object { $_.ifIndex -eq $State.TunInterfaceIndex })) {
+                Set-DnsClientServerAddress -InterfaceIndex ([int]$State.TunInterfaceIndex) -ResetServerAddresses -ErrorAction Stop | Out-Null
+            }
         }
-    } catch {
+        { Stop-ManagedProcesses -State $State }
+    )
+    $errors = @(foreach ($step in $cleanup) {
+        try { & $step } catch { $_.Exception.Message }
+    })
+    if ($errors.Count) {
+        throw ("Tunnel rollback incomplete. Run stop again. " + ($errors -join "`n"))
     }
-
-    if (-not $KeepState) {
-        Remove-State
-    }
+    Remove-State
 }
 
 function Start-Tunnel {
     Assert-Administrator
     Test-Config
 
-    $existingState = Import-State
-    if ($existingState -and (($existingState.S5ClientPid -and (Test-ProcessAlive -ProcessId ([int]$existingState.S5ClientPid))) -or
-        ($existingState.Tun2SocksPid -and (Test-ProcessAlive -ProcessId ([int]$existingState.Tun2SocksPid))))) {
-        throw "Tunnel already appears to be active. Run '.\scripts\s5vpn-win.ps1 stop' first."
+    if (Import-State) {
+        throw "Saved tunnel state exists. Run '.\scripts\s5vpn-win.ps1 stop' before starting a new tunnel."
     }
 
     $rotation = Read-IngressRotation $env:INGRESS_CAROUSEL
@@ -910,11 +901,11 @@ function Start-Tunnel {
         Set-PrimaryMetricForTunnel -PrimaryRoute $primary -State $state
         Disable-PhysicalIPv6 -State $state
         Export-DefaultRoutes -State $state
+        Export-State $state
 
         foreach ($address in $ingressAddresses) {
             Add-ManagedRoute -State $state -DestinationPrefix "$address/32" -InterfaceIndex $primary.InterfaceIndex -NextHop $primary.Gateway -RouteMetric 1
         }
-        Export-State $state
 
         if ($Config.RouteLanRanges) {
             Add-ManagedRoute -State $state -DestinationPrefix "10.0.0.0/8" -InterfaceIndex $primary.InterfaceIndex -NextHop $primary.Gateway -RouteMetric 5
@@ -925,8 +916,6 @@ function Start-Tunnel {
         Add-ManagedRoute -State $state -DestinationPrefix "0.0.0.0/1" -InterfaceIndex ([int]$state.TunInterfaceIndex) -NextHop $Config.TunIp -RouteMetric 1
         Add-ManagedRoute -State $state -DestinationPrefix "128.0.0.0/1" -InterfaceIndex ([int]$state.TunInterfaceIndex) -NextHop $Config.TunIp -RouteMetric 1
         Remove-DefaultRoutes -State $state
-
-        Export-State $state
         Write-Ok "Full-tunnel mode is active."
         Write-Host ""
         Write-Host ("Server obfs endpoint : {0}:{1}" -f $serverIp, $Config.ServerPort)
