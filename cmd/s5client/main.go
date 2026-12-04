@@ -215,6 +215,7 @@ type clientParams struct {
 	ingress           *ingressPool
 	ingressIndex      int
 	ingressSelectedAt time.Time
+	ingressRound      uint64
 	// retryDialCtx binds a dial on a different ingress to the remaining setup.
 	retryDialCtx context.Context
 	// noFastOpen keeps this attempt off TCP Fast Open whatever FastOpen

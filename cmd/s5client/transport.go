@@ -305,6 +305,9 @@ func (p *clientPolicy) onFailure(attempt clientParams, phase tunnelPhase) {
 
 // onSuccess clears the record of the transport that just worked.
 func (p *clientPolicy) onSuccess(attempt clientParams) {
+	if attempt.ingress != nil && attempt.ingress.rotate {
+		attempt.ingress.rotationSucceeded(attempt)
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	delete(p.failedAt, attempt.transport)
@@ -396,9 +399,8 @@ func (cfg clientParams) notePathFailure(err error) {
 	}
 	if cfg.ingress != nil && cfg.ingress.rotate {
 		cfg.ingress.notify(cfg, err)
-		// An address failed, but the next connection can still use this
-		// transport if the carousel has another eligible address.
-		if cfg.ingress.rotationRetry(cfg).ingressIndex != cfg.ingressIndex {
+		// Rest the transport only after exhausting the whole carousel.
+		if !cfg.ingress.rotationExhausted(cfg) {
 			return
 		}
 	}
