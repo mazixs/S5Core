@@ -398,6 +398,12 @@ func (p *ingressPool) retryDial(cfg clientParams, req []byte, original error, st
 	if !ok || !failure.beforeRequest || (cfg.setup != nil && cfg.setup.hasLeft()) {
 		return nil, cfg, original
 	}
+	if p.rotate {
+		if !ingressPathFailure(original) || !countsAgainstThePath(original) || errors.Is(original, context.Canceled) {
+			return nil, cfg, original
+		}
+		p.notify(cfg, original)
+	}
 	deadline := started.Add(cfg.HandshakeTimeout)
 	if cfg.HandshakeTimeout <= 0 {
 		// An unlimited primary handshake still bounds the extra failover work.
@@ -405,8 +411,13 @@ func (p *ingressPool) retryDial(cfg clientParams, req []byte, original error, st
 	}
 	ctx, cancel := context.WithDeadline(p.ctx, deadline)
 	defer cancel()
-	p.refreshContext(ctx, cfg)
-	next := p.apply(cfg)
+	var next clientParams
+	if p.rotate {
+		next = p.rotationRetry(cfg)
+	} else {
+		p.refreshContext(ctx, cfg)
+		next = p.apply(cfg)
+	}
 	remaining := time.Until(deadline)
 	if next.ingressIndex == cfg.ingressIndex || remaining <= 0 || ctx.Err() != nil || (cfg.setup != nil && cfg.setup.hasLeft()) {
 		return nil, cfg, original
@@ -416,6 +427,9 @@ func (p *ingressPool) retryDial(cfg clientParams, req []byte, original error, st
 	// the remaining deadline, without changing the caller's configuration.
 	retry := waitingForUpgrade(next)
 	retry.HandshakeTimeout = remaining
+	if p.rotate {
+		retry.retryDialCtx = ctx
+	}
 	conn, _, err := handshakeTunnel(retry, req, dialFresh)
 	return conn, next, err
 }

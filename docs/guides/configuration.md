@@ -174,6 +174,8 @@ behaviour: `Config.DenyPrivateDest` is false unless the application sets it.
 | `CLIENT_MAX_CONNECTIONS` | Integer | `1024` | Maximum active local connections, including incomplete handshakes. Excess connections are closed. Non-positive values use the default. |
 | `SERVER_ADDR` | String | *Required* | Remote S5Core server obfs address (e.g., `203.0.113.10:27015`) - the host and port the server's `OBFS_PORT` listens on. |
 | `INGRESS_FALLBACKS` | String | *Empty* | Up to eight comma-separated backup IP addresses for the same S5Core server. Use an IP and port in `SERVER_ADDR`. For WebSocket, use that primary IP in `WS_URL`. Each backup uses the original transport port, URL path and query, HTTP Host and TLS certificate identity. The same CA, pins and credentials apply. |
+| `INGRESS_ROTATION` | Boolean | `false` | Select an ingress in round-robin order for each new tunnel. Requires `INGRESS_IPS` and an empty `INGRESS_FALLBACKS`. |
+| `INGRESS_IPS` | String | *Empty* | Ordered list of 1 to 8 distinct, comma-separated IP addresses for the same S5Core server when rotation is enabled. A single address is valid. |
 | `PROXY_USER` | String | *Empty* | Username for authenticating with the S5Core server. |
 | `PROXY_AUTH_MODE` | String | `auto` | `auto` preserves existing negotiation; `member-only` requires a valid member ID/key and no password fields, and pipelines CONNECT; `password-fallback` requires user/pass and waits for the selected method (one additional greeting RTT when member authentication wins). It cannot recover from an invalid tunnel key. |
 | `PROXY_PASS` | String | *Empty* | Password for authenticating with the S5Core server. The server calls the same setting `PROXY_PASSWORD`; it also accepts `PROXY_PASS` and says so in its log. |
@@ -251,6 +253,22 @@ For example, set `SERVER_ADDR=192.0.2.10:28479` and `INGRESS_FALLBACKS=192.0.2.1
 With failover enabled, a failed tunnel dial, greeting or authentication exchange can start a check of the selected transport. Concurrent failures on that transport share the check. A probe has 1.5 seconds to open a fresh session and complete the encrypted SOCKS greeting and any password check. It then closes without requesting a destination. Two failed probes on the active address start a search through the backups. The first one to pass becomes active for that transport. An explicit SOCKS credential refusal pauses automatic probes on both transports for ten minutes. Applications can still connect during that pause.
 
 Existing TCP streams and UDP associations keep their original connection. A new request can retry once on a confirmed backup if its initial dial failed before sending the request. The client stays on a working backup until that address fails.
+
+For round-robin selection, set `INGRESS_ROTATION=true` and
+`INGRESS_IPS=192.0.2.10,192.0.2.11`. The list contains every address eligible
+for selection. Include the IP from `SERVER_ADDR` if it should be used.
+`SERVER_ADDR` supplies the obfs port, and `WS_URL` supplies the WebSocket
+port, path and original HTTP and TLS identity. The launcher pins the listed
+IPv4 addresses through the Windows physical uplink in full-tunnel mode.
+
+Each transport picks the next address for a new TCP tunnel or UDP association.
+A failed tunnel setup can take its ingress out of rotation for five seconds.
+The client uses later application connections to try that address again.
+If every address is cooling down, a new connection still tries one of them.
+A request can retry once on another available ingress if its first dial
+failed before the request was sent and its setup budget allows the retry.
+With multiple addresses in rotation, the client skips prewarming. A spare
+connection for the last address would usually be discarded on the next dial.
 
 > **UDP support:** `s5client` handles an application's SOCKS5 UDP Associate
 > (`0x03`) through a local UDP socket. With `UDP_PORT` enabled on the server

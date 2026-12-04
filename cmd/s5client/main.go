@@ -49,6 +49,8 @@ type clientParams struct {
 	ListenAddr       string `env:"CLIENT_LISTEN_ADDR" envDefault:"127.0.0.1:1080"`
 	ServerAddr       string `env:"SERVER_ADDR" envDefault:""`
 	IngressFallbacks string `env:"INGRESS_FALLBACKS"`
+	IngressRotation  bool   `env:"INGRESS_ROTATION"`
+	IngressIPs       string `env:"INGRESS_IPS"`
 	ProxyUser        string `env:"PROXY_USER" envDefault:""`
 	ProxyPass        string `env:"PROXY_PASS" envDefault:""`
 	AuthMode         string `env:"PROXY_AUTH_MODE" envDefault:"auto"`
@@ -212,6 +214,8 @@ type clientParams struct {
 	ingressEndpoints []ingressEndpoint
 	ingress          *ingressPool
 	ingressIndex     int
+	// retryDialCtx binds a dial on a different ingress to the remaining setup.
+	retryDialCtx context.Context
 	// noFastOpen keeps this attempt off TCP Fast Open whatever FastOpen
 	// says (tfo.go).
 	noFastOpen bool
@@ -470,9 +474,14 @@ func run(ctx context.Context, cfg clientParams) error {
 	acceptCtx, stopAccept := context.WithCancel(context.Background())
 	defer stopAccept()
 	go minutes.run(acceptCtx, boot)
-	spares.start(acceptCtx, cfg)
-	if len(cfg.ingressEndpoints) > 1 {
+	if len(cfg.ingressEndpoints) > 0 {
 		cfg.ingress = newIngressPool(acceptCtx, cfg.ingressEndpoints)
+		cfg.ingress.rotate = cfg.IngressRotation
+	}
+	// The single spare stays on the address it was opened for. With
+	// rotation the next connection will usually choose another address.
+	if !cfg.IngressRotation || len(cfg.ingressEndpoints) == 1 {
+		spares.start(acceptCtx, cfg)
 	}
 
 	go func() {
@@ -1118,7 +1127,10 @@ func startupChecks(cfg clientParams) {
 // can hand back an in-memory pipe - a real socket cannot run inside a
 // synctest bubble, because its deadlines belong to the kernel clock.
 var dialServer = func(cfg clientParams) (net.Conn, error) {
-	ctx := context.Background()
+	ctx := cfg.retryDialCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	budget := cfg.DialTimeout
 	if cfg.HandshakeTimeout > 0 && (budget <= 0 || cfg.HandshakeTimeout < budget) {
 		budget = cfg.HandshakeTimeout

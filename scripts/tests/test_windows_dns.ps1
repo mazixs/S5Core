@@ -50,6 +50,8 @@ function Import-State { $script:saved }
 function Remove-State { $script:saved = $null }
 function Start-ProcessWithEnvironment($Environment) {
     $script:childEnvironment = $Environment
+    $script:childIngressRotation = $env:INGRESS_ROTATION
+    $script:childIngressIps = $env:INGRESS_IPS
     [pscustomobject]@{ Id = 123; Path = 'test'; StartTime = Get-Date }
 }
 function Wait-TcpPort {}
@@ -74,10 +76,14 @@ function Get-NetAdapter { $null }
 $saved = $null
 $failedPrefix = $null
 $originalFallbacks = $env:INGRESS_FALLBACKS
+$originalRotation = $env:INGRESS_ROTATION
+$originalIps = $env:INGRESS_IPS
 $originalUrl, $originalHost, $originalName, $originalTransport = $env:WS_URL, $env:WS_HOST, $env:SERVER_NAME, $env:TRANSPORT
 try {
     $env:TRANSPORT = 'auto'
     $env:INGRESS_FALLBACKS = $null
+    $env:INGRESS_ROTATION = 'False'
+    $env:INGRESS_IPS = 'ignored while rotation is off'
     $env:WS_HOST = $null
     $env:SERVER_NAME = $null
     $env:WS_URL = 'wss://localhost:8443/path%2Fpart?token=sample-marker&x=%2B'
@@ -121,6 +127,74 @@ try {
         if ($null -ne $childEnvironment -or $saved -or $routes.Count -ne 2) { throw 'Invalid ingress changed tunnel state.' }
     }
 
+    $env:INGRESS_ROTATION = 'True'
+    $env:INGRESS_FALLBACKS = $null
+    $env:TRANSPORT = 'ws'
+    $Config.ServerHost = 'localhost'
+    $env:WS_URL = 'wss://localhost:8443/path%2Fpart?token=sample-marker&x=%2B'
+    $env:INGRESS_IPS = '192.0.2.14'
+    $null = Start-Tunnel 6>&1
+    if ($routes.ContainsKey('127.0.0.1/32') -or $routes['192.0.2.14/32'].NextHop -ne $gateway -or
+        ($saved.AddedRoutes.DestinationPrefix -join ',') -ne '192.0.2.14/32,0.0.0.0/1,128.0.0.0/1') {
+        throw 'A one-address rotation pool must pin only the address it dials.'
+    }
+    if ($childIngressRotation -cne 'True' -or $childIngressIps -cne '192.0.2.14' -or
+        $childEnvironment.WS_URL -cne 'wss://127.0.0.1:8443/path%2Fpart?token=sample-marker&x=%2B' -or
+        $childEnvironment.WS_HOST -cne 'localhost:8443' -or $childEnvironment.SERVER_NAME -cne 'localhost') {
+        throw 'Rotation lost the inherited settings or original WSS identity.'
+    }
+    Stop-TunnelInternal $saved
+
+    $Config.ServerHost = '192.0.2.12'
+    $env:TRANSPORT = 'obfs'
+    $env:INGRESS_ROTATION = '1'
+    $env:INGRESS_IPS = '192.0.2.12,192.0.2.15,192.0.2.14,192.0.2.16,192.0.2.17,192.0.2.18,192.0.2.19,192.0.2.20'
+    $null = Start-Tunnel 6>&1
+    $expectedRoutes = '192.0.2.14/32,192.0.2.16/32,192.0.2.17/32,192.0.2.18/32,192.0.2.19/32,192.0.2.20/32,0.0.0.0/1,128.0.0.0/1'
+    if (($saved.AddedRoutes.DestinationPrefix -join ',') -ne $expectedRoutes -or $routes['192.0.2.20/32'].NextHop -ne $gateway) {
+        throw 'The eight-address pool must pin all IPs before creating the tunnel routes.'
+    }
+    Stop-TunnelInternal $saved
+    $failedPrefix = '128.0.0.0/1'
+    try {
+        $null = Start-Tunnel 6>&1
+        throw 'Expected a route error.'
+    } catch { if ($_.Exception.Message -ne 'Route creation failed for test.') { throw } }
+    if ($routes.Count -ne 2 -or -not $routes.ContainsKey('192.0.2.12/32') -or -not $routes.ContainsKey('192.0.2.15/32')) {
+        throw 'Rotation rollback lost an existing route or kept one of its own.'
+    }
+    $failedPrefix = $null
+
+    foreach ($bad in $null, ' ', '::1', 'not-an-ip', '192.0.2.014', '0.0.0.0', '239.0.0.1', '192.0.2.14,192.0.2.14', '192.0.2.14,', $tooMany) {
+        $env:INGRESS_IPS = $bad
+        $childEnvironment = $null
+        try {
+            $null = Start-Tunnel 6>&1
+            throw 'Invalid rotation pool accepted.'
+        } catch { if ($_.Exception.Message -notlike 'INGRESS_IPS*') { throw } }
+        if ($null -ne $childEnvironment -or $saved -or $routes.Count -ne 2) { throw 'Invalid rotation changed tunnel state.' }
+    }
+    $env:INGRESS_IPS = '192.0.2.14'
+    $env:INGRESS_ROTATION = 'TrUe'
+    try {
+        $null = Start-Tunnel 6>&1
+        throw 'Invalid rotation flag accepted.'
+    } catch { if ($_.Exception.Message -notlike 'INGRESS_ROTATION*boolean*') { throw } }
+    $env:INGRESS_ROTATION = 't'
+    $env:INGRESS_FALLBACKS = '192.0.2.15'
+    try {
+        $null = Start-Tunnel 6>&1
+        throw 'Conflicting fallback accepted.'
+    } catch { if ($_.Exception.Message -notlike 'INGRESS_ROTATION*INGRESS_FALLBACKS*') { throw } }
+    $env:INGRESS_FALLBACKS = $null
+    $env:TRANSPORT = 'auto'
+    $env:WS_URL = 'wss://127.0.0.1:8443/ws'
+    try {
+        $null = Start-Tunnel 6>&1
+        throw 'Different WSS baseline accepted.'
+    } catch { if ($_.Exception.Message -notlike 'INGRESS_ROTATION*WS_URL*SERVER_ADDR*') { throw } }
+    if ($null -ne $childEnvironment -or $saved -or $routes.Count -ne 2) { throw 'Rejected option changed tunnel state.' }
+
     $env:WS_HOST = 'http.example.test:8443'
     $env:SERVER_NAME = 'tls.example.test'
     $wss = Resolve-WssEndpoint 'wss://same.example.test/' 'same.example.test' '192.0.2.12'
@@ -138,5 +212,7 @@ try {
     }
 } finally {
     $env:INGRESS_FALLBACKS = $originalFallbacks
+    $env:INGRESS_ROTATION = $originalRotation
+    $env:INGRESS_IPS = $originalIps
     $env:WS_URL, $env:WS_HOST, $env:SERVER_NAME, $env:TRANSPORT = $originalUrl, $originalHost, $originalName, $originalTransport
 }

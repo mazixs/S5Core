@@ -148,7 +148,7 @@ function Resolve-ServerIPv4([string]$HostOrIp) {
     return $ip.IPAddressToString
 }
 
-function Resolve-WssEndpoint([string]$Url, [string]$ServerHost, [string]$ServerIp) {
+function Resolve-WssEndpoint([string]$Url, [string]$ServerHost, [string]$ServerIp, [switch]$IncludePlain) {
     if (-not $Url) { return }
     $uri = $null
     if (-not [Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$uri) -or
@@ -161,14 +161,14 @@ function Resolve-WssEndpoint([string]$Url, [string]$ServerHost, [string]$ServerI
     if ($authority.Contains('@') -or $uri.Port -le 0) {
         throw 'WS_URL has an invalid authority.'
     }
-    if ($uri.Scheme -eq 'ws') { return }
+    if ($uri.Scheme -eq 'ws' -and -not $IncludePlain) { return }
 
     $hostName = $uri.DnsSafeHost
     $ip = if ($hostName -eq $ServerHost) { $ServerIp } else { Resolve-ServerIPv4 $hostName }
     $environment = @{}
     if ($hostName -ne $ip) {
         # Preserve the raw path and query, including escaped and signed URLs.
-        $environment.WS_URL = 'wss://{0}:{1}{2}' -f $ip, $uri.Port, $suffix
+        $environment.WS_URL = '{0}://{1}:{2}{3}' -f $uri.Scheme, $ip, $uri.Port, $suffix
         if (-not $env:WS_HOST) {
             $environment.WS_HOST = $authority
             if (-not $env:SERVER_NAME) { $environment.SERVER_NAME = $hostName }
@@ -177,11 +177,22 @@ function Resolve-WssEndpoint([string]$Url, [string]$ServerHost, [string]$ServerI
     return [pscustomobject]@{ IP = $ip; Port = $uri.Port; Environment = $environment }
 }
 
-function Get-IngressFallbackIPv4([string]$Fallbacks, [string]$ServerIp) {
-    if ([string]::IsNullOrWhiteSpace($Fallbacks)) { return }
-    $values = $Fallbacks.Split(',')
-    if ($values.Count -gt 8) { throw 'INGRESS_FALLBACKS supports at most eight alternate addresses.' }
-    $seen = @{ $ServerIp = $true }
+function Read-IngressRotation([string]$Value) {
+    # Keep the accepted spellings in sync with Go's strconv.ParseBool.
+    if ($Value -cin @('1', 't', 'T', 'true', 'TRUE', 'True')) { return $true }
+    if ($Value -cin @('', '0', 'f', 'F', 'false', 'FALSE', 'False')) { return $false }
+    throw 'INGRESS_ROTATION must be a boolean (true or false).'
+}
+
+function Get-IngressIPv4([string]$Addresses, [string]$Setting, [string]$Primary) {
+    if ([string]::IsNullOrWhiteSpace($Addresses)) {
+        if ($Setting -eq 'INGRESS_IPS') { throw 'INGRESS_IPS requires at least one address when INGRESS_ROTATION is enabled.' }
+        return
+    }
+    $values = $Addresses.Split(',')
+    if ($values.Count -gt 8) { throw "$Setting supports at most eight addresses." }
+    $seen = @{}
+    if ($Primary) { $seen[$Primary] = $true }
     foreach ($value in $values) {
         $address = $value.Trim()
         $ip = $null
@@ -190,9 +201,9 @@ function Get-IngressFallbackIPv4([string]$Fallbacks, [string]$ServerIp) {
             $ip.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetwork -or
             $ip.IPAddressToString -cne $address -or $address -eq '0.0.0.0' -or
             $ip.GetAddressBytes()[0] -in (224..239)) {
-            throw 'INGRESS_FALLBACKS requires individual IPv4 server addresses in the Windows tunnel.'
+            throw "$Setting requires individual IPv4 server addresses in the Windows tunnel."
         }
-        if ($seen.ContainsKey($address)) { throw 'INGRESS_FALLBACKS contains a duplicate ingress address.' }
+        if ($seen.ContainsKey($address)) { throw "$Setting contains a duplicate ingress address." }
         $seen[$address] = $true
         $address
     }
@@ -825,9 +836,6 @@ function Stop-TunnelInternal {
 function Start-Tunnel {
     Assert-Administrator
     Test-Config
-    New-DirectoryIfMissing $LogsRoot
-    Initialize-S5ClientBinary
-    Initialize-Tun2SocksDependencies
 
     $existingState = Import-State
     if ($existingState -and (($existingState.S5ClientPid -and (Test-ProcessAlive -ProcessId ([int]$existingState.S5ClientPid))) -or
@@ -835,11 +843,29 @@ function Start-Tunnel {
         throw "Tunnel already appears to be active. Run '.\scripts\s5vpn-win.ps1 stop' first."
     }
 
-    $primary = Get-PrimaryRoute
+    $rotation = Read-IngressRotation $env:INGRESS_ROTATION
     $serverIp = Resolve-ServerIPv4 $Config.ServerHost
-    $wss = if ($env:TRANSPORT -ne 'obfs') { Resolve-WssEndpoint $env:WS_URL $Config.ServerHost $serverIp }
-    $ingressAddresses = @($serverIp) + @(Get-IngressFallbackIPv4 $env:INGRESS_FALLBACKS $serverIp)
-    if ($wss -and $wss.IP -notin $ingressAddresses) { $ingressAddresses += $wss.IP }
+    if ($rotation) {
+        if (-not [string]::IsNullOrWhiteSpace($env:INGRESS_FALLBACKS)) {
+            throw 'INGRESS_ROTATION cannot be used with INGRESS_FALLBACKS. Use INGRESS_IPS for the complete pool.'
+        }
+        $ingressAddresses = @(Get-IngressIPv4 $env:INGRESS_IPS 'INGRESS_IPS')
+    } else {
+        $ingressAddresses = @($serverIp) + @(Get-IngressIPv4 $env:INGRESS_FALLBACKS 'INGRESS_FALLBACKS' $serverIp)
+    }
+    $wss = if ($env:TRANSPORT -ne 'obfs') {
+        Resolve-WssEndpoint $env:WS_URL $Config.ServerHost $serverIp -IncludePlain:$rotation
+    }
+    if ($rotation) {
+        if ($wss -and $wss.IP -ne $serverIp) { throw 'INGRESS_ROTATION requires WS_URL and SERVER_ADDR to use the same IP.' }
+    } elseif ($wss -and $wss.IP -notin $ingressAddresses) {
+        $ingressAddresses += $wss.IP
+    }
+
+    $primary = Get-PrimaryRoute
+    New-DirectoryIfMissing $LogsRoot
+    Initialize-S5ClientBinary
+    Initialize-Tun2SocksDependencies
 
     $state = [pscustomobject]@{
         StartedAt            = Get-Date
@@ -872,7 +898,7 @@ function Start-Tunnel {
 
     try {
         Write-Info "Default uplink: $($primary.InterfaceAlias) via $($primary.Gateway)"
-        Write-Info "Server route pin: $serverIp`:$($Config.ServerPort)"
+        Write-Info "Server route pins: $($ingressAddresses -join ', ')"
 
         Start-S5Client -ServerIp $serverIp -WssEndpoint $wss -State $state
         Write-Ok "s5client is running on $($Config.ClientListenAddr)"
