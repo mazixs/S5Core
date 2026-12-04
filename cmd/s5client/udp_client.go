@@ -624,9 +624,6 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 		failed(&tunnelError{phase: phaseConnectReply, err: early.writeErr})
 		return
 	}
-	if setup.hasLeft() {
-		return
-	}
 	// Early writes must keep the setup deadline until the relay takes over.
 	clearDeadline(obfsConn)
 	stats.sent.Add(uint64(early.taken - early.lost))
