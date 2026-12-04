@@ -177,7 +177,8 @@ func (p *ingressPool) apply(cfg clientParams) clientParams {
 	s := p.state(cfg)
 	index := s.active
 	if p.rotate {
-		index = p.availableIngress(s, s.cursor, -1, time.Now())
+		cfg.ingressSelectedAt = time.Now()
+		index = p.availableIngress(s, s.cursor, -1, cfg.ingressSelectedAt)
 		if index < 0 {
 			// When every address is resting, give one the next real request.
 			index = s.cursor
@@ -201,11 +202,13 @@ func (p *ingressPool) availableIngress(state *ingressState, start, skip int, now
 
 func (p *ingressPool) rotationRetry(cfg clientParams) clientParams {
 	p.mu.Lock()
-	next := p.availableIngress(p.state(cfg), cfg.ingressIndex+1, cfg.ingressIndex, time.Now())
+	selectedAt := time.Now()
+	next := p.availableIngress(p.state(cfg), cfg.ingressIndex+1, cfg.ingressIndex, selectedAt)
 	p.mu.Unlock()
 	if next < 0 {
 		return cfg
 	}
+	cfg.ingressSelectedAt = selectedAt
 	return p.withEndpoint(cfg, next)
 }
 
@@ -222,9 +225,10 @@ func (p *ingressPool) notify(cfg clientParams, err error) {
 		if ingressPathFailure(err) && countsAgainstThePath(err) && !errors.Is(err, context.Canceled) {
 			p.mu.Lock()
 			restUntil := &p.state(cfg).restUntil[cfg.ingressIndex]
-			now := time.Now()
-			if !now.Before(*restUntil) {
-				*restUntil = now.Add(ingressRotationCooldown)
+			// A connection chosen before this cooldown ended can fail late.
+			// Only a selection made after it ended can start a new one.
+			if !cfg.ingressSelectedAt.Before(*restUntil) {
+				*restUntil = time.Now().Add(ingressRotationCooldown)
 			}
 			p.mu.Unlock()
 		}

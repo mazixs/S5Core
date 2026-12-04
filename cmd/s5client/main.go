@@ -209,11 +209,12 @@ type clientParams struct {
 	// policy is the shared decision state built from Transport; transport
 	// is what it chose for this attempt. Both are unexported for the same
 	// reason as rootCAs.
-	policy           *clientPolicy
-	transport        transportKind
-	ingressEndpoints []ingressEndpoint
-	ingress          *ingressPool
-	ingressIndex     int
+	policy            *clientPolicy
+	transport         transportKind
+	ingressEndpoints  []ingressEndpoint
+	ingress           *ingressPool
+	ingressIndex      int
+	ingressSelectedAt time.Time
 	// retryDialCtx binds a dial on a different ingress to the remaining setup.
 	retryDialCtx context.Context
 	// noFastOpen keeps this attempt off TCP Fast Open whatever FastOpen

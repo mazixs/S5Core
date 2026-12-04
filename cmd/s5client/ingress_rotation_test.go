@@ -152,7 +152,8 @@ func TestIngressRotationCoolsOnlyFailedTransportAndUsesNoProbes(t *testing.T) {
 		if second, firstAgain := cfg.attempt(), cfg.attempt(); second.ingressIndex != 1 || firstAgain.ingressIndex != 0 {
 			t.Fatal("credential rejection took a healthy ingress out of rotation")
 		}
-		cfg.ingress.notify(first, &tunnelError{phase: phaseGreeting, err: io.EOF})
+		pathFailure := &tunnelError{phase: phaseGreeting, err: io.EOF}
+		cfg.ingress.notify(first, pathFailure)
 		for range 4 {
 			if next := cfg.attempt(); next.ingressIndex != 1 {
 				t.Fatal("path failure did not temporarily cool that ingress")
@@ -164,8 +165,14 @@ func TestIngressRotationCoolsOnlyFailedTransportAndUsesNoProbes(t *testing.T) {
 			t.Fatal("obfs failure cooled the same IP in WSS")
 		}
 		time.Sleep(ingressRotationCooldown + time.Nanosecond)
-		if next := cfg.attempt(); next.ingressIndex != 0 {
-			t.Fatal("recovered ingress did not rejoin at the end of cooldown")
+		cfg.ingress.notify(first, pathFailure)
+		recovered := cfg.attempt()
+		if recovered.ingressIndex != 0 {
+			t.Fatal("a stale failure took a recovered ingress out of rotation")
+		}
+		cfg.ingress.notify(recovered, pathFailure)
+		if second, secondAgain := cfg.attempt(), cfg.attempt(); second.ingressIndex != 1 || secondAgain.ingressIndex != 1 {
+			t.Fatal("a fresh failure did not start a new cooldown")
 		}
 		time.Sleep(5 * time.Hour)
 		synctest.Wait()
