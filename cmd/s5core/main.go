@@ -32,6 +32,7 @@ type params struct {
 	AllowPrivateDest bool          `env:"ALLOW_PRIVATE_DEST" envDefault:"false"`
 	AllowedIPs       []string      `env:"ALLOWED_IPS" envSeparator:"," envDefault:""`
 	ListenIP         string        `env:"PROXY_LISTEN_IP" envDefault:"0.0.0.0"`
+	EgressIP         string        `env:"PROXY_EGRESS_IP"`
 	RequireAuth      bool          `env:"REQUIRE_AUTH" envDefault:"true"`
 	ReadTimeout      time.Duration `env:"READ_TIMEOUT" envDefault:"30s"`
 	WriteTimeout     time.Duration `env:"WRITE_TIMEOUT" envDefault:"30s"`
@@ -299,7 +300,10 @@ func setupServer(cfg params, telemetry *s5server.Telemetry, logger *slog.Logger)
 	}
 
 	srv, err := s5server.NewServerWithOptions(serverCfg, s5server.ServerOptions{
-		ObfsTFO: cfg.ObfsTFO, WSEarlyData: cfg.WSEarlyData, UDPDiagnosticsInterval: cfg.UDPDiagnosticsInterval,
+		EgressIP:               cfg.EgressIP,
+		ObfsTFO:                cfg.ObfsTFO,
+		WSEarlyData:            cfg.WSEarlyData,
+		UDPDiagnosticsInterval: cfg.UDPDiagnosticsInterval,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize server: %w", err)

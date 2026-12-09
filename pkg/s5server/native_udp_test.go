@@ -24,30 +24,50 @@ import (
 )
 
 func TestNativeUDPAndTCPFallbackShareAnAssociation(t *testing.T) {
+	t.Run("system egress", func(t *testing.T) {
+		testNativeUDPAndTCPFallback(t, nil)
+	})
+	t.Run("fixed egress", func(t *testing.T) {
+		testNativeUDPAndTCPFallback(t, secondLoopbackIP(t))
+	})
+}
+
+func testNativeUDPAndTCPFallback(t *testing.T, egress net.IP) {
+	t.Helper()
 	reader := sdkmetric.NewManualReader()
 	tel, err := InitTelemetry(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := startServer(t, Config{
+	cfg := Config{
 		Telemetry: tel,
 		Port:      anyPort, ListenIP: "127.0.0.1", RequireAuth: false,
 		ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second,
 		ObfsEnabled: true, ObfsPort: anyPort, ObfsPSK: testPSK,
 		ObfsMaxPadding: 32, ObfsMTU: 1400, UDPPort: reserveUDPPort(t),
-	})
+	}
+	var opts ServerOptions
+	if egress != nil {
+		opts.EgressIP = egress.String()
+	}
+	srv := startServerWithOptions(t, cfg, opts)
 	obfsPort := obfsPortOf(t, srv)
 	echo, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer echo.Close()
+	sources := make(chan netip.Addr, 2)
 	go func() {
 		var b [2048]byte
 		for {
 			n, peer, err := echo.ReadFromUDPAddrPort(b[:])
 			if err != nil {
 				return
+			}
+			select {
+			case sources <- peer.Addr().Unmap():
+			default:
 			}
 			_, _ = echo.WriteToUDPAddrPort(b[:n], peer)
 		}
@@ -130,6 +150,11 @@ func TestNativeUDPAndTCPFallbackShareAnAssociation(t *testing.T) {
 	}
 	if p, err = client.Open(b[:n]); err != nil || p.Kind != nativeudp.KindData || !bytes.HasSuffix(p.Data, want) {
 		t.Fatalf("native answer: %v %+v", err, p)
+	}
+	for range 2 {
+		if got := <-sources; egress != nil && !egress.Equal(got.AsSlice()) {
+			t.Errorf("target saw UDP source %s, want %s", got, egress)
+		}
 	}
 	_ = stream.Close()
 	for until := time.Now().Add(3 * time.Second); srv.connsEnded.Load() == 0 && time.Now().Before(until); {

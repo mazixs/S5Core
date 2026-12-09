@@ -162,11 +162,7 @@ func (a *plainAssociation) bind(conn conn, client net.Conn) error {
 		return fmt.Errorf("failed to bind UDP port: %w", err)
 	}
 
-	// The socket the internet talks to. It takes the same local address, so
-	// an operator who pinned BIND_IP to one interface still has every
-	// datagram leave through it, and a port of its own, so the address the
-	// client was handed is not the address targets get to see.
-	targetConn, err := udpbuf.ListenUnicast("udp", &net.UDPAddr{IP: bindAddr.IP, Port: 0})
+	targetConn, err := listenTargetUDP(a.s.config.EgressIP)
 	if err != nil {
 		_ = clientConn.Close()
 		if err := sendReply(conn, serverFailure, nil); err != nil {
@@ -602,10 +598,9 @@ func (s *Server) handleUDPTcpmux(ctx context.Context, conn conn, req *Request) e
 	// account's quota and expiry never touched the association (F03).
 	acct := s.udpAccountFor(req)
 
-	// Unbound UDP socket to send/receive to the internet targets. It can be
-	// rotated onto a new source port while nothing answers on it, to get past a
-	// dead link on the path (rotatingUDP).
-	egress, err := newRotatingUDP(net.IPv4zero)
+	// The target socket can rotate to a new source port when no target
+	// answers. Every replacement uses the configured source IP.
+	egress, err := newRotatingUDP(s.config.EgressIP)
 	if err != nil {
 		if err := sendReply(conn, serverFailure, nil); err != nil {
 			return fmt.Errorf("failed to send reply: %w", err)

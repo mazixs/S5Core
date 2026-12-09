@@ -20,6 +20,37 @@ import (
 
 const datagramLookupBudget = 250 * time.Millisecond
 
+func TestUDPResolutionUsesTheEgressAddressFamily(t *testing.T) {
+	egress := net.ParseIP("192.0.2.10")
+	target := net.ParseIP("192.0.2.20")
+	otherFamily := net.ParseIP("2001:db8::20")
+	for _, tc := range []struct {
+		name string
+		ips  []net.IP
+		want net.IP
+	}{
+		{name: "both families", ips: []net.IP{otherFamily, target}, want: target},
+		{name: "incompatible family only", ips: []net.IP{otherFamily}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := New(&Config{EgressIP: egress, Resolver: candidateResolver{ips: tc.ips}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ip, err := s.datagramResolver(time.Second)(t.Context(), "example.test")
+			if tc.want == nil {
+				if err == nil {
+					t.Fatalf("resolved incompatible address %v", ip)
+				}
+				return
+			}
+			if err != nil || !ip.Equal(tc.want) {
+				t.Fatalf("resolved %v, %v, want %v", ip, err, tc.want)
+			}
+		})
+	}
+}
+
 // serveOverTCPWithSession runs one connection through the server over a real
 // TCP socket, carrying a session the test controls. A UDP association needs
 // the real thing: it only accepts datagrams from the address its TCP

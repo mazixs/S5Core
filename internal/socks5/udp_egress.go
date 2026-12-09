@@ -50,7 +50,18 @@ func newRotatingUDP(bindIP net.IP) (*rotatingUDP, error) {
 }
 
 func (e *rotatingUDP) open() (*net.UDPConn, error) {
-	return udpbuf.ListenUnicast("udp", &net.UDPAddr{IP: e.bindIP, Port: 0})
+	return listenTargetUDP(e.bindIP)
+}
+
+func listenTargetUDP(ip net.IP) (*net.UDPConn, error) {
+	network := "udp"
+	if ip != nil && !ip.IsUnspecified() {
+		network = "udp6"
+		if ip.To4() != nil {
+			network = "udp4"
+		}
+	}
+	return udpbuf.ListenUnicast(network, &net.UDPAddr{IP: ip})
 }
 
 // current returns the socket to use now. A reader keeps it to ask replaced
