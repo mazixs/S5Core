@@ -103,11 +103,17 @@ with a lower `MAX_CONNECTIONS` (for example 1024) and size
 concurrent Argon2id check needs 64 MiB. Do not impose a generic container RAM
 limit below the authentication budget.
 
-Compose synchronizes `PROXY_PORT`, `OBFS_PORT` and `METRICS_PORT` between the
-container and host, including shell overrides. Other settings come from `.env`;
-merely exporting an arbitrary variable in the host shell does not replace a
-service's `env_file` value. To use a different server file, set both Compose's
-interpolation input and service env file (the latter is `.env` in the base file).
+The base file loads the service environment from `.env`. Its explicit
+`environment` entries take precedence. Shell values override Compose
+interpolation for variables referenced in the Compose file, including
+`PROXY_PORT`, `OBFS_PORT` and `METRICS_PORT`. Variables used only through the
+service's `env_file` come from that file. To use a different server file,
+update both the interpolation source and the service's `env_file`.
+
+The base file sets `PROXY_LISTEN_IP=0.0.0.0` inside the container. To publish
+an ingress on one host IP, set the host address on its port mapping. A
+`PROXY_EGRESS_IP` must be available inside the container. Under bridge NAT,
+use the host or gateway's SNAT policy to fix the public source address.
 
 Containers on the same Docker network can reach plain SOCKS5 and metrics at the
 service address. Host-loopback publishing does not isolate them from that network.
@@ -135,6 +141,7 @@ so it needs no privileged-port capability. It requires the same 32-byte
 `OBFS_PSK`. Open TCP 443 in the firewall. On the client set:
 
 ```dotenv
+# Keep SERVER_ADDR from the generated client profile.
 WS_URL=wss://server.example.com/ws
 TRANSPORT=ws
 ```
@@ -143,6 +150,23 @@ The certificate must match the hostname. For a private CA, configure `WS_CA_FILE
 on the client. Obfs remains enabled too unless `.env` sets `OBFS_ENABLED=false`.
 Certificate renewal requires recreating/restarting the service to reload the
 key pair. Missing certificate directories fail instead of being auto-created.
+
+## Native UDP
+
+The base deployment carries UDP inside the encrypted TCP tunnel. To add
+native UDP, keep the existing TCP transport and enable the UDP override:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.udp.yml config --quiet
+docker compose -f docker-compose.yml -f docker-compose.udp.yml up -d
+```
+
+The override publishes UDP port 28479 by default. Set `UDP_PORT` in the
+server's `.env` to change it and open that same UDP port on the host and in
+the provider firewall. Include the WSS override too for a deployment that
+already uses it. Set `UDP_NATIVE=true` on the client and use the
+[UDP probe](testing.md). With a WSS front at a different IP, the native path
+must reach the advertised UDP port at the front's IP.
 
 ## Persistent accounts
 

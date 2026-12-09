@@ -1,6 +1,10 @@
 # Testing the proxy
 
 Start the server using the [quick start](../../README.md#quick-start).
+A successful `/health` check confirms the server's metrics HTTP service.
+Use a request through the proxy to verify the client transport, authentication
+and TCP relay. Then test UDP separately if the application needs it.
+
 If you use the optional `s5client` adapter described below, make a request in a
 second terminal with destination DNS resolved through the proxy:
 
@@ -14,7 +18,10 @@ For the Docker server's local plain SOCKS5 listener (default port 28173), use it
 curl --fail --proxy socks5h://127.0.0.1:28173 --proxy-user USER:PASSWORD https://example.com
 ```
 
-For UDP, run the project's echo probe on a controlled reachable destination:
+For UDP, run the project's echo probe on a controlled reachable destination.
+Successful replies verify the relay. To confirm the native path when enabled,
+check the nonzero `native_sent` and `native_received` counters in the client's
+`UDP Tunnel closed` log. Replies can also succeed over the TCP fallback:
 
 ```bash
 # Destination machine, allowing UDP 9999 from the proxy server:

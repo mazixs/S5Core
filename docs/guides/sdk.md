@@ -17,8 +17,8 @@ UDP: App → s5core:1080 (UDP Associate) → s5core (UDP relay) → Internet
 > **The UDP relay uses two sockets per association.** The port `s5core` hands
 > back in its `UDP ASSOCIATE` reply speaks to the client and to nobody else:
 > a datagram arriving there from any other address is dropped, not forwarded.
-> Targets are reached from a second socket, on a port of its own, bound to the
-> same `BIND_IP`. With one socket for both sides the relay had to guess from
+> Targets are reached from a second socket on its own port. With one socket
+> for both sides the relay had to guess from
 > the source address whether a datagram was a command or a reply, so any host
 > that found the advertised port could have its datagrams delivered to the
 > client, and a client asking for a service on its own address got the replies
@@ -69,6 +69,8 @@ UDP: App → s5client:1080 → [UDP-over-TCP mux] → s5core:OBFS_PORT → Inter
 | Package | What it owns |
 |---|---|
 | `pkg/s5server` | The SDK: lifecycle, listeners, configuration, telemetry. What an embedder imports. |
+| `pkg/s5client` | The Go SDK for the local SOCKS5 adapter, with lifecycle control and connection counts. |
+| `internal/s5client` | Client protocol, transport selection, ingress carousel, and UDP relay, shared by the SDK and CLI. |
 | `pkg/obfs` | The obfuscation format - frames, keys, keepalive, replay history. |
 | `pkg/veil` | The prologue scheme and key derivation the format is parameterised by. |
 | `pkg/transport/ws`, `pkg/transport/tlsdecoy` | Delivering bytes: WebSocket with frame shaping, and the TLS listener that shares a socket between the tunnel and a decoy site. |
@@ -86,7 +88,53 @@ in one line, which is what a failure prints.
 
 ---
 
-## SDK Usage (Embedding in your Go App)
+## Embed the client in a Go application
+
+Import `github.com/mazixs/S5Core/pkg/s5client`. Supply the upstream address and
+key at runtime, using configuration owned by the application. Start with
+`DefaultConfig()` for the CLI defaults and use Go duration values for timeouts.
+
+```go
+func openProxy(ctx context.Context, serverAddr, psk string) (*s5client.Client, error) {
+    cfg := s5client.DefaultConfig()
+    cfg.ListenAddr = "127.0.0.1:0"
+    cfg.ServerAddr = serverAddr
+    cfg.PSK = psk
+    return s5client.Start(ctx, cfg)
+}
+```
+
+`Start` returns after binding the listener. Route TCP and UDP traffic through
+SOCKS5 at `client.Addr()`. Set `WSUrl` for WSS, `UDPNative` to negotiate native
+UDP, or `IngressRotation` and `IngressIPs` for the carousel. The client
+negotiates the upstream tunnel when an application makes a SOCKS5 request.
+
+`Status` reports open local connections and active tunnels accepted by the
+upstream. Cancel the start context or call `Close` to shut down. `Wait` returns
+the terminal serving error. Each client owns its transport, ingress, and
+prewarm state.
+
+| CLI settings | Client SDK fields |
+|---|---|
+| `CLIENT_LISTEN_ADDR`, `SERVER_ADDR` | `ListenAddr`, `ServerAddr` |
+| `OBFS_PSK`, `OBFS_NODE_ID` | `PSK`, `NodeID` |
+| `PROXY_USER`, `PROXY_PASS`, `PROXY_AUTH_MODE` | `ProxyUser`, `ProxyPass`, `AuthMode` |
+| `OBFS_MEMBER_ID`, `OBFS_MEMBER_KEY` | `MemberID`, `MemberKey` |
+| `TRANSPORT`, `WS_URL`, `SERVER_NAME`, `WS_HOST` | `Transport`, `WSUrl`, `ServerName`, `WSHost` |
+| `WS_CA_FILE`, `WS_PIN_SHA256` | `WSCAFile`, `WSPins` (slice of pins) |
+| `INGRESS_CAROUSEL`, `INGRESS_IPS`, `INGRESS_FALLBACKS` | `IngressRotation`, `IngressIPs`, `IngressFallbacks` |
+| `UDP_NATIVE`, `SHUTDOWN_TIMEOUT` | `UDPNative`, `ShutdownTimeout` |
+
+Use the [configuration reference](configuration.md#match-settings-across-peers)
+for the settings that must agree with the server. An SDK status showing a
+running local listener says the socket is ready. Verify upstream auth and
+relay by making a request through it.
+
+The SDK uses caller-supplied settings. Its defaults contain no upstream,
+credentials, or profile. Keep the listener on loopback for local applications,
+as it accepts SOCKS5 connections without local authentication.
+
+## Embed the server in a Go application
 
 The module requires Go 1.27.0 or newer, and its `go.mod` sets `toolchain go1.27.4`.
 That directive is not a strict compiler pin, so check the actual `go version`
@@ -140,7 +188,9 @@ func main() {
 `NewServer` validates the configuration before anything is listening. To pass
 optional settings such as TCP Fast Open, WSS early data or periodic UDP
 reports, use `s5server.NewServerWithOptions(cfg, opts)` with a
-`s5server.ServerOptions` value.
+`s5server.ServerOptions` value. To pin the server's outbound source IP, pass
+`ServerOptions.EgressIP`. `Config.ListenIP` controls the server listeners.
+See [ingress and egress addresses](configuration.md#selecting-ingress-and-egress-addresses).
 
 Use `s5server.InitTelemetry` to populate `Config.Telemetry` with all available
 OpenTelemetry instruments. If you supply your own, a missing required

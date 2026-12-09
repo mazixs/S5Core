@@ -8,7 +8,7 @@
 [![Release](https://img.shields.io/github/v/release/mazixs/S5Core)](https://github.com/mazixs/S5Core/releases/latest)
 [![License](https://img.shields.io/badge/License-GPL_2.0-blue.svg)](LICENSE)
 
-[Quick start](#quick-start) · [Documentation](docs/README.md) · [Configuration](docs/guides/configuration.md) · [Releases](https://github.com/mazixs/S5Core/releases)
+[Quick start](#quick-start) · [Documentation](docs/README.md) · [Configuration](docs/guides/configuration.md) · [Agent index](llms.txt) · [Releases](https://github.com/mazixs/S5Core/releases)
 
 </div>
 
@@ -23,7 +23,7 @@ applications that need a local SOCKS5 endpoint.
 | TCP and UDP | SOCKS5 CONNECT and UDP Associate; opt-in native encrypted UDP with automatic TCP fallback |
 | Access control | Passwords or individual tunnel keys, account quotas, expiry and source restrictions |
 | Operations | Prometheus metrics, structured logs, configuration reload and persistent account usage |
-| Go integration | Embed the server and manage accounts through the [SDK](docs/guides/sdk.md) |
+| Go integration | Embed the server, manage accounts, or run the local SOCKS5 client through the [SDK](docs/guides/sdk.md) |
 
 Obfuscation does not guarantee resistance to every classifier. Applications must
 actually use the proxy; system-wide routing needs a [full-tunnel setup](docs/guides/testing.md#helper-scripts).
@@ -81,7 +81,7 @@ checkout alone does not update the running container. Use the same Compose
 | HTTPS / WSS on port 443 | [Certificates and WSS](docs/guides/docker.md#wss-on-port-443) |
 | Multiple users and persistent quotas | [Account storage](docs/guides/docker.md#persistent-accounts) |
 | Manual env configuration or a local image build | [Docker deployment](docs/guides/docker.md) |
-| Timeouts, node IDs, limits or client routing | [Configuration reference](docs/guides/configuration.md) |
+| Match server and client settings, choose ingress, or pin an egress IP | [Configuration reference](docs/guides/configuration.md) |
 | Metrics, reload and shutdown | [Operations](docs/guides/operations.md) |
 | Performance evidence | [Measured results](docs/benchmarks/results.md), [WAN comparison](docs/benchmarks/wan-2026-09-22/README.md) |
 | Protocol and implementation details | [Documentation index](docs/README.md) |

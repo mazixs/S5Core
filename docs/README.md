@@ -1,5 +1,7 @@
 # S5Core documentation
 
+Use the [agent index](../llms.txt) for the shortest path from a setup task to the owning guide.
+
 ## Install and operate
 
 | Task | Guide |
@@ -9,7 +11,7 @@
 | Manage accounts, tunnel keys and quotas | [Accounts](guides/accounts.md) |
 | Inspect metrics, reload settings and shut down | [Operations](guides/operations.md) |
 | Test connectivity or configure a full tunnel | [Testing and VPN helpers](guides/testing.md) |
-| Embed the server in a Go application | [Architecture and SDK](guides/sdk.md) |
+| Embed the client or server in a Go application | [Client SDK](guides/sdk.md#embed-the-client-in-a-go-application), [server SDK](guides/sdk.md#embed-the-server-in-a-go-application) |
 
 ## Understand the design
 
