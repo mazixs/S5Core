@@ -11,13 +11,8 @@ import (
 	"time"
 )
 
-// dialOutbound is the single place this binary opens an outbound connection
-// through. Everything that reaches the network - the tunnel itself and the
-// optional timezone lookup - goes through it, which is what makes the promise
-// "starting the client contacts nothing but the server" testable instead of
-// merely stated. dialFastOpen (tfo.go) is the same dial with TCP Fast Open,
-// taken only when OBFS_TFO is on.
-var dialOutbound = func(ctx context.Context, network, addr string) (net.Conn, error) {
+// timezoneDial opens the connection for the opt-in CLI lookup.
+var timezoneDial = func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return (&net.Dialer{}).DialContext(ctx, network, addr)
 }
 
@@ -53,7 +48,7 @@ func detectServerTimezone(serverAddr string) string {
 
 	client := &http.Client{
 		Timeout:   5 * time.Second,
-		Transport: &http.Transport{DialContext: dialOutbound},
+		Transport: &http.Transport{DialContext: timezoneDial},
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
