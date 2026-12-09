@@ -397,23 +397,18 @@ func probeIngress(ctx context.Context, attempt clientParams) error {
 	ctx, cancel := context.WithTimeout(ctx, ingressProbeTimeout)
 	defer cancel()
 	cfg := waitingForUpgrade(attempt)
+	cfg.sessionCtx = ctx
 	cfg.noFastOpen = true
 	cfg.deferGreeting = false
 	cfg.requestSent, cfg.setup, cfg.policy = nil, nil, nil
 	cfg.HandshakeTimeout = ingressProbeTimeout
-	stop := func() bool { return false }
 	conn, _, err := handshakeTunnel(cfg, nil, func(cfg clientParams) (net.Conn, bool, error) {
 		raw, err := dialTransport(ctx, cfg)
-		if err != nil {
-			return nil, false, err
-		}
-		stop = context.AfterFunc(ctx, func() { _ = raw.Close() })
-		return raw, false, nil
+		return raw, false, err
 	})
 	if conn != nil {
 		endWrite(conn)
 		_ = conn.Close()
 	}
-	stop()
 	return err
 }

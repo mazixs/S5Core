@@ -105,6 +105,10 @@ func TestIngressProbeAuthenticatesWithoutSendingConnect(t *testing.T) {
 	})
 	defer done()
 	cfg.ServerAddr = addr
+	// A shared check can start after the request that triggered it has left.
+	requestCtx, leave := context.WithCancel(t.Context())
+	leave()
+	cfg.sessionCtx = requestCtx
 	if err := probeIngress(t.Context(), cfg); err != nil {
 		t.Fatal(err)
 	}
