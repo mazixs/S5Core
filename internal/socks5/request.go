@@ -370,9 +370,11 @@ func (s *Server) handleConnect(ctx context.Context, conn conn, req *Request) err
 func (s *Server) dialTarget(ctx, dialCtx context.Context, req *Request) (net.Conn, error) {
 	dial := s.config.Dial
 	if dial == nil {
-		dial = func(ctx context.Context, net_, addr string) (net.Conn, error) {
-			return (&net.Dialer{}).DialContext(ctx, net_, addr)
+		dialer := &net.Dialer{}
+		if ip := s.config.EgressIP; ip != nil {
+			dialer.LocalAddr = &net.TCPAddr{IP: ip}
 		}
+		dial = dialer.DialContext
 	}
 	dialPhase := s.startPhase(PhaseDial)
 	candidates := req.dialCandidates

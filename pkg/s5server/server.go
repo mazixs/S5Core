@@ -162,6 +162,8 @@ func NewServerWithOptions(cfg Config, opts ServerOptions) (*Server, error) {
 	socks5conf := &socks5.Config{
 		Logger:                 cfg.Logger,
 		Dial:                   cfg.Dial,
+		BindIP:                 net.ParseIP(cfg.ListenIP),
+		EgressIP:               net.ParseIP(opts.EgressIP),
 		DenyPrivateDest:        cfg.DenyPrivateDest,
 		NativeCounters:         nativeCounters,
 		UDPRelayCounters:       udpCounters,
@@ -660,6 +662,13 @@ func (s *Server) Start(ctx context.Context) (err error) {
 		close(run.done)
 		s.lifeMu.Unlock()
 	}()
+	if s.opts.EgressIP != "" {
+		socket, err := udpbuf.ListenUnicast("udp", &net.UDPAddr{IP: net.ParseIP(s.opts.EgressIP)})
+		if err != nil {
+			return fmt.Errorf("bind PROXY_EGRESS_IP %s: %w", s.opts.EgressIP, err)
+		}
+		_ = socket.Close()
+	}
 	if s.sessionGauge == nil {
 		s.sessionGauge, err = registerSessionGauge(s.cfg.Telemetry, s.sessions)
 		if err != nil {

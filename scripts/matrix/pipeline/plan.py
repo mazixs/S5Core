@@ -16,7 +16,7 @@ TUNNEL_PORT = {"obfs": 41443, "wss": 41444}
 # is chosen per association, and a port filter would leave the datagrams out.
 CLIENT_IP = "127.0.0.2"
 # The client's warm spare (PREWARM) stays a server session until its age, at
-# most 10 s (prewarmAgeMax in cmd/s5client/prewarm.go); a cell waits that
+# most 10 s (prewarmAgeMax in internal/s5client/prewarm.go); a cell waits that
 # long for the sessions to close before it calls one unclosed.
 SPARE_LINGER = 12
 

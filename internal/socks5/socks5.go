@@ -40,8 +40,10 @@ type Config struct {
 	// various commands. If not provided, PermitAll is used.
 	Rules RuleSet
 
-	// BindIP is used for bind or udp associate
+	// BindIP is the client-facing address for UDP ASSOCIATE.
 	BindIP net.IP
+	// EgressIP is the source address for connections and datagrams to targets.
+	EgressIP net.IP
 
 	// Logger can be used to provide a custom log target.
 	// Defaults to slog.Default().

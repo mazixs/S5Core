@@ -1,0 +1,17 @@
+# S5Core
+
+> S5Core is a SOCKS5 server with optional obfs and WSS transports. Its CLI client and Go client SDK expose a local SOCKS5 listener.
+
+## Setup
+
+- [Quick start](README.md#quick-start): Generate a matching configuration pair and run an authenticated Docker server.
+- [Configuration and defaults](docs/guides/configuration.md): Choose a process, find the source of each setting, and match settings across peers.
+- [Docker deployment](docs/guides/docker.md): Compose precedence, published ports, WSS certificates, native UDP and persistent accounts.
+- [Client and connectivity checks](docs/guides/testing.md): Load the client profile, then verify TCP and UDP separately.
+- [Go SDK](docs/guides/sdk.md#embed-the-client-in-a-go-application): Embed the client with explicit settings, or follow the server SDK section.
+
+## Operations
+
+- [Accounts](docs/guides/accounts.md): Choose password or member-key authentication and manage accounts.
+- [Operations](docs/guides/operations.md#hot-reloading): Find the settings that can reload and the ones that require a restart or container recreation.
+- [Documentation index](docs/README.md): Find the current guides and the separately dated reports.

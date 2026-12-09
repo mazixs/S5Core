@@ -169,8 +169,11 @@ type Config struct {
 	SessionLogDst string
 }
 
-// ServerOptions extends Config with optional transport and diagnostic settings.
+// ServerOptions extends Config with optional network and diagnostic settings.
 type ServerOptions struct {
+	// EgressIP sets the local source IP for TCP and UDP relay traffic to
+	// destinations. Empty uses system routing. It cannot be combined with Config.Dial.
+	EgressIP string
 	// ObfsTFO enables TCP Fast Open on the obfs listener (Linux only).
 	ObfsTFO bool
 	// WSEarlyData selects "auto" (also when empty) or "off" for accepting
@@ -206,6 +209,15 @@ func ValidateConfig(cfg Config) error {
 
 // ValidateConfigWithOptions also validates the additional server settings.
 func ValidateConfigWithOptions(cfg Config, opts ServerOptions) error {
+	if opts.EgressIP != "" {
+		ip := net.ParseIP(opts.EgressIP)
+		if ip == nil || ip.IsUnspecified() || ip.IsMulticast() || ip.Equal(net.IPv4bcast) {
+			return fmt.Errorf("PROXY_EGRESS_IP must be a single unicast IPv4 or IPv6 address")
+		}
+		if cfg.Dial != nil {
+			return fmt.Errorf("PROXY_EGRESS_IP and a custom Dial cannot be combined")
+		}
+	}
 	if cfg.KDFMemoryBudget < 0 {
 		return fmt.Errorf("KDF_MEMORY_BUDGET_MB must not be negative")
 	}

@@ -7,7 +7,8 @@
 
 coverage total 74.5
 
-coverage cmd/s5client 75.0
+coverage cmd/s5client 40.0
+coverage internal/s5client 75.0
 coverage internal/socks5 88.5
 coverage internal/userstore 89.0
 coverage internal/session 93.5

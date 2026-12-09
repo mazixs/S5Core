@@ -53,6 +53,19 @@ func (s *Server) resolveWithin(ctx context.Context, budget time.Duration, name s
 		ctx, cancel = context.WithTimeout(ctx, budget)
 		defer cancel()
 	}
+	if multi, ok := s.config.Resolver.(MultiNameResolver); ok && s.config.EgressIP != nil {
+		_, ips, err := multi.ResolveAll(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+		wantIPv4 := s.config.EgressIP.To4() != nil
+		for _, ip := range ips {
+			if (ip.To4() != nil) == wantIPv4 {
+				return ip, nil
+			}
+		}
+		return nil, fmt.Errorf("no IP addresses for %s match the UDP egress address family", name)
+	}
 	_, ip, err := s.config.Resolver.Resolve(ctx, name)
 	return ip, err
 }
