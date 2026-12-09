@@ -483,6 +483,9 @@ func serve(ctx context.Context, listener net.Listener, cfg clientParams, standal
 	counts.emit(boot)
 	slog.Info("S5Client stopped", "event", eventStop, "boot", boot,
 		"uptime_s", int64(time.Since(started).Seconds()), "open", counts.open.Load())
+	if errors.Is(err, ctx.Err()) {
+		return nil
+	}
 	return err
 }
 
@@ -497,8 +500,8 @@ func serveLoop(ctx, workCtx context.Context, listener net.Listener, cfg clientPa
 	for {
 		clientConn, err := acceptWithBackoff(ctx, listener)
 		if err != nil {
-			if ctx.Err() != nil {
-				return nil
+			if cause := ctx.Err(); cause != nil {
+				return cause
 			}
 			slog.Error("Accept stopped", "error", err)
 			return err
