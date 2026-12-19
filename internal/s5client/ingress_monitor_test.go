@@ -26,6 +26,13 @@ func TestIngressHealthChecksRequirePathFailure(t *testing.T) {
 		if probes != 0 {
 			t.Errorf("idle client made %d authenticated probes", probes)
 		}
+		canceled := &tunnelError{phase: phaseDial, beforeRequest: true, err: context.Canceled}
+		_, _, _ = pool.retryDial(attempt, connectRequest(), canceled, time.Now())
+		pool.notify(attempt, canceled)
+		synctest.Wait()
+		if probes != 0 {
+			t.Fatalf("canceled dial triggered %d ingress probes", probes)
+		}
 		pool.notify(attempt, &tunnelError{phase: phaseConnectReply, err: errors.New("destination failed")})
 		synctest.Wait()
 		if probes != 0 {

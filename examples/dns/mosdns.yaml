@@ -1,0 +1,61 @@
+# mosdns v5.3.4. Replace the documentation address and TLS name below.
+# Keep both listeners and the S5Core SOCKS5 endpoint on loopback.
+log:
+  level: error
+
+plugins:
+  - tag: primary
+    type: forward
+    args:
+      upstreams:
+        - addr: "tls://dns.example.net"
+          dial_addr: "192.0.2.53:853"
+
+  - tag: checked_primary
+    type: sequence
+    args:
+      - exec: $primary
+      # Only SERVFAIL needs a second opinion. Keep NODATA, NXDOMAIN and REFUSED.
+      - matches: rcode 2
+        exec: drop_resp
+
+  - tag: backup
+    type: forward
+    args:
+      upstreams:
+        - addr: "https://dns.quad9.net/dns-query"
+          dial_addr: "9.9.9.9:443"
+          socks5: "127.0.0.1:1080"
+
+  - tag: public
+    type: fallback
+    args:
+      primary: checked_primary
+      secondary: backup
+      threshold: 1500
+      always_standby: false
+
+  - tag: answers
+    type: cache
+    args:
+      size: 1024
+
+  - tag: resolve
+    type: sequence
+    args:
+      # Add site-specific split DNS zones here. Handle them on the router.
+      - matches: 'qname regexp:^[^.]+$ localhost local localdomain lan internal home arpa onion'
+        exec: reject 5
+      - exec: $answers
+      - matches: has_resp
+        exec: accept
+      - exec: $public
+
+  - type: udp_server
+    args:
+      entry: resolve
+      listen: "127.0.0.1:5354"
+  - type: tcp_server
+    args:
+      entry: resolve
+      listen: "127.0.0.1:5354"

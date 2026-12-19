@@ -1131,6 +1131,13 @@ func dialTransport(ctx context.Context, cfg clientParams) (net.Conn, error) {
 // that waits for the 101; with a deferred greeting the tunnel is a
 // replayConn, which does the same where the greeting is read.
 func dialObfsTunnel(cfg clientParams, connectReq []byte) (net.Conn, error) {
+	// Reserve time for checking backup IPs and retrying a silent dial.
+	// Only the first attempt uses this local limit.
+	if cfg.ingress != nil && !cfg.ingress.rotate {
+		if half := cfg.HandshakeTimeout / 2; half > 0 && (cfg.DialTimeout <= 0 || cfg.DialTimeout > half) {
+			cfg.DialTimeout = half
+		}
+	}
 	var spare *takenSpare
 	conn, again, err := handshakeTunnel(cfg, connectReq, func(cfg clientParams) (net.Conn, bool, error) {
 		c, onSpare, err := cfg.state().spares.take(cfg)

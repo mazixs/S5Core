@@ -229,7 +229,7 @@ func (p *ingressPool) withEndpoint(cfg clientParams, index int) clientParams {
 
 func (p *ingressPool) notify(cfg clientParams, err error) {
 	if p.rotate {
-		if ingressPathFailure(err) && countsAgainstThePath(err) && !errors.Is(err, context.Canceled) {
+		if ingressPathFailure(err) {
 			p.mu.Lock()
 			s := p.state(cfg)
 			if cfg.ingressRound != s.round || cfg.ingressSelectedAt.Before(s.succeededAt[cfg.ingressIndex]) {
@@ -252,7 +252,7 @@ func (p *ingressPool) notify(cfg clientParams, err error) {
 	switch {
 	case tunnelPhaseOf(err) == phaseAuthRejected:
 		p.pauseAfterRejection()
-	case ingressPathFailure(err) && countsAgainstThePath(err):
+	case ingressPathFailure(err):
 		p.startCheck(cfg)
 	}
 }
@@ -285,7 +285,7 @@ func (p *ingressPool) rotationSucceeded(cfg clientParams) {
 func ingressPathFailure(err error) bool {
 	switch tunnelPhaseOf(err) {
 	case phaseDial, phaseGreeting, phaseAuth:
-		return true
+		return countsAgainstThePath(err) && !errors.Is(err, context.Canceled)
 	}
 	return false
 }

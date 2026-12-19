@@ -10,6 +10,38 @@ import (
 	"time"
 )
 
+func TestIngressSilentPrimaryLeavesTimeForSecondBackup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := newIngressPool(t.Context(), []ingressEndpoint{{}, {}, {}})
+		cfg := clientParams{ingress: pool, DialTimeout: 10 * time.Second, HandshakeTimeout: 15 * time.Second}
+		pool.probe = func(_ context.Context, c clientParams) error {
+			if c.ingressIndex == 2 {
+				time.Sleep(600 * time.Millisecond)
+				return nil
+			}
+			time.Sleep(ingressProbeTimeout)
+			return &tunnelError{phase: phaseDial, err: context.DeadlineExceeded}
+		}
+		save := dialServer
+		t.Cleanup(func() { dialServer = save })
+		stop := errors.New("reached live backup")
+		dialServer = func(c clientParams) (net.Conn, error) {
+			if c.ingressIndex == 2 {
+				return nil, stop
+			}
+			time.Sleep(c.DialTimeout)
+			return nil, context.DeadlineExceeded
+		}
+		start := time.Now()
+		_, used, err := dialAttempt(cfg.attempt(), connectRequest())
+		elapsed := time.Since(start)
+		if !errors.Is(err, stop) || used.ingressIndex != 2 || elapsed >= cfg.HandshakeTimeout {
+			pool.refresh(cfg) // let any outstanding shared check finish
+			t.Fatalf("ingress %d after %v: %v", used.ingressIndex, elapsed, err)
+		}
+	})
+}
+
 func TestIngressRetryUsesRemainingSetupTime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pool := newIngressPool(t.Context(), []ingressEndpoint{{serverAddr: "first"}, {serverAddr: "second"}})

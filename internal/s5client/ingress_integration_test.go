@@ -21,7 +21,7 @@ func TestIngressRetriesWSSConnectOnTheHealthyAddress(t *testing.T) {
 	primary := alternate.Clone()
 	primary.Host = net.JoinHostPort("127.0.0.2", alternate.Port())
 	cfg.ServerAddr, cfg.WSUrl = primary.Host, primary.String()
-	cfg.IngressFallbacks = alternate.Hostname()
+	cfg.IngressFallbacks = "127.0.0.3," + alternate.Hostname()
 	cfg.ServerName = alternate.Hostname() // the identity on the node's test certificate
 	points, err := ingressEndpoints(cfg)
 	if err != nil {
@@ -73,7 +73,7 @@ func TestIngressRetriesWSSConnectOnTheHealthyAddress(t *testing.T) {
 		t.Fatal(err)
 	}
 	pool := newIngressPool(t.Context(), points)
-	err = probeIngress(t.Context(), pool.withEndpoint(cfg, 1))
+	err = probeIngress(t.Context(), pool.withEndpoint(cfg, 2))
 	var mismatch x509.HostnameError
 	if !errors.As(err, &mismatch) || mismatch.Host != primary.Hostname() {
 		t.Fatalf("alternate certificate: got %v, want hostname mismatch for %s", err, primary.Hostname())
