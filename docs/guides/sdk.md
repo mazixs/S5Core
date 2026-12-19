@@ -136,7 +136,7 @@ as it accepts SOCKS5 connections without local authentication.
 
 ## Embed the server in a Go application
 
-The module requires Go 1.27.0 or newer, and its `go.mod` sets `toolchain go1.27.4`.
+The module requires Go 1.27.0 or newer, and its `go.mod` sets `toolchain go1.27.5`.
 That directive is not a strict compiler pin, so check the actual `go version`
 when reproducing measurements or verifying an SDK build.
 
