@@ -19,7 +19,8 @@ TCP_KEYS = ("native_udp_from_client_tcp_route", "native_udp_to_client_tcp_route"
             "native_udp_route_stale_loss", "native_udp_route_stale_heard", "native_udp_to_client_tcp_failed",
             "native_udp_stream_drop_queue", "native_udp_stream_drop_age")
 STREAM = ("n", "errors", "p50_ms", "p99_ms", "max_ms")
-EXTRA = ("loss_pct", "p999_ms", "freezes", "longest_gap_ms", "breaks", "load_loss_pct", "load_p50_ms", "load_p99_ms",
+TIMING = ("gap_p95_ms", "gap_p99_ms", "late_tick_pct", "reordered_pct")
+EXTRA = TIMING + ("loss_pct", "p999_ms", "freezes", "longest_gap_ms", "breaks", "load_loss_pct", "load_p50_ms", "load_p99_ms",
          "load_max_ms", "clean_loss_pct", "clean_p50_ms", "clean_p99_ms", "clean_max_ms", "bulk_MBps", "bulk_errors", "wake_errors")
 
 
@@ -88,7 +89,7 @@ def summarize(d):
                 if v == "raw":
                     continue
                 # The threshold compares under the same load: the direct cell of the same batch.
-                c["vs_direct"] = {k: round(c[k] - raw[k], 3) for k in ("p99_ms", "load_p99_ms", "clean_p99_ms", "max_ms", "load_max_ms", "loss_pct", "load_loss_pct")
+                c["vs_direct"] = {k: round(c[k] - raw[k], 3) for k in TIMING + ("p99_ms", "load_p99_ms", "clean_p99_ms", "max_ms", "load_max_ms", "loss_pct", "load_loss_pct")
                                   if isinstance(c.get(k), (int, float)) and isinstance(raw.get(k), (int, float))}
                 if c.get("resumes") and raw.get("resumes"):
                     c["vs_direct"]["first_echo"] = [round(a.get("first_echo", 0) - b.get("first_echo", 0), 1) for a, b in zip(c["resumes"], raw["resumes"])]

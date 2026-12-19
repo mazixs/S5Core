@@ -14,3 +14,28 @@ python3 scripts/matrix/matrix.py run scripts/matrix/plans/quick.toml
 Keep host addresses and private plans under the ignored `bench/` directory.
 No speed claim should include noisy cells or substitute cross-compilation for
 measurements on physical ARM hardware.
+
+## Game jitter with no injected loss
+
+On Linux with network namespaces and netem, run:
+
+```bash
+cd scripts/matrix
+python3 matrix.py run plans/game-jitter.toml --out /tmp/s5-game-jitter
+python3 -m pipeline.degradation /tmp/s5-game-jitter
+```
+
+The plan runs a 64 Hz stream directly, over TCP and over native UDP for
+one minute each, with steady delay, jitter and intermittent delay spikes.
+Check actual loss in each cell. The generator and host can also drop packets.
+
+- `gap_p95_ms` and `gap_p99_ms` describe the spacing between successive
+  unique replies in arrival order. Scheduled pauses do not count.
+- `late_tick_pct` is the share of received replies whose RTT exceeds the
+  stream median by more than one tick (15.625 ms at 64 Hz). It is a relative
+  delay indicator. An actual game's playback deadline may differ.
+- `reordered_pct` counts unique replies arriving behind a higher sequence
+  number as a percentage of received replies. Duplicates are ignored.
+
+Compare `vs_direct` within each series. Percentage differences are in
+percentage points. A single run describes the test setup only.
