@@ -31,6 +31,26 @@ Actual job timestamps for that run remain unconfirmed. The older
 retains successful jobs in the order checks, Docker build, release. Its
 workflow predates the separate binary build job.
 
+## Follow-up with an accessible workflow run
+
+[Run 50911200607](https://github.com/mazixs/S5Core/actions/runs/50911200607)
+used `workflow_dispatch` at
+[`e2f9199`](https://github.com/mazixs/S5Core/blob/e2f9199ac1e6e31d706fd4d3b2248ff99bd78a9e/.github/workflows/release.yml).
+The jobs API reported the following UTC times on 2026-12-21.
+
+| Job | Start | End | Conclusion |
+| --- | --- | --- | --- |
+| [Checks](https://github.com/mazixs/S5Core/actions/runs/50911200607/job/157156069079) | 22:10:12 | 22:17:35 | success |
+| [Binaries](https://github.com/mazixs/S5Core/actions/runs/50911200607/job/157160846039) | 22:17:38 | 22:19:50 | success |
+| [Container](https://github.com/mazixs/S5Core/actions/runs/50911200607/job/157162270690) | 22:19:53 | 22:22:15 | success |
+| GitHub release | 22:22:15 | 22:22:15 | skipped |
+
+The binary job waited for the checks, and the container job waited for
+both. This dry run built the artifacts with registry push disabled.
+Signing, verification of new attestations and publication require a tag
+push. The table establishes the order on this revision only. The original
+v2.4.0 job timestamps remain unavailable.
+
 ## Reproduce the file and index checks
 
 Run in a new empty directory with Bash and an authenticated GitHub CLI.
