@@ -6,7 +6,29 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
+
+func TestWindowsStreamTimeoutOnSocket(t *testing.T) {
+	c, peer := tcpPair(t)
+	const timeout = 45 * time.Second
+	if err := ForStream(netConnWrapper{c}, timeout); err != nil {
+		t.Fatal(err)
+	}
+	var ms int
+	if err := control(c, func(fd uintptr) error {
+		var err error
+		ms, err = windows.GetsockoptInt(windows.Handle(fd), windows.IPPROTO_TCP, windows.TCP_MAXRTMS)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if ms != int(timeout.Milliseconds()) {
+		t.Fatalf("TCP_MAXRTMS = %d ms, want %d", ms, timeout.Milliseconds())
+	}
+	exchange(t, c, peer, 1000)
+}
 
 func TestTCPInfoV0MapsItsFields(t *testing.T) {
 	var b tcpInfoV0

@@ -22,15 +22,33 @@ import (
 	"golang.org/x/net/proxy"
 )
 
-func streamPort(t *testing.T) string {
+// Wait for the last listener of the fixture. The server owns every port
+// from its first bind, and a startup error cannot turn into a dial timeout.
+func startStreamServer(t *testing.T, srv *s5server.Server) {
 	t.Helper()
-	l, e := net.Listen("tcp", "127.0.0.1:0")
-	if e != nil {
-		t.Fatal(e)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	var startErr error
+	go func() {
+		defer close(done)
+		startErr = srv.Start(ctx)
+	}()
+	t.Cleanup(func() { cancel(); <-done })
+	timeout := time.NewTimer(3 * time.Second)
+	defer timeout.Stop()
+	poll := time.NewTicker(5 * time.Millisecond)
+	defer poll.Stop()
+	for srv.WSAddr() == "" {
+		select {
+		case <-done:
+			t.Fatalf("stream server stopped during startup: %v", startErr)
+		case <-timeout.C:
+			t.Fatal("stream server did not bind WebSocket listener")
+		case <-poll.C:
+		}
 	}
-	defer l.Close()
-	return fmt.Sprint(l.Addr().(*net.TCPAddr).Port)
 }
+
 func streamPaths(t *testing.T, idle time.Duration) map[string]string {
 	t.Helper()
 	cert, key, e := testcert.Generate(t.TempDir())
@@ -39,16 +57,16 @@ func streamPaths(t *testing.T, idle time.Duration) map[string]string {
 	}
 	cfg := s5server.DefaultConfig()
 	cfg.ListenIP = "127.0.0.1"
-	cfg.Port = streamPort(t)
+	cfg.Port = "0"
 	cfg.RequireAuth = false
 	cfg.ReadTimeout = idle
 	cfg.ObfsEnabled = true
-	cfg.ObfsPort = streamPort(t)
+	cfg.ObfsPort = "0"
 	cfg.ObfsPSK = "0123456789abcdef0123456789abcdef"
 	cfg.ObfsMaxPadding = 256
 	cfg.ObfsMTU = 1400
 	cfg.WSEnabled = true
-	cfg.WSAddr = "127.0.0.1:" + streamPort(t)
+	cfg.WSAddr = "127.0.0.1:0"
 	cfg.WSCertFile = cert
 	cfg.WSKeyFile = key
 	cfg.WSPath = "/ws"
@@ -57,32 +75,18 @@ func streamPaths(t *testing.T, idle time.Duration) map[string]string {
 	if e != nil {
 		t.Fatal(e)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- srv.Start(ctx) }()
-	t.Cleanup(func() { cancel(); srv.Stop(); <-done })
-	// Every transport used below must be listening before a client starts.
-	// The server opens WSS after obfs, so obfs readiness is not WSS readiness.
-	for _, address := range []string{"127.0.0.1:" + cfg.Port, "127.0.0.1:" + cfg.ObfsPort, cfg.WSAddr} {
-		for i := 0; i < 200; i++ {
-			c, e := net.DialTimeout("tcp", address, 20*time.Millisecond)
-			if e == nil {
-				c.Close()
-				break
-			}
-			time.Sleep(10 * time.Millisecond)
-			if i == 199 {
-				t.Fatal(e)
-			}
-		}
+	startStreamServer(t, srv)
+	plain, obfs := srv.ListenerAddr(s5server.TransportPlain), srv.ListenerAddr(s5server.TransportObfs)
+	if plain == "" || obfs == "" {
+		t.Fatal("stream server missing plain or obfs listener")
 	}
-	out := map[string]string{"direct": "", "plain": "127.0.0.1:" + cfg.Port}
+	out := map[string]string{"direct": "", "plain": plain}
 	for _, mode := range []string{"obfs", "obfs-keepalive", "obfs-keepalive-risk", "wss", "obfs-optimistic", "wss-optimistic"} {
-		cp := clientParams{ServerAddr: "127.0.0.1:" + cfg.ObfsPort, PSK: cfg.ObfsPSK, MTU: 1400, MaxPadding: 256, Prologue: "printable", Format: "v1", HandshakeTimeout: 5 * time.Second, DialTimeout: 5 * time.Second, Transport: "obfs"}
+		cp := clientParams{ServerAddr: obfs, PSK: cfg.ObfsPSK, MTU: 1400, MaxPadding: 256, Prologue: "printable", Format: "v1", HandshakeTimeout: 5 * time.Second, DialTimeout: 5 * time.Second, Transport: "obfs"}
 		cp.OptimisticConnect = strings.HasSuffix(mode, "-optimistic")
 		if strings.HasPrefix(mode, "wss") {
 			cp.Transport = "ws"
-			cp.WSUrl = "wss://" + cfg.WSAddr + "/ws"
+			cp.WSUrl = "wss://" + srv.WSAddr() + "/ws"
 			cp.WSCAFile = cert
 			cp.rootCAs = x509.NewCertPool()
 			pemBytes, err := os.ReadFile(cert)

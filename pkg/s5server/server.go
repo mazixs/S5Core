@@ -629,9 +629,9 @@ func (s *Server) Start(ctx context.Context) (err error) {
 	run := &serverRun{ctx: runCtx, cancel: cancel, done: make(chan struct{})}
 	s.run, s.running = run, true
 	s.started = time.Now()
-	s.stopped.Store(false)
 	s.boot.Store(logging.NewBoot())
 	s.mu.Lock()
+	s.stopped.Store(false)
 	s.pipelines, s.obfsListen, s.wsListen = nil, nil, nil
 	s.mu.Unlock()
 	s.lifeMu.Unlock()
@@ -739,7 +739,7 @@ func (s *Server) Start(ctx context.Context) (err error) {
 
 	plain := newListenerPipeline(l, TransportPlain, s.cfg, s.cfg.Telemetry, limiter, s.sessions)
 
-	s.logger.Info("Start listening proxy service (plain SOCKS5)", "address", listenAddr)
+	s.logger.Info("Start listening proxy service (plain SOCKS5)", "address", l.Addr().String())
 	serve(plain)
 
 	// Start obfuscated listener on a separate port if enabled
@@ -766,7 +766,7 @@ func (s *Server) Start(ctx context.Context) (err error) {
 			"tfo", s.opts.ObfsTFO,
 		)
 		serve(ol)
-	} else {
+	} else if !s.cfg.WSEnabled {
 		s.logger.Warn("Obfuscation DISABLED - only plain SOCKS5 is available")
 	}
 
@@ -1040,14 +1040,21 @@ func (s *Server) shutdownListeners() {
 	s.wg.Wait()
 }
 
-// WSAddr returns the network address of the WebSocket stealth listener,
-// or empty string if WS is not enabled.
-func (s *Server) WSAddr() string {
+// ListenerAddr returns the actual address bound for TransportPlain,
+// TransportObfs or TransportWS. It is empty before the listener starts,
+// after the run ends and for unknown or disabled transports.
+func (s *Server) ListenerAddr(transport string) string {
 	s.mu.Lock()
-	wsL := s.wsListen
-	s.mu.Unlock()
-	if wsL != nil {
-		return wsL.Addr().String()
+	defer s.mu.Unlock()
+	if !s.stopped.Load() {
+		for _, p := range s.pipelines {
+			if p.transport == transport {
+				return p.Addr().String()
+			}
+		}
 	}
 	return ""
 }
+
+// WSAddr returns the currently bound WebSocket address.
+func (s *Server) WSAddr() string { return s.ListenerAddr(TransportWS) }

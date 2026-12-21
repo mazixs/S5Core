@@ -366,6 +366,14 @@ the wire, so a listing that carried one would let anyone with
 
 ### Runtime controls and run IDs
 
+Use port `"0"` for a kernel-assigned TCP port. After launching `Start`,
+read `server.ListenerAddr(s5server.TransportPlain)` or use
+`TransportObfs` or `TransportWS` for the other listeners.
+`server.WSAddr()` returns the WebSocket address as well. A listener
+returns an empty address before binding and after shutdown. Bound your
+startup wait and also check the return value of `Start`. The first
+listener can bind before a later one reports a startup error.
+
 `UpdateWhitelist`, `UpdateTimeouts`, `UpdateHandshakeTimeout` and
 `UpdateSessionTimeouts` retain their latest values on the `Server`, including
 calls before the first `Start` or while stopped. Each new listener inherits
