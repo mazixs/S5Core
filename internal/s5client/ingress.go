@@ -1,6 +1,7 @@
 package s5client
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -176,12 +177,17 @@ type ingressState struct {
 	active     int
 	checking   chan struct{}
 	retryAfter time.Time
+	downUntil  time.Time // all addresses failed, share that answer for one TCP probe interval
 
 	cursor      int
 	restUntil   [maxIngressIPs]time.Time
 	failedIPs   uint16
 	succeededAt [maxIngressIPs]time.Time
 	round       uint64
+}
+
+func (s *ingressState) coolingDown(now time.Time) bool {
+	return now.Before(s.retryAfter) || now.Before(s.downUntil)
 }
 
 // Both transports can require different addresses on the same network.
@@ -222,6 +228,11 @@ func (p *ingressPool) apply(cfg clientParams) clientParams {
 			index = s.cursor
 		}
 		s.cursor = (index + 1) % len(p.endpoints)
+	} else if cfg.OptimisticConnect && (s.checking != nil || s.coolingDown(time.Now())) {
+		// A local success hides failed upstream dials from a SOCKS caller.
+		// Wait for the real reply while this transport is being checked or
+		// cooling down. A confirmed alternate can answer early immediately.
+		cfg.OptimisticConnect = false
 	}
 	p.mu.Unlock()
 	return p.withEndpoint(cfg, index)
@@ -347,24 +358,101 @@ func (p *ingressPool) startCheck(cfg clientParams) <-chan struct{} {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
-	if p.rotate || s.active != cfg.ingressIndex || p.ctx.Err() != nil || now.Before(s.retryAfter) || now.Before(p.authRetryAfter) {
+	if p.rotate || s.active != cfg.ingressIndex || p.ctx.Err() != nil || s.coolingDown(now) || now.Before(p.authRetryAfter) {
 		return nil
 	}
 	if s.checking == nil {
 		s.checking = make(chan struct{})
-		go p.check(cfg, s)
+		go p.check(cfg, s, false)
 	}
 	return s.checking
 }
 
-func (p *ingressPool) check(cfg clientParams, s *ingressState) {
-	next := p.findHealthy(p.ctx, cfg)
+// A caller arriving during an authenticated check can use its decision
+// before opening a transport of its own. Its budget and cancellation
+// never govern the shared work.
+func (p *ingressPool) waitForCheck(cfg *clientParams) error {
+	p.mu.Lock()
+	s := p.state(*cfg)
+	if s.checking == nil && !s.downUntil.IsZero() && s.active == cfg.ingressIndex {
+		now := time.Now()
+		due := !now.Before(s.downUntil) && now.Before(s.retryAfter)
+		if due && !now.Before(p.authRetryAfter) && p.ctx.Err() == nil {
+			if err := cmp.Or(cfg.sessionCtx, p.ctx).Err(); err != nil {
+				p.mu.Unlock()
+				return err
+			}
+			// A burst during the cooldown needs only one new check of the
+			// selected IP. Do not start another scan or extend the cooldown.
+			s.checking = make(chan struct{})
+			go p.check(*cfg, s, true)
+		}
+	}
+	if done := s.checking; done != nil {
+		p.mu.Unlock()
+		if err := p.waitForResult(cfg, done); err != nil {
+			return err
+		}
+		p.mu.Lock()
+	}
+	active, downUntil := s.active, s.downUntil
+	p.mu.Unlock()
+	if !downUntil.IsZero() && time.Now().Before(downUntil) {
+		return errors.New("last ingress check failed on every address")
+	}
+	if active != cfg.ingressIndex {
+		*cfg = p.withEndpoint(*cfg, active)
+	}
+	return nil
+}
+
+func (p *ingressPool) waitForResult(cfg *clientParams, done <-chan struct{}) error {
+	ctx := cmp.Or(cfg.sessionCtx, p.ctx)
+	if cfg.HandshakeTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, cfg.HandshakeTimeout)
+		defer cancel()
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+	case <-p.ctx.Done():
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if p.ctx.Err() != nil || (cfg.setup != nil && cfg.setup.hasLeft()) {
+		return context.Canceled
+	}
+	if cfg.HandshakeTimeout > 0 {
+		deadline, _ := ctx.Deadline()
+		cfg.HandshakeTimeout = time.Until(deadline)
+		if cfg.HandshakeTimeout <= 0 {
+			return context.DeadlineExceeded
+		}
+	}
+	return nil
+}
+
+func (p *ingressPool) check(cfg clientParams, s *ingressState, primaryOnly bool) {
+	next := cfg.ingressIndex
+	if primaryOnly {
+		if err, stop := p.probeIfAllowed(p.ctx, cfg); !stop && ingressPathFailure(err) {
+			next = -1
+		}
+	} else {
+		next = p.findHealthy(p.ctx, cfg)
+	}
 	p.mu.Lock()
 	now := time.Now()
-	switched := p.ctx.Err() == nil && next != s.active && !now.Before(p.authRetryAfter)
+	switched := next >= 0 && p.ctx.Err() == nil && next != s.active && !now.Before(p.authRetryAfter)
+	s.downUntil = time.Time{}
+	if next < 0 {
+		s.downUntil = now.Add(ingressProbeConnect)
+	}
 	if switched {
 		s.active = next
-	} else {
+	} else if !primaryOnly {
 		s.retryAfter = now.Add(ingressRetryDelay)
 	}
 	close(s.checking)
@@ -394,8 +482,13 @@ func (p *ingressPool) findHealthy(ctx context.Context, cfg clientParams) int {
 		if err == nil {
 			return next
 		}
+		if !ingressPathFailure(err) {
+			return current
+		}
 	}
-	return current
+	// No address answered. Do not treat authentication refusal, cancellation
+	// or a reachable primary as evidence of a complete outage.
+	return -1
 }
 
 // All ingress addresses and transports use the same credentials. An explicit

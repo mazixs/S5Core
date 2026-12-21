@@ -283,8 +283,9 @@ func (p *prewarmPool) discard(s *spareConn) {
 // reach the server (sentNothing).
 type takenSpare struct {
 	net.Conn
-	acked uint64
-	known bool
+	acked         uint64
+	known         bool
+	setupDeadline time.Time // restore after the shorter ordered-ingress greeting
 
 	mu           sync.Mutex
 	closed       bool
@@ -296,6 +297,18 @@ func newTakenSpare(c net.Conn) *takenSpare {
 	s := &takenSpare{Conn: c}
 	s.acked, s.known = bytesAcked(c)
 	return s
+}
+
+// The first reply on an idle socket proves it still reaches this ingress.
+// Restore the original absolute deadline before waiting for a destination.
+func (s *takenSpare) readGreeting(c net.Conn) (byte, error) {
+	method, err := readServerGreeting(c)
+	if err == nil && s != nil && !s.setupDeadline.IsZero() {
+		if err := c.SetDeadline(s.setupDeadline); err != nil {
+			return 0, tunnelFail(phaseConnect, "restore setup deadline: %w", err)
+		}
+	}
+	return method, err
 }
 
 // tcpInfoOf is tcptune.InfoOf; a test stands in a kernel without the count.

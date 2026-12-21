@@ -603,16 +603,16 @@ func handleClient(clientConn net.Conn, cfg clientParams, routes *domainMatcher) 
 	if cmd == socks5.ConnectCommand && !checkRouting(clientConn, destFQDN, routes) {
 		return
 	}
-	if cmd == socks5.ConnectCommand && cfg.OptimisticConnect {
-		connectOptimistically(clientConn, cfg, connectReq, dest)
-		return
-	}
 
 	setupStart := time.Now()
 	// The policy decides the transport and shape of this attempt (plan task
 	// Ф5-7) before the request is built: the command of an association
 	// depends on what is known of the node behind that transport.
 	attempt := cfg.attempt()
+	if cmd == socks5.ConnectCommand && attempt.OptimisticConnect {
+		connectOptimistically(clientConn, attempt, connectReq, dest)
+		return
+	}
 
 	// For UDP Associate, we need to rewrite the command byte to our custom UDPTunnelCommand (0x83)
 	// before sending it through the tunnel, so the server knows to multiplex it over TCP.
@@ -984,8 +984,8 @@ const (
 type tunnelError struct {
 	phase tunnelPhase
 	err   error
-	// beforeRequest marks an outer dial failure before application bytes
-	// could have been sent to this ingress.
+	// beforeRequest marks a failure before any application request could
+	// reach this ingress, including an unanswered method negotiation.
 	beforeRequest bool
 	// retryable: the setup may be repeated on a fresh transport without the
 	// application or the transport policy hearing of it (mayRetry).
@@ -1304,12 +1304,20 @@ func handshakeTunnel(cfg clientParams, connectReq []byte, open func(clientParams
 	}
 	// Here, after the spare and the early upgrade are told apart by their
 	// type, and before anything is sent.
+	spare, _ := serverConn.(*takenSpare)
 	serverConn = diagnostics.ObserveConn(serverConn, "outer", string(cfg.effectiveTransport()))
 
 	// Every read below is covered by one deadline. It is cleared by the caller
 	// once the CONNECT reply has arrived, so it bounds setup and nothing else.
 	if cfg.HandshakeTimeout > 0 {
-		if err := serverConn.SetDeadline(setupStart.Add(cfg.HandshakeTimeout)); err != nil {
+		deadline := setupStart.Add(cfg.HandshakeTimeout)
+		if spare != nil && cfg.ingress != nil && !cfg.ingress.rotate && cfg.HandshakeTimeout > ingressConnectTimeout {
+			// A silent spare skipped the TCP connect limit. Bound just its first
+			// greeting so a failed path leaves time for the configured backups.
+			spare.setupDeadline = deadline
+			deadline = setupStart.Add(ingressConnectTimeout)
+		}
+		if err := serverConn.SetDeadline(deadline); err != nil {
 			serverConn.Close()
 			return nil, onSpare, &tunnelError{phase: phaseDial, err: fmt.Errorf("failed to set handshake deadline: %w", err)}
 		}
@@ -1345,9 +1353,15 @@ func handshakeTunnel(cfg clientParams, connectReq []byte, open func(clientParams
 		}
 	}
 
-	method, err := readServerGreeting(obfsConn)
+	method, err := spare.readGreeting(obfsConn)
 	if err != nil {
 		obfsConn.Close()
+		if cfg.ProxyUser != "" && isTimeout(err) {
+			// Only the method list was sent. Pipelined requests never qualify.
+			if failure, ok := errors.AsType[*tunnelError](err); ok && failure.phase == phaseGreeting {
+				failure.beforeRequest = true
+			}
+		}
 		return nil, onSpare, err
 	}
 

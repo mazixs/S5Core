@@ -370,7 +370,12 @@ func (cfg clientParams) attempt() clientParams {
 // else.
 func dialAttempt(attempt clientParams, connectReq []byte) (net.Conn, clientParams, error) {
 	var setupStart time.Time
-	if attempt.ingress != nil {
+	if p := attempt.ingress; p != nil {
+		if !p.rotate {
+			if err := p.waitForCheck(&attempt); err != nil {
+				return nil, attempt, &tunnelError{phase: phaseDial, err: err}
+			}
+		}
 		setupStart = time.Now()
 	}
 	conn, err := dialObfsTunnel(attempt, connectReq)

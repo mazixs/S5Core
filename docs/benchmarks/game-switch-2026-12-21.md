@@ -6,9 +6,12 @@ the delay. Check transport continuity separately from game state.
 
 ## Setup
 
+The profile below belonged to an earlier draft. With the [current client](automatic-recovery-2026-12-21.md),
+set `UDP_NATIVE_ROUTE_CANDIDATES=0` to keep the tested route stable.
+
 Used the combined draft client and server on Linux in a private network
 namespace. Two servers had separate addresses, accounts and credentials.
-Each had its own s5client with GAME_PROFILE=stable-route and prewarming
+Each had its own s5client with `GAME_PROFILE=stable-route` and prewarming
 off. A local Mihomo v1.19.35 selector sent SOCKS traffic to either client.
 There was no direct option. Two exit configurations used distinct source
 IPs or a shared source IP. The latter still used separate host processes.

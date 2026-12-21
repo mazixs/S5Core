@@ -49,7 +49,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   connection and certificate checks across a change of ingress IP.
 - With `INGRESS_FALLBACKS`, reserve half the handshake budget for checks
   and a safe retry when the active IP does not answer. Canceled dials no
-  longer trigger ingress probes.
+  longer trigger ingress probes. Limit silent spares to a 1.25 s greeting,
+  share checks across new requests and pass actual SOCKS results to callers
+  during recovery. A complete outage can be cached for 500 ms.
 - With the default resolver, UDP packets addressed to literal IPs in SOCKS
   domain headers now bypass a congested DNS queue after the rule check.
 

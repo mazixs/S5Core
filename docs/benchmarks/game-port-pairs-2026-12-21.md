@@ -2,8 +2,11 @@
 
 ## Scope
 
-The client ran `GAME_PROFILE=low-latency` with prewarming off. Each
-measurement sent 200-byte ticks at 64 Hz for 20 s through S5Core and a
+The earlier client ran `GAME_PROFILE=low-latency` with prewarming off.
+The [current listener](automatic-recovery-2026-12-21.md) applies recovery
+automatically. The profile option has been removed.
+
+Each measurement sent 200-byte ticks at 64 Hz for 20 s through S5Core and a
 second stream directly to the same echo service. Two isolated Linux network
 namespaces shared a virtual link with 25 ms delay each way, MTU 1500 and no
 configured loss, jitter or background load. The echo service ran on the

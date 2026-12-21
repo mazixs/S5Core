@@ -142,7 +142,9 @@ unreachable IPs, a stalled TLS handshake or tighter caller deadlines
 the first application request can still expire. Site-specific split DNS,
 the target router, Windows filtering and a live match remain field checks.
 
-## Low-latency listener
+## Earlier low-latency listener
+
+The profile below was removed in favor of [automatic recovery](automatic-recovery-2026-12-21.md).
 
 The initial 750 ms obfs probe limit failed twice on the 240 ms route,
 including an isolated run where the server had reached its request
@@ -153,3 +155,52 @@ alternate after two silent IPs. With `GAME_PROFILE=low-latency` the
 first TCP and UDP echoes took 4.137 and 4.147 seconds on obfs, and
 4.895 and 4.862 seconds on WSS. There is little margin on a link this
 long, especially with additional jitter or server load.
+
+## A silent WSS spare during ingress failure
+
+The 2026-12-22 follow-up used a member-only WSS client with
+`OPTIMISTIC_CONNECT=true`, prewarming, one configured address and two
+alternates. An initial TCP and UDP exchange and HTTPS health checks
+left a connected spare. In a Linux network namespace two ingress
+addresses were then silently dropped. A synthetic application through
+Mihomo retried new connections until the TCP and UDP destinations
+reported the original host's exit address. No route to the Internet
+was present. With stock Mihomo v1.19.35 the third IP answered both
+transports after 11.124 s on `83092f5` and 2.764 s with the changes
+below. When all three addresses stopped answering, a separate server
+in the ten-second fallback group answered after 12.209 s. A stream
+on that server continued working through the first server's return.
+
+The prepared socket bypassed the TCP dial timeout. With the previous
+implementation, a deterministic test waited the full 15 seconds for
+an unanswered greeting. The prepared socket now has the same 1.25 s
+limit as a new TCP connection on an ordered path. Shorter limits still
+win. A separate test returns the destination's reply 2.5 seconds after
+the greeting and confirms that the original deadline applies again.
+The first request may already have reached the server. It is not
+replayed on another IP.
+
+A second fixture sent two bursts of 16 new SOCKS CONNECT requests to
+the local WSS client. The first burst began 1.48 seconds after the
+failure, and the next 100 ms after the first completed. An output
+filter counted all SYN packets to the WSS port, including retransmits,
+probes and spare dials from the failure through the second burst.
+
+| Fault | Independent dials during a check | Shared check | Valid replies in the bursts |
+| --- | ---: | ---: | --- |
+| First two IPs silent, third available | 73 SYNs | 39 SYNs | 32 echoes in both runs |
+| All IPs silent | 74 SYNs | 6 SYNs | 32 failures in both runs |
+| Server stopped, immediate refusal | 65 SYNs | 7 SYNs | 32 failures in both runs |
+
+The control already had the shorter spare greeting deadline and
+suspended early success during checks. The change here is waiting for
+the active check before opening a socket. After a confirmed complete
+outage the client shares the negative result for 500 ms. A later
+burst within the two-second cooldown can trigger one fresh check of the
+selected IP. The cooldown does not grow with the number of callers.
+There are no scheduled background dials. After immediate restoration
+the first new echo took about 0.41 s in both complete-outage cases,
+compared with 0.003 s for silent IPs and 0.107 s for a stopped server
+in the control. The application retried every 100 ms at that point.
+The count reduction trades a short recovery delay for fewer failed
+connection attempts. All timings are individual local observations.

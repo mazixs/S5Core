@@ -118,3 +118,36 @@ again. All reservations returned on shutdown. The same test on
 WSL delivered 1,820 then 2,450, with the control at 1,820 both times.
 This demonstrates recovery on a second burst. Attribution of the
 historical drops still requires a matching observation in normal use.
+
+## Client and server version combinations
+
+An isolated Linux network ran stock Mihomo v1.19.35, a local S5Core
+client, a server and a UDP receiver. The fixture used both WSS and
+obfs control streams with native UDP and no route candidates.
+On each path it checked a TCP echo before and after each of two UDP
+runs. One sent variable-sized payloads and required byte-for-byte
+echoes. The other sent 80-byte requests and required replies of the
+same variable sizes as the first run. The receiver recorded which
+requests arrived. The application checked reply content, source,
+sequence numbers and duplicates.
+
+Each run started with 35 small packets. Twelve repetitions of 80, 200,
+1,300, 1,364, 1,400, 1,490, 1,500, 120 and 1,600 bytes followed, then
+seven more small packets. These are application sizes. The IPv4 SOCKS
+header adds ten bytes. On two current peers a 1,490-byte payload fits
+the negotiated pair limit and a 1,500-byte payload uses the stream.
+
+| Client | Server | Mixed echoes | Variable replies to small requests |
+| --- | --- | ---: | ---: |
+| v2.4.0 | v2.4.0 or `83092f5` | 142/150 | 142/150 |
+| `b9c2165` | v2.4.0 or `83092f5` | 142/150 | 142/150 |
+| `83092f5` | v2.4.0 or `83092f5` | 150/150 | 150/150 |
+
+Every combination in a row gave the same delivery counts separately
+on WSS and obfs. The earlier clients dropped the first eight oversized
+datagrams. In the first run they were absent at the destination. In the
+second run every request arrived and the loss occurred on return. No
+delivered data was corrupt or duplicated. Changing just the server left
+the previous behavior in place. Updating the client first provides
+immediate stream fallback with the old server. Both peers must support
+the extension to use two native packets.

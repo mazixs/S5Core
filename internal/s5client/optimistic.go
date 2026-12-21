@@ -30,13 +30,12 @@ func (e *refusedError) Error() string { return fmt.Sprintf("CONNECT refused: 0x%
 // The reply is read where the downstream starts. A refusal or a failed setup
 // can no longer be a reply code, so the application gets a reset, and the log
 // and the minute counters say what they say without this.
-func connectOptimistically(clientConn net.Conn, cfg clientParams, req []byte, dest string) {
+func connectOptimistically(clientConn net.Conn, attempt clientParams, req []byte, dest string) {
 	setupStart := time.Now()
 	if !writeLocalReply(clientConn, optimisticReply) {
 		return
 	}
 
-	attempt := cfg.attempt()
 	attempt.deferGreeting = true
 	obfsConn, cfg, err := dialAttempt(attempt, req)
 	if err != nil {

@@ -3,6 +3,7 @@ package s5client
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"sync/atomic"
 	"testing"
@@ -71,6 +72,81 @@ func TestIngressSilentPrimaryLeavesTimeForSecondBackup(t *testing.T) {
 			t.Fatalf("ingress %d after %v: %v", used.ingressIndex, elapsed, err)
 		}
 	})
+}
+
+func TestOrderedIngressBoundsSilentSpare(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		negotiate, optimistic bool
+		timeout, want         time.Duration
+	}{
+		{"unsent", true, false, 15 * time.Second, ingressConnectTimeout},
+		{"pipelined", false, false, 15 * time.Second, ingressConnectTimeout},
+		{"optimistic", false, true, 15 * time.Second, ingressConnectTimeout},
+		{"shorter limit", false, true, 500 * time.Millisecond, 500 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				server := newCountingServer(t)
+				cfg := prewarmParams(true)
+				cfg.ingress = newIngressPool(t.Context(), []ingressEndpoint{{}, {}})
+				cfg.HandshakeTimeout = tc.timeout
+				cfg.deferGreeting = tc.optimistic
+				if tc.negotiate {
+					cfg.ProxyUser = "alice"
+				}
+				spareFrom(t, server, cfg, drain)
+				before, start := server.count(), time.Now()
+				conn, err := dialObfsTunnel(cfg, connectRequest())
+				if err == nil {
+					defer conn.Close()
+					_, err = awaitConnectReply(conn, cfg)
+				}
+				te, ok := errors.AsType[*tunnelError](err)
+				if !ok || !isTimeout(err) || te.phase != phaseGreeting || te.beforeRequest != tc.negotiate || mayRetry(err) {
+					t.Fatalf("greeting failure %+v, unsent request %t", te, tc.negotiate)
+				}
+				if got := time.Since(start); got != tc.want || server.count() != before+1 {
+					t.Fatalf("silent spare took %v, want %v with only a replacement spare, dials %d", got, tc.want, server.count()-before)
+				}
+			})
+		})
+	}
+}
+
+func TestOrderedSpareRestoresDeadlineAfterGreeting(t *testing.T) {
+	for _, optimistic := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			server := newCountingServer(t)
+			cfg := prewarmParams(true)
+			cfg.ingress = newIngressPool(t.Context(), []ingressEndpoint{{}, {}})
+			cfg.deferGreeting = optimistic
+			spareFrom(t, server, cfg, func(raw net.Conn) {
+				c, err := newObfsConnForTest(raw, cfg)
+				if err != nil {
+					return
+				}
+				defer c.Close()
+				if _, err := io.ReadFull(c, make([]byte, 3+len(connectRequest()))); err != nil {
+					return
+				}
+				if _, err := c.Write([]byte{socks5Ver, socks5NoAuth}); err != nil {
+					return
+				}
+				// A slow destination says nothing about the path to the authenticated server.
+				time.Sleep(2 * ingressConnectTimeout)
+				_, _ = c.Write(successReply)
+			})
+			conn, err := dialObfsTunnel(cfg, connectRequest())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if code, err := awaitConnectReply(conn, cfg); err != nil || code != socks5Success {
+				t.Fatalf("deferred=%t, CONNECT reply %d, error %v", optimistic, code, err)
+			}
+		})
+	}
 }
 
 func TestIngressRetryUsesRemainingSetupTime(t *testing.T) {
