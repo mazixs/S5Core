@@ -64,3 +64,7 @@ servers prevented delivery over either protocol.
 The local DNS sink saw zero queries. These are single Linux test runs.
 Before enabling the group, check both exits independently and repeat the
 outage test with your actual routes and deadlines.
+
+If applications use Linux TUN, also test what happens when the device
+disappears. The [isolated output filter example](locked-client.md)
+shows both physical routes and a check for direct packets during restart.
