@@ -413,7 +413,7 @@ func (s *Server) rebuildMembers() error {
 		return fmt.Errorf("failed to rebuild the tunnel member directory: %w", err)
 	}
 	if clashes := s.members.Collisions(); len(clashes) > 0 {
-		s.logger.Error("Tunnel keys collide", "detail", clashes)
+		s.logger.Error("Tunnel keys collide", "count", len(clashes))
 	}
 	return nil
 }
