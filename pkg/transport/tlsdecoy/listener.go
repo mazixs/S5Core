@@ -12,6 +12,7 @@ import (
 	stdpath "path"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -179,6 +180,8 @@ type ListenerOptions struct {
 	// OnTLSHandshakeFailure runs once per handshake failure reported by net/http.
 	// It may run concurrently and must return promptly.
 	OnTLSHandshakeFailure func()
+	// Control runs on the underlying TCP socket before bind.
+	Control func(network, address string, raw syscall.RawConn) error
 }
 
 // NewListenerWithOptions starts the listener with the supplied options.
@@ -206,7 +209,8 @@ func NewListenerWithOptions(cfg Config, opts ListenerOptions) (*Listener, error)
 			NextProtos:   []string{"http/1.1"},
 		}
 	}
-	listener, err := net.Listen("tcp", cfg.Addr)
+	lc := net.ListenConfig{Control: opts.Control}
+	listener, err := lc.Listen(context.Background(), "tcp", cfg.Addr)
 	if err != nil {
 		return nil, fmt.Errorf("tlsdecoy: failed to listen: %w", err)
 	}

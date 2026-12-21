@@ -71,7 +71,8 @@ type params struct {
 	KeepaliveMax time.Duration `env:"KEEPALIVE_MAX" envDefault:"0s"`
 	// ObfsTFO accepts data in a SYN on the obfs port; off by default, see
 	// s5server.ServerOptions.ObfsTFO.
-	ObfsTFO bool `env:"OBFS_TFO" envDefault:"false"`
+	ObfsTFO         bool `env:"OBFS_TFO" envDefault:"false"`
+	GameTCPMTULimit bool `env:"GAME_TCP_MTU_LIMIT" envDefault:"false"`
 	// UDPTunnelTCPTuning lets the connection of a UDP-over-TCP tunnel
 	// retransmit sooner than the kernel's default (internal/tcptune). Off
 	// keeps the kernel's timer, for a path where that turns out better.
@@ -308,6 +309,7 @@ func setupServer(cfg params, telemetry *s5server.Telemetry, logger *slog.Logger)
 	srv, err := s5server.NewServerWithOptions(serverCfg, s5server.ServerOptions{
 		EgressIP:               cfg.EgressIP,
 		ObfsTFO:                cfg.ObfsTFO,
+		GameTCPMTULimit:        cfg.GameTCPMTULimit,
 		WSEarlyData:            cfg.WSEarlyData,
 		UDPDiagnosticsInterval: cfg.UDPDiagnosticsInterval,
 		UDPFastEgressRetry:     cfg.UDPFastEgressRetry,

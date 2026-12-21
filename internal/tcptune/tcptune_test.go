@@ -29,6 +29,15 @@ func (s syscallOnly) SyscallConn() (syscall.RawConn, error) { return s.sc.Syscal
 
 func tcpPair(t testing.TB) (*net.TCPConn, *net.TCPConn) {
 	t.Helper()
+	return tcpPairWithDialer(t, &net.Dialer{})
+}
+
+func gameDialer(t *testing.T) *net.Dialer {
+	return &net.Dialer{Control: LimitGameTCP(nil, func(err error) { t.Error(err) })}
+}
+
+func tcpPairWithDialer(t testing.TB, dialer *net.Dialer) (*net.TCPConn, *net.TCPConn) {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -39,7 +48,7 @@ func tcpPair(t testing.TB) (*net.TCPConn, *net.TCPConn) {
 		c, _ := ln.Accept()
 		accepted <- c
 	}()
-	c, err := net.Dial("tcp", ln.Addr().String())
+	c, err := dialer.DialContext(t.Context(), "tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -804,7 +804,11 @@ func (s *Server) Start(ctx context.Context) (err error) {
 			Subprotocols:  subprotocols,
 			MaxFrame:      s.cfg.WSMaxFrame,
 			Logger:        s.logger,
-		}, tlsdecoy.ListenerOptions{EarlyData: earlyData, OnTLSHandshakeFailure: tlsHandshakeFailureHook(s.cfg.Telemetry)})
+		}, tlsdecoy.ListenerOptions{
+			EarlyData:             earlyData,
+			OnTLSHandshakeFailure: tlsHandshakeFailureHook(s.cfg.Telemetry),
+			Control:               s.ingressControl(nil),
+		})
 		if err != nil {
 			return fmt.Errorf("failed to start WS listener on %s: %w", wsAddr, err)
 		}

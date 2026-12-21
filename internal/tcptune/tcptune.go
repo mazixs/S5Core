@@ -71,11 +71,34 @@ func control(sc syscall.Conn, f func(fd uintptr) error) error {
 	if err != nil {
 		return err
 	}
+	return controlRaw(raw, f)
+}
+
+func controlRaw(raw syscall.RawConn, f func(fd uintptr) error) error {
 	var ferr error
 	if err := raw.Control(func(fd uintptr) { ferr = f(fd) }); err != nil {
 		return err
 	}
 	return ferr
+}
+
+// SocketControl is the pre-connect or pre-listen hook used by net.Dialer
+// and net.ListenConfig.
+type SocketControl = func(network, address string, raw syscall.RawConn) error
+
+// LimitGameTCP requests smaller TCP segments before the SYN. A refused
+// size hint never skips the caller's socket policy or masks its error.
+func LimitGameTCP(next SocketControl, refused func(error)) SocketControl {
+	return func(network, address string, raw syscall.RawConn) error {
+		err := controlRaw(raw, func(fd uintptr) error { return setGameMTU(fd, network) })
+		if err != nil && refused != nil {
+			refused(err)
+		}
+		if next != nil {
+			return next(network, address, raw)
+		}
+		return nil
+	}
 }
 
 // Skipped names the options the kernel refused, with its reason. An option

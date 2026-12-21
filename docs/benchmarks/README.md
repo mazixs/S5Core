@@ -20,6 +20,12 @@ guarantees.
 - [Queueing and radio wake-up](degradation-2026-09-26.md)
 - [UDP answer bursts](udp-burst-2026-09-28.md)
 - [Game profiles, one-way outages and size sweeps](game-recovery-2026-12-21.md)
+- [Game traffic with missing path MTU feedback](game-tcp-mtu-2026-12-21.md)
+- [TCP game ticks under load](tcp-game-queue-2026-12-21.md) and [QUIC game ticks](quic-game-2026-12-21.md)
+- [Route switches and returns](game-switch-2026-12-21.md) and [region discovery](udp-region-probes-2026-12-21.md)
+- [Native UDP watch timers](native-watch-2026-12-21.md) and [loss recovery](game-loss-recovery-2026-12-21.md)
+- [DNS and ingress failover](dns-ingress-2026-12-21.md)
+- [Idle connections](connection-warmup-2026-12-21.md), [session costs](session-workloads-2026-12-21.md) and [upload limits](upload-window-2026-12-21.md)
 - [Connection setup, RC3 and RC4](connection-setup-2026-10-06.md)
 - [Frame shaping](frame-shaping.md), [UDP over TCP](udp-over-tcp.md), and [WebSocket reads](ws-read.md)
 

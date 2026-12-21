@@ -184,6 +184,9 @@ type ServerOptions struct {
 	// UDPFastEgressRetry gives short single-target probes one earlier
 	// source port change. Use only on a dedicated game server.
 	UDPFastEgressRetry bool
+	// GameTCPMTULimit requests small TCP segments on the obfs and WS
+	// listeners. Use only on a dedicated game server.
+	GameTCPMTULimit bool
 }
 
 // DefaultConfig returns a configuration with sensible defaults.

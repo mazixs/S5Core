@@ -65,6 +65,7 @@ It is a key-derivation context, not a registration or provisioning step.
 | `UDP_TUNNEL_TCP_TUNING` | Boolean | `true` | Retransmit sooner on a connection that has become a UDP tunnel (`0x83` or `0x84`), and only on such a connection: `CONNECT` streams carry bulk traffic and are left as the kernel set them. The socket gets `TCP_THIN_LINEAR_TIMEOUTS` and a retransmission timer floor of 20 ms (`TCP_RTO_MIN_US`). The cap of the timer (`TCP_RTO_MAX_MS`) stays as the kernel set it: Linux derives from the cap how long a connection may retransmit before it is closed, and a cap of 1 s closed tunnels during 200 ms outages. Each side tunes the socket it sends from, so this setting speeds up the server-to-client direction and the client's the other one. An option the kernel lacks is skipped with one debug line: linear timeouts exist since Linux 2.6.34, the floor since 6.15. `false` turns it off without a rebuild. What it buys on a lossy link: [game session tuning](../benchmarks/game-tuning.md). |
 | `UDP_PORT` | Port | *Empty* | Enables the shared native UDP endpoint for authenticated `0x84` associations. Empty disables it. `0` is rejected at startup, because an ephemeral port is not open in the firewall and changes on every restart; set a port from 1 to 65535. Open the same UDP port in the host firewall and container mapping. It may have the same number as `OBFS_PORT` because the protocols use different sockets. The client probes it and uses `0x83` until a verified UDP reply arrives. On a wildcard `PROXY_LISTEN_IP` the server answers from the address the client writes to, on Linux only; that address moves with the client's, after two newest datagrams in a row, so a copied datagram sent to another address of the host does not move it; on other systems a host with several addresses needs a specific `PROXY_LISTEN_IP`. It requires an obfs or ws listener (`OBFS_ENABLED` or `WS_ENABLED`), because `0x84` is accepted only on those: without one the server does not start and says `UDP_PORT requires an obfs or ws listener`. |
 | `UDP_FAST_EGRESS_RETRY` | Boolean | `false` | On a dedicated game server, allow one early source port change for short single-target probes. See [eligibility and measurements](../benchmarks/udp-region-probes-2026-12-21.md). |
+| `GAME_TCP_MTU_LIMIT` | Boolean | `false` | Request smaller TCP segments on the obfs and WebSocket listeners of a dedicated game server. Applies to every connection on those listeners, including non-game traffic. See [path MTU measurements](../benchmarks/game-tcp-mtu-2026-12-21.md). |
 | `UDP_DIAGNOSTICS_INTERVAL` | Duration | `0` | Opt-in periodic UDP diagnostics. Use `0` to disable or an interval of at least `1s`. See [UDP diagnostics](#temporary-udp-diagnostics). |
 | `MAX_CONNECTIONS` | Integer | `10000` | Limit for concurrent connections, shared by all three listeners. A connection that arrives at the ceiling is closed immediately and counted in `s5core_connections_rejected_total`. |
 | `FAIL2BAN_RETRIES` | Integer | `5` | Failed authentication attempts from one source before that source is banned. Set to 0 to disable. |
@@ -402,14 +403,22 @@ every two seconds. Idle associations keep the ordinary backoff. TCP
 games continue using their own CONNECT streams. Neither profile moves
 an established stream between servers or guarantees a stable public IP.
 
+Both game profiles request smaller packets on the upstream TCP connection
+before the handshake. On Linux they set `TCP_MAXSEG=1200`. Windows sets
+a per-socket IP MTU of 1280 for outgoing traffic. The opposite direction
+can still send larger segments. Use `GAME_TCP_MTU_LIMIT=true` on a
+dedicated Linux server when the return path also needs the limit.
+With a TLS-terminating reverse proxy the public TCP connection ends at
+the proxy. A limit on the local backend only affects the local link.
+Unsupported socket options leave the OS defaults in effect.
+
 With ordered `INGRESS_FALLBACKS`, `low-latency` limits an obfs TCP dial
 to 1.25 seconds. A shorter configured dial timeout wins. The profile
 keeps the normal authentication budget for follow-up health checks.
 WebSocket, carousel and single-address dials keep the normal limits.
 Unset `GAME_PROFILE` to restore the usual listener behavior.
 Compare with `scripts/matrix/plans/game-profiles.toml` before deployment.
-The profile only changes how the tunnel responds to trouble. In a
-64 Hz loopback matrix with 50 ms link RTT, an artificial 12 s UDP
+In a 64 Hz loopback matrix with 50 ms link RTT, an artificial 12 s UDP
 outage produced a 595 ms maximum gap with `low-latency` and 1187 ms
 with normal native UDP in one run. All three profiles still saw
 roughly 743 ms p99 RTT behind a saturated 3 Mbit/s uplink with a

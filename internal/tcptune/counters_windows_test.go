@@ -10,6 +10,18 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func TestGameSocketMTUOnWindows(t *testing.T) {
+	c, _ := tcpPairWithDialer(t, gameDialer(t))
+	var mtu int
+	if err := control(c, func(fd uintptr) error {
+		var err error
+		mtu, err = windows.GetsockoptInt(windows.Handle(fd), windows.IPPROTO_IP, 76)
+		return err
+	}); err != nil || mtu != 1280 {
+		t.Fatalf("IP_USER_MTU = %d, %v", mtu, err)
+	}
+}
+
 func TestWindowsStreamTimeoutOnSocket(t *testing.T) {
 	c, peer := tcpPair(t)
 	const timeout = 45 * time.Second

@@ -75,7 +75,7 @@ func dialTCP(ctx context.Context, cfg clientParams) (net.Conn, error) {
 	if fast {
 		dial = dialFastOpen
 	}
-	if control := cfg.TunnelControl; control != nil {
+	if control := cfg.tunnelTCPControl(); control != nil {
 		d := net.Dialer{Control: control}
 		if fast {
 			enable := tcptune.DialFastOpen(fastOpenRefused)
@@ -94,6 +94,21 @@ func dialTCP(ctx context.Context, cfg clientParams) (net.Conn, error) {
 	}
 	deadline, bounded := ctx.Deadline()
 	return newFastOpenConn(c, cfg.state(), key, deadline, bounded), nil
+}
+
+var gameMTURefused sync.Once
+
+// Apply only to upstream TCP, including WSS and spare connections. The
+// caller's socket policy runs last and retains its normal failure semantics.
+func (cfg clientParams) tunnelTCPControl() tcptune.SocketControl {
+	if cfg.GameProfile == "" {
+		return cfg.TunnelControl
+	}
+	return tcptune.LimitGameTCP(cfg.TunnelControl, func(err error) {
+		gameMTURefused.Do(func() {
+			slog.Debug("tunnel: game TCP size limit unavailable", "error", err)
+		})
+	})
 }
 
 // dialFastOpen is dialOutbound with TCP_FASTOPEN_CONNECT: from the second

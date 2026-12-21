@@ -21,6 +21,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+var noFastOpenAt = &defaultState.noFastOpenAt
+
 func fastOpenConnect(t *testing.T, c net.Conn) int {
 	t.Helper()
 	sc, err := tcptune.Socket(c)

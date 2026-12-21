@@ -47,3 +47,9 @@ func setDeadAfter(sc syscall.Conn, d time.Duration) error {
 		return unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_USER_TIMEOUT, int(d.Milliseconds()))
 	})
 }
+
+// Set TCP_MAXSEG before connect so Linux also advertises the smaller MSS
+// to the peer. Allow room for IPv6 and TCP options on a 1280-byte path.
+func setGameMTU(fd uintptr, _ string) error {
+	return unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_MAXSEG, 1200)
+}
