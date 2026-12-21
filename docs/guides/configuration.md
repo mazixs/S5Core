@@ -350,8 +350,10 @@ Literal ingress IPs let the tunnel start without DNS. Applications that
 resolve locally still need a working resolver. Use SOCKS5 remote name
 resolution (for example, `curl --socks5-hostname`) when the exit should
 resolve the destination. An exit-side lookup failure does not rotate ingress.
-For applications using system DNS, see the optional
-[DNS failover example](../../examples/dns/README.md).
+For applications using system DNS, see the optional loopback
+[s5dns and mosdns forwarders](../../examples/dns/README.md). The standalone
+`s5dns` command shares resolver health across queries and switches back
+after two successful probes. Neither forwarder is started by the client.
 
 With failover enabled, a failed tunnel dial, greeting or authentication exchange can start a check of the selected transport. Concurrent failures on that transport share the check. A probe has 1.5 seconds to open a fresh session and complete the encrypted SOCKS greeting and any password check. It then closes without requesting a destination. Two failed probes on the active address start a search through the backups. The first one to pass becomes active for that transport. An explicit SOCKS credential refusal pauses automatic probes on both transports for ten minutes. Applications can still connect during that pause.
 

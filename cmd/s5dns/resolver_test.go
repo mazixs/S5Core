@@ -1,0 +1,146 @@
+package main
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	dns "golang.org/x/net/dns/dnsmessage"
+)
+
+func query(t *testing.T, name string, id uint16) []byte {
+	t.Helper()
+	m := dns.Message{Header: dns.Header{ID: id, RecursionDesired: true},
+		Questions: []dns.Question{{Name: dns.MustNewName(name + "."), Type: dns.TypeA, Class: dns.ClassINET}}}
+	wire, err := m.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return wire
+}
+
+func response(q dns.Question, code dns.RCode, ttl uint32) ([]byte, error) {
+	m := dns.Message{Header: dns.Header{Response: true, RCode: code}, Questions: []dns.Question{q}}
+	if ttl > 0 {
+		m.Answers = []dns.Resource{{Header: dns.ResourceHeader{Name: q.Name, Class: q.Class, TTL: ttl},
+			Body: &dns.AResource{A: [4]byte{192, 0, 2, 1}}}}
+	}
+	return m.Pack()
+}
+
+func decoded(t *testing.T, wire []byte, code dns.RCode) dns.Message {
+	t.Helper()
+	var got dns.Message
+	if err := got.Unpack(wire); err != nil || got.RCode != code || !got.Response {
+		t.Fatalf("want %v, got %+v: %v", code, got.Header, err)
+	}
+	return got
+}
+
+func TestOutageAndRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var primary, backup int
+		healthy := false
+		r := resolver{timeout: 4 * time.Second, private: []string{"lan", "corp.example"}}
+		r.primary = func(ctx context.Context, _ []byte, q dns.Question) ([]byte, error) {
+			primary++
+			if !healthy {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return response(q, dns.RCodeSuccess, 30)
+		}
+		r.backup = func(_ context.Context, _ []byte, q dns.Question) ([]byte, error) {
+			backup++
+			return response(q, dns.RCodeSuccess, 2)
+		}
+		for _, name := range []string{"printer", "host.LAN", "service.corp.example"} {
+			decoded(t, r.answer(t.Context(), query(t, name, 42), true), dns.RCodeRefused)
+		}
+		start := time.Now()
+		lookup := func(name string) { decoded(t, r.answer(t.Context(), query(t, name, 42), true), dns.RCodeSuccess) }
+		lookup("a.example")
+		lookup("b.example")
+		if primary != 1 || backup != 2 || time.Since(start) != primaryBudget {
+			t.Fatalf("primary=%d backup=%d elapsed=%v", primary, backup, time.Since(start))
+		}
+		for _, up := range []bool{true, false, true} {
+			healthy = up
+			r.probe(t.Context())
+		}
+		lookup("c.example")
+		if primary != 4 || backup != 3 {
+			t.Fatalf("premature recovery: primary=%d backup=%d", primary, backup)
+		}
+		r.probe(t.Context())
+		lookup("d.example")
+		if primary != 6 || backup != 3 {
+			t.Fatalf("did not recover: primary=%d backup=%d", primary, backup)
+		}
+	})
+}
+
+func TestCoalesceWithoutSharingIDs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var n atomic.Int32
+		r := resolver{timeout: 5 * time.Second}
+		r.primary = func(_ context.Context, wire []byte, q dns.Question) ([]byte, error) {
+			n.Add(1)
+			if binary.BigEndian.Uint16(wire) != 0 {
+				t.Error("forwarded local ID")
+			}
+			time.Sleep(time.Millisecond)
+			return response(q, dns.RCodeSuccess, 2)
+		}
+		var wg sync.WaitGroup
+		for i := range 12 {
+			packet := query(t, "a.example", uint16(i+1))
+			wg.Go(func() {
+				got := decoded(t, r.answer(t.Context(), packet, true), dns.RCodeSuccess)
+				if got.ID != uint16(i+1) {
+					t.Errorf("got ID %d, want %d", got.ID, i+1)
+				}
+			})
+		}
+		wg.Wait()
+		time.Sleep(time.Second)
+		packet := query(t, "a.example", 99)
+		got := decoded(t, r.answer(t.Context(), packet, false), dns.RCodeSuccess)
+		if got.ID != 99 || got.Answers[0].Header.TTL != 1 || n.Load() != 1 {
+			t.Fatalf("cached %v calls=%d", got, n.Load())
+		}
+		time.Sleep(time.Second)
+		decoded(t, r.answer(t.Context(), packet, false), dns.RCodeSuccess)
+		if n.Load() != 2 {
+			t.Fatal("expired answer reused")
+		}
+	})
+}
+
+func TestBackupPolicy(t *testing.T) {
+	var code dns.RCode
+	calls := 0
+	r := resolver{timeout: 4 * time.Second}
+	r.primary = func(_ context.Context, _ []byte, q dns.Question) ([]byte, error) {
+		if code == dns.RCodeServerFailure {
+			return nil, errServfail
+		}
+		return response(q, code, 0)
+	}
+	r.backup = func(context.Context, []byte, dns.Question) ([]byte, error) {
+		calls++
+		return nil, errors.New("SOCKS offline")
+	}
+	for _, c := range []dns.RCode{dns.RCodeNameError, dns.RCodeRefused, dns.RCodeSuccess, dns.RCodeServerFailure, dns.RCodeServerFailure} {
+		code = c
+		decoded(t, r.answer(t.Context(), query(t, "a.example", 11), true), code)
+	}
+	if calls != 1 {
+		t.Fatalf("backup calls %d", calls)
+	}
+}

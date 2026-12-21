@@ -1,7 +1,57 @@
 # DNS failover through S5Core
 
-Use this example for applications that look up names locally before
-connecting. It runs [mosdns v5.3.4](https://github.com/IrineSistiana/mosdns/releases/tag/v5.3.4)
+Applications that resolve locally need an upstream that stays reachable
+during an outage. Choose one of these optional loopback forwarders.
+Neither changes system DNS, firewall rules or the S5Core client.
+
+## Stateful failover with s5dns
+
+Build the standalone command from the repository root. Start the S5Core
+SOCKS listener first. Use a literal ingress IP and configure backups as
+shown [below](#setup). Replace both primary values with your resolver's
+HTTPS URL and actual IP and port. The documentation address cannot work.
+
+```sh
+go build -o s5dns ./cmd/s5dns
+./s5dns -primary https://dns.example.net/dns-query -primary-addr 192.0.2.53:443 \
+  -socks 127.0.0.1:1080 -listen 127.0.0.1:5354 -private-zones office.example
+```
+
+Send only public lookups to this listener. Keep private zones on the
+router's resolver. List all their suffixes in `-private-zones` as a
+second safeguard. Single labels and the suffixes localhost, local,
+localdomain, lan, internal, home, arpa and onion receive REFUSED.
+The primary IP must have a working route that does not depend on these
+lookups. Keep the S5Core SOCKS port out of recursive interception.
+
+- Both UDP and TCP are loopback-only. The forwarder accepts one IN
+  question per request, removes client EDNS options including ECS, keeps
+  the DNSSEC OK bit and leaves DNSSEC validation to the upstream.
+- The primary gets 1.5 seconds. Its HTTPS name is verified independently
+  of the dial address. On SERVFAIL, retry just that lookup. A transport
+  failure or timeout sends subsequent misses straight to the backup.
+  Valid NXDOMAIN, NODATA and REFUSED responses are final.
+- The backup is Quad9 Secure at `9.9.9.9:443` over the SOCKS connection,
+  with TLS verified for `dns.quad9.net`. There is no direct backup.
+  A failed backup transport returns SERVFAIL and pauses retries for one
+  second. No system resolver is used to bootstrap either connection.
+- During an outage, check `example.org` A on the primary every five
+  seconds. Two consecutive positive answers restore it. Existing tunnels
+  stay open and cached entries expire normally.
+- Concurrent identical misses share one lookup. Up to 512 simple positive
+  address answers are cached in memory until the shortest TTL, at most
+  one hour. Other responses pass through without caching.
+- The default `-timeout 17s` includes the primary wait and a cold ingress
+  switch. Shorter application deadlines can expire first. Adjust the
+  client dial timeout only after measuring TCP and WSS setup on the link.
+
+Use the [path checks](#check-the-paths) below. After restoring the
+primary, wait for the recovery log before testing a new name. To roll
+back, restore the previous public DNS upstream and stop the process.
+
+## Per-query failover with mosdns
+
+This example runs [mosdns v5.3.4](https://github.com/IrineSistiana/mosdns/releases/tag/v5.3.4)
 beside an existing S5Core client. It adds no DNS listener to S5Core itself.
 
 On a cache miss the primary receives the public query over direct DNS over TLS.
@@ -53,10 +103,10 @@ Observe the primary, the local SOCKS listener and the exit separately.
 | Primary unreachable or SERVFAIL | The exit connects to `9.9.9.9:443`. |
 | Both ingress and primary DNS down | The client can try backup ingress IPs without resolving a name. The first DNS request may expire during the switch. |
 | Primary and tunnel both unavailable | No direct Quad9 connection. Expect a failure or timeout. |
-| Primary restored | The next uncached query tries the primary first. |
+| Primary restored | s5dns returns after two successful probes. mosdns tries the primary on the next miss. |
 | Query for `printer.lan` | REFUSED without an upstream query. |
 
-This is per-query failover. A late primary may still finish after the
+The mosdns example uses per-query failover. A late primary may finish after the
 backup starts. Each cache miss retries the primary during an outage.
 The example does not coordinate outage state between requests or enforce
 system-wide routing for applications with their own DNS settings.

@@ -46,7 +46,12 @@ plugins:
       # Add site-specific split DNS zones here. Handle them on the router.
       - matches: 'qname regexp:^[^.]+$ localhost local localdomain lan internal home arpa onion'
         exec: reject 5
-      - exec: $answers
+      # On this mosdns version restrict caching to Internet addresses.
+      # Other classes and types must not share entries with A or AAAA.
+      - matches:
+          - qclass 1
+          - qtype 1 28
+        exec: $answers
       - matches: has_resp
         exec: accept
       - exec: $public
