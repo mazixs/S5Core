@@ -363,7 +363,19 @@ func (a *plainAssociation) fromTargets() {
 // carrying that forward would accumulate one layer per packet.
 func (s *Server) allowDatagram(ctx context.Context, q *datagramQuestion) bool {
 	_, allowed := s.config.Rules.Allow(ctx, &q.req)
-	return allowed
+	// Some clients encode literal IPs as SOCKS domain names. Keep the
+	// original spelling for rules, then skip the DNS queue for those IPs.
+	// Custom resolvers retain control over every name they receive.
+	if !allowed || q.dest.FQDN == "" {
+		return allowed
+	}
+	if _, standard := s.config.Resolver.(DNSResolver); standard {
+		ip, egress := net.ParseIP(q.dest.FQDN), s.config.EgressIP
+		if ip != nil && (egress == nil || (ip.To4() != nil) == (egress.To4() != nil)) {
+			q.dest.IP, q.dest.FQDN = ip, ""
+		}
+	}
+	return true
 }
 
 // datagramQuestion is the Request allowDatagram puts to the rules, made once

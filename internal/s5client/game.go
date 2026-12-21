@@ -8,10 +8,9 @@ import (
 )
 
 const (
-	gameLowLatency   = "low-latency"
-	gameStableRoute  = "stable-route"
-	gameDialTimeout  = 1250 * time.Millisecond
-	gameProbeTimeout = 750 * time.Millisecond
+	gameLowLatency  = "low-latency"
+	gameStableRoute = "stable-route"
+	gameDialTimeout = 1250 * time.Millisecond
 )
 
 func (cfg *clientParams) prepareGameProfile() error {

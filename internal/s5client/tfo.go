@@ -64,6 +64,11 @@ func (state *clientState) fastOpenRested(key string) bool {
 // deadline of ctx also bounds the wait for the server's SYN-ACK, which
 // connect() no longer waits for once the kernel holds a cookie.
 func dialTCP(ctx context.Context, cfg clientParams) (net.Conn, error) {
+	if timeout := cfg.ingressConnectLimit(); timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 	key := nativeKey(cfg)
 	if !cfg.fastOpen() || cfg.state().fastOpenRested(key) {
 		return dialOutbound(ctx, "tcp", cfg.ServerAddr)
