@@ -999,7 +999,9 @@ func (n *nativeClient) watch() {
 		}
 		next := nextProbe(now)
 		at, ok := deafening(now)
-		toTell = ok && at.After(now) && at.Before(next)
+		// A stalled write or another ready event can leave this deadline
+		// in the past. Wake immediately and recheck hearing on the timer.
+		toTell = ok && at.Before(next)
 		if toTell {
 			next = at
 		}

@@ -18,6 +18,25 @@ import (
 	"github.com/mazixs/S5Core/pkg/veil"
 )
 
+func TestOverdueFallbackAfterSlowProbeWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := startLiveness(t, func(i int64) bool {
+			// Native replies stop after setup. The send at 800 ms holds
+			// the watcher beyond the 1,050 ms notification deadline.
+			if i == 4 {
+				time.Sleep(300 * time.Millisecond)
+			}
+			return i > 2
+		})
+		l.at(time.Millisecond)
+		l.client.used(l.client.clock(time.Now()))
+		l.at(1250 * time.Millisecond)
+		if got := l.signalled(); !slices.Equal(got, []time.Duration{1100 * time.Millisecond}) {
+			t.Fatalf("fallback notifications %v, want one immediately after the write", got)
+		}
+	})
+}
+
 func TestPathLossWarningsReportOnlyTheCurrentEpisodeWriteErrors(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		logs := captureLogs(t)
