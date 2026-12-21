@@ -42,18 +42,16 @@ class UDPSummary(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mtu_stand.udp_sizes(bad, 1400)
 
-    def test_smoke_distinguishes_accounted_drops_from_complete_delivery(self):
+    def test_smoke_requires_complete_delivery_even_with_legacy_drop_counters(self):
         doc = cell([result(1400, "tunnel", 192, 200), result(1400, "direct", 200, 200)])
         doc["warmup"] = result(64, "tunnel", 50, 50, 50)
-        self.assertEqual(mtu_stand.smoke_delivery(doc), (False, False))
+        self.assertFalse(mtu_stand.smoke_delivery(doc))
         doc["client_closed"][0]["dropped_oversize_sent"] = 8
-        self.assertEqual(mtu_stand.smoke_delivery(doc), (False, True))
-        doc["cell"]["game_profile"] = "low-latency"
-        self.assertEqual(mtu_stand.smoke_delivery(doc), (False, False))
+        self.assertFalse(mtu_stand.smoke_delivery(doc))
         doc["results"][0]["up"] = 200
-        self.assertEqual(mtu_stand.smoke_delivery(doc), (True, True))
+        self.assertTrue(mtu_stand.smoke_delivery(doc))
         doc["warmup"]["down"] = 55
-        self.assertEqual(mtu_stand.smoke_delivery(doc), (False, False))
+        self.assertFalse(mtu_stand.smoke_delivery(doc))
 
     def test_a_band_is_what_is_neither_direct_nor_zero(self):
         s = mtu_stand.udp_summary(cell([

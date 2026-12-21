@@ -86,11 +86,11 @@ func controlRaw(raw syscall.RawConn, f func(fd uintptr) error) error {
 // and net.ListenConfig.
 type SocketControl = func(network, address string, raw syscall.RawConn) error
 
-// LimitGameTCP requests smaller TCP segments before the SYN. A refused
+// LimitTunnelTCP requests smaller TCP segments before the SYN. A refused
 // size hint never skips the caller's socket policy or masks its error.
-func LimitGameTCP(next SocketControl, refused func(error)) SocketControl {
+func LimitTunnelTCP(next SocketControl, refused func(error)) SocketControl {
 	return func(network, address string, raw syscall.RawConn) error {
-		err := controlRaw(raw, func(fd uintptr) error { return setGameMTU(fd, network) })
+		err := controlRaw(raw, func(fd uintptr) error { return setTunnelMTU(fd, network) })
 		if err != nil && refused != nil {
 			refused(err)
 		}

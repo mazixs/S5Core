@@ -19,6 +19,7 @@ import (
 	"github.com/mazixs/S5Core/internal/diagnostics"
 	"github.com/mazixs/S5Core/internal/socks5"
 	"github.com/mazixs/S5Core/internal/udpbuf"
+	"github.com/mazixs/S5Core/internal/udpframe"
 	"github.com/mazixs/S5Core/pkg/nativeudp"
 	"github.com/mazixs/S5Core/pkg/obfs"
 )
@@ -29,7 +30,7 @@ import (
 const (
 	// The client hears the server while a verified packet came this recently,
 	// or while its probes are not yet overdue (nativeClient.hears).
-	nativeFresh = time.Second
+	nativeFresh = 400 * time.Millisecond
 	// A probe is overdue this long after it went out, or after twice the
 	// smoothed RTT of the probes if that is longer.
 	nativeAnswerWait = 250 * time.Millisecond
@@ -49,7 +50,7 @@ const (
 	nativeMisses   = 3
 	nativeMissSpan = time.Second
 	// A path that is down, or not yet verified, is probed after 1 s, and the
-	// wait doubles up to 10 s.
+	// wait doubles up to 10 s when idle or 2 s while active.
 	nativeRetryFirst = time.Second
 	nativeRetryMax   = 10 * time.Second
 	// A probe answered alone is recorded, and may shorten srtt, only this long
@@ -67,11 +68,6 @@ const (
 	nativeRecoveryEvery      = 30 * time.Second
 	nativeRecoverySearches   = 3
 	nativeLimitAnnouncements = 3
-	// A datagram longer than native carries is dropped, and this many dropped
-	// one way move the long ones of the association to 0x83: the size search
-	// of quic-go loses a few, an application that keeps sending them would
-	// lose them all.
-	nativeOversizeDrops = 8
 )
 
 // The search for a faster route (docs/veil-spec.md, 10.6.1). A provider can
@@ -112,7 +108,6 @@ type carried int
 const (
 	byTunnel carried = iota // the caller sends it by 0x83
 	byNative
-	dropped
 )
 
 // noNativeFor is how long a server without native UDP is asked for 0x83
@@ -180,6 +175,9 @@ func (cfg clientParams) dialNative(tunnel net.Conn, port uint16) (*nativeClient,
 		return nil, err
 	}
 	n := newNativeClient(c, nativeudp.NewSession(keys), nil)
+	if obfs.NegotiatedCapabilitiesOf(tunnel)&obfs.CapUDPPair != 0 {
+		n.pairs = new(udpframe.Pairs)
+	}
 	n.dial = func() (datagramConn, error) {
 		c, err := dialRoute(ctx, remote, control)
 		if err != nil {
@@ -191,6 +189,7 @@ func (cfg clientParams) dialNative(tunnel net.Conn, port uint16) (*nativeClient,
 	n.logID = obfs.LogIDOf(tunnel)
 	n.flow = diagnostics.FlowOf(tunnel)
 	n.writer = socks5.NewTunnelWriter(tunnel, n.signalFrame, nil)
+	n.writer.RecoverAfterStall()
 	n.signal = n.writer.Control
 	return n, nil
 }
@@ -248,9 +247,8 @@ type nativeClient struct {
 	conn atomic.Pointer[nativeSocket]
 	// dial opens a socket for a candidate route, at most candidates of them
 	// per association (UDP_NATIVE_ROUTE_CANDIDATES).
-	dial        func() (datagramConn, error)
-	candidates  int
-	gameProfile string
+	dial       func() (datagramConn, error)
+	candidates int
 	// moving is set from the win of a candidate until the server answers on
 	// it: the application's datagrams go by 0x83 meanwhile, since the server
 	// takes native ones only from the address it answers. carrying orders it
@@ -277,6 +275,7 @@ type nativeClient struct {
 	logID   string
 	flow    diagnostics.Flow // the tunnel's, for the path's changes and the probes' round trips
 	session *nativeudp.Session
+	pairs   *udpframe.Pairs
 	// signal asks for the empty frame to be written, and must not wait for
 	// the tunnel: a stream whose send buffer is full would hold the probes,
 	// and with them the way back to native.
@@ -314,11 +313,8 @@ type nativeClient struct {
 	echoRTT atomic.Int64
 	// server is how the server answers probes (serverUnknown until it does).
 	server atomic.Int32
-	// bounded is set while datagrams longer than native carries are dropped
-	// rather than sent by 0x83.
-	bounded atomic.Bool
-	draw    func(n int) int
-	stats   nativeStats
+	draw   func(n int) int
+	stats  nativeStats
 }
 
 // nativeStats is where the datagrams of the association went, for the line
@@ -326,7 +322,6 @@ type nativeClient struct {
 type nativeStats struct {
 	sent, sentOversize, sentTCP                  atomic.Uint64
 	received, receivedTCP                        atomic.Uint64
-	droppedSent, droppedRecv                     atomic.Uint64
 	sizeProbes                                   atomic.Uint64
 	dataWriteErrors, readErrors, rejectedPackets atomic.Uint64
 	probesSent, probeWriteErrors                 atomic.Uint64
@@ -355,7 +350,6 @@ func (n *nativeClient) logStats(final bool) []any {
 		"tcp_sent_other", n.stats.sentTCP.Load(), "native_received", n.stats.received.Load(),
 		"tcp_received", n.stats.receivedTCP.Load(), "tunnel_drops", dropped,
 		"native_limit", n.session.Limit(), "size_probes", n.stats.sizeProbes.Load(),
-		"dropped_oversize_sent", n.stats.droppedSent.Load(), "dropped_oversize_received", n.stats.droppedRecv.Load(),
 		"native_lost", loss.Lost, "native_late", loss.Late,
 		"native_route_candidates", n.stats.routeCandidates.Load(), "native_route_moved", n.stats.routeMoved.Load()}
 }
@@ -370,7 +364,6 @@ func newNativeClient(conn datagramConn, session *nativeudp.Session, signal func(
 	n.conn.Store(first)
 	n.sockets = []*nativeSocket{first}
 	n.told.Store(true)
-	n.bounded.Store(true)
 	n.deafAt.Store(math.MaxInt64)
 	n.lastUsed.Store(-int64(nativeActiveFor))
 	n.lastSeen.Store(-int64(nativeFresh))
@@ -497,23 +490,14 @@ func (n *nativeClient) signalFrame() []byte {
 }
 
 // hears reports whether the client hears the server natively: the path is up,
-// and a verified packet came within freshFor or no two probes in a
+// and a verified packet came within nativeFresh or no two probes in a
 // row are overdue. Datagrams, the signal and ProbeHeard all follow it, so one
 // lost answer, a longer RTT or a first datagram after a pause keep the
 // association native (finding F3 of docs/reports/v2.3-rc1-audit-2026-09-26.md).
 func (n *nativeClient) clock(now time.Time) int64 { return int64(now.Sub(n.epoch)) + 1 }
 
 func (n *nativeClient) hears(now int64) bool {
-	return n.up.Load() && (now-n.lastSeen.Load() < int64(n.freshFor()) || now < n.deafAt.Load())
-}
-
-// Two probes must still be overdue. With fast probes a full second of
-// silence would otherwise postpone TCP until the path was declared lost.
-func (n *nativeClient) freshFor() time.Duration {
-	if n.gameProfile == gameLowLatency {
-		return 400 * time.Millisecond
-	}
-	return nativeFresh
+	return n.up.Load() && (now-n.lastSeen.Load() < int64(nativeFresh) || now < n.deafAt.Load())
 }
 
 // deafFrom is when hears turns false with no packet from the server, once two
@@ -523,7 +507,7 @@ func (n *nativeClient) deafFrom() (int64, bool) {
 	if at == math.MaxInt64 {
 		return 0, false
 	}
-	return max(at, n.lastSeen.Load()+int64(n.freshFor())), true
+	return max(at, n.lastSeen.Load()+int64(nativeFresh)), true
 }
 
 func (n *nativeClient) poke() {
@@ -542,30 +526,13 @@ func (n *nativeClient) used(now int64) {
 	}
 }
 
-// drop reports whether a datagram longer than native carries is dropped: it
-// is while the association is bounded and the native path is verified and
-// heard. An unavailable path must not make a working TCP fallback lose data.
-// The nativeOversizeDrops-th dropped one way ends that (docs/veil-spec.md, 10.7).
-func (n *nativeClient) drop(count *atomic.Uint64) bool {
-	if !n.bounded.Load() || !n.hears(n.clock(time.Now())) {
-		return false
-	}
-	if count.Add(1) >= nativeOversizeDrops && n.bounded.Swap(false) {
-		slog.Info("Native UDP: the application keeps sending datagrams longer than native carries; they use 0x83",
-			"conn", n.logID, "max_payload", n.session.MaxPayload())
-	}
-	return true
-}
-
 // carry sends d natively when it can. A datagram it leaves byTunnel is the
 // caller's to send by 0x83.
 func (n *nativeClient) carry(d []byte) carried {
 	now := n.clock(time.Now())
 	n.used(now)
-	if len(d) > n.session.MaxPayload() {
-		if n.drop(&n.stats.droppedSent) {
-			return dropped
-		}
+	if len(d) > n.pairs.Limit(n.session.MaxPayload()) {
+		// Even the first large packet can be the only copy of an update.
 		n.stats.sentOversize.Add(1)
 		return byTunnel
 	}
@@ -590,7 +557,9 @@ func (n *nativeClient) carry(d []byte) carried {
 		n.stats.sentTCP.Add(1)
 		return byTunnel
 	}
-	if err := n.send(nativeudp.KindData, d); err != nil {
+	if err := n.pairs.Send(d, n.session.MaxPayload(), func(piece []byte) error {
+		return n.send(nativeudp.KindData, piece)
+	}); err != nil {
 		if errors.Is(err, nativeudp.ErrPayloadTooLarge) {
 			n.stats.sentOversize.Add(1)
 			return byTunnel
@@ -608,24 +577,11 @@ func (n *nativeClient) carry(d []byte) carried {
 	return byNative
 }
 
-// tcpAnswer records a datagram of the server that came by TCP. One native
-// could carry, while the client has not told the server to use TCP, is the
-// server not knowing that the client hears it: its heard probe was lost, or
-// arrived before a loss signal it outranks. The association counts as active
-// then, so the next probe says ProbeHeard within one active interval rather
-// than at the idle keepalive. It reports whether to deliver the datagram: a
-// long one is dropped as carry drops it.
-func (n *nativeClient) tcpAnswer(size int) bool {
-	long := size > n.session.MaxPayload()
-	if long && n.drop(&n.stats.droppedRecv) {
-		return false
-	}
-	// A game can receive updates without sending input while on TCP.
-	if n.gameProfile != "" || !long && n.up.Load() && !n.told.Load() {
-		n.used(n.clock(time.Now()))
-	}
+// tcpAnswer keeps receive-only traffic active during a native outage.
+// Receiving data over TCP proves nothing about the UDP path.
+func (n *nativeClient) tcpAnswer() {
+	n.used(n.clock(time.Now()))
 	n.stats.receivedTCP.Add(1)
-	return true
 }
 
 // run probes the path and reads its sockets until close, or until a socket
@@ -741,11 +697,10 @@ func (n *nativeClient) read(s *nativeSocket) {
 		case nativeudp.KindData:
 			n.lastSeen.Store(now)
 			n.used(now)
-			if len(p.Data) > n.session.MaxPayload() && n.drop(&n.stats.droppedRecv) {
-				break
-			}
-			n.stats.received.Add(1)
-			n.deliver(p.Data)
+			n.pairs.Receive(p.Counter, p.Data, func(_ uint64, data []byte) {
+				n.stats.received.Add(1)
+				n.deliver(data)
+			})
 		}
 	}
 }

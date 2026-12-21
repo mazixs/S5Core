@@ -736,7 +736,7 @@ func (s *Server) handleUDPTcpmux(ctx context.Context, conn conn, req *Request) e
 			s.udpDrop(req, UDPDropPrivate)
 			return true
 		}
-		if s.config.UDPFastEgressRetry && egress.recvCount() == 0 && egress.rotations() == 0 &&
+		if egress.recvCount() == 0 && egress.rotations() == 0 &&
 			egress.retryFirstPort(dest, time.Now()) {
 			s.config.Logger.Debug("socks: rotated udp egress socket for a short probe", "rotation", 1)
 		}
@@ -901,8 +901,8 @@ func (t *udpTunnel) startFallback() *udpMeter {
 		return nil
 	})
 	if short := t.s.config.ShortUDPQueue; short != nil && short(t.tcpConn) {
-		t.fallback.recoverAge = GameQueueAge
-		t.s.config.Logger.Debug("Selected short UDP reply queue", "recovery_age", GameQueueAge)
+		t.fallback.RecoverAfterStall()
+		t.s.config.Logger.Debug("Selected short UDP reply queue", "recovery_age", tunnelRecoveryAge)
 	}
 	t.fallback.Count(&t.count.Drops)
 	return tcpMeter
@@ -911,10 +911,21 @@ func (t *udpTunnel) startFallback() *udpMeter {
 // answers carries Internet -> client: it reads UDP responses and sends each
 // natively or writes it into the TCP stream.
 func (t *udpTunnel) answers() {
-	s, req, egress, count, nativeSession := t.s, t.req, t.egress, t.count, t.native
+	egress := t.egress
 	buf := make([]byte, 65535)
 	meter := newUDPMeter(t.acct)
 	defer meter.flush()
+	var readers sync.WaitGroup
+	defer readers.Wait()
+	var send sync.Mutex
+	deliver := func(data []byte, addr netip.AddrPort) bool {
+		// The old and new port can both answer during the brief handoff.
+		// Keep one writer for the stream and one owner for the meter.
+		send.Lock()
+		defer send.Unlock()
+		return t.tunnelAnswer(meter, data, addr)
+	}
+	firstChange := true
 	for {
 		select {
 		case <-t.tunnelCtx.Done():
@@ -923,6 +934,11 @@ func (t *udpTunnel) answers() {
 		}
 
 		c := egress.current()
+		if firstChange && egress.rotations() > 0 {
+			firstChange = false
+			egress.drainPrevious(&readers, deliver)
+			continue
+		}
 		n, rAddr, err := c.ReadFromUDPAddrPort(buf)
 		if err != nil {
 			// The socket may have been closed under this read by a
@@ -933,78 +949,87 @@ func (t *udpTunnel) answers() {
 			t.stop(fmt.Errorf("udp socket read error: %w", err))
 			return
 		}
-		egress.replied(c, s.config.Logger)
-		s.udpTargetIn(req)
-
-		// Length prefix, header and payload are written into one pooled
-		// buffer. The header used to be built into a slice of its own and
-		// then copied in here, which is an allocation and a copy of the
-		// whole datagram per packet (plan task Ф6-5).
-		framePtr := udpBufPool.Get().(*[]byte)
-		frame := AppendUDPHeaderFromAddrPort((*framePtr)[:2], rAddr)
-		// IPv6 UDP can carry 65527 bytes, but its SOCKS5 header adds 22:
-		// the whole body must fit the tunnel's 16-bit length. Drop it before
-		// appending or writing any part, so the next frame stays aligned.
-		if len(frame)-2+n > 65535 {
-			s.udpDrop(req, UDPDropFrameOversize)
-			udpBufPool.Put(framePtr)
-			continue
-		}
-		frame = append(frame, buf[:n]...)
-		binary.BigEndian.PutUint16(frame[0:2], uint16(len(frame)-2))
-
-		switch {
-		case nativeSession == nil:
-		case len(frame)-2 > nativeSession.MaxPayload():
-			count.AnswersOversize.Add(1)
-		case !t.path.Native():
-			count.AnswersRoute.Add(1)
-		default:
-			err := nativeSession.Send(frame[2:])
-			if err == nil {
-				s.udpClientOut(req)
-				count.AnswersNative.Add(1)
-				req.end.nativeDatagram(true)
-				udpBufPool.Put(framePtr)
-				if st := meter.outbound(n); st != SessionAllowed {
-					t.stop(s.endOfAssociation(req, st))
-					return
-				}
-				continue
-			}
-			if errors.Is(err, ErrNativePayloadTooLarge) {
-				count.AnswersOversize.Add(1)
-			} else {
-				count.AnswersFailed.Add(1)
-			}
-			// This answer goes by TCP either way; only a path that is gone
-			// takes the answers after it there (see NativeAssociation.Send).
-			if errors.Is(err, ErrNativePathGone) {
-				t.path.Gone()
-			}
-		}
-		if t.fallback != nil {
-			// A frame the stream cannot take in time is lost, as the
-			// datagram would be.
-			t.fallback.Submit(frame, nil, n)
-			udpBufPool.Put(framePtr)
-			continue
-		}
-		_, err = t.tcpConn.Write(frame)
-		udpBufPool.Put(framePtr)
-		if err != nil {
-			s.udpDrop(req, UDPDropClientWrite)
-			t.stop(fmt.Errorf("tcp write error: %w", err))
-			return
-		}
-		s.udpClientOut(req)
-		// The length prefix and the header belong to the tunnel, not to
-		// the client's transfer.
-		if st := meter.outbound(n); st != SessionAllowed {
-			t.stop(s.endOfAssociation(req, st))
+		egress.replied(c, t.s.config.Logger)
+		if !deliver(buf[:n], rAddr) {
 			return
 		}
 	}
+}
+
+func (t *udpTunnel) tunnelAnswer(meter *udpMeter, buf []byte, rAddr netip.AddrPort) bool {
+	s, req, count, nativeSession := t.s, t.req, t.count, t.native
+	n := len(buf)
+	s.udpTargetIn(req)
+
+	// Length prefix, header and payload are written into one pooled
+	// buffer. The header used to be built into a slice of its own and
+	// then copied in here, which is an allocation and a copy of the
+	// whole datagram per packet (plan task Ф6-5).
+	framePtr := udpBufPool.Get().(*[]byte)
+	frame := AppendUDPHeaderFromAddrPort((*framePtr)[:2], rAddr)
+	// IPv6 UDP can carry 65527 bytes, but its SOCKS5 header adds 22:
+	// the whole body must fit the tunnel's 16-bit length. Drop it before
+	// appending or writing any part, so the next frame stays aligned.
+	if len(frame)-2+n > 65535 {
+		s.udpDrop(req, UDPDropFrameOversize)
+		udpBufPool.Put(framePtr)
+		return true
+	}
+	frame = append(frame, buf[:n]...)
+	binary.BigEndian.PutUint16(frame[0:2], uint16(len(frame)-2))
+
+	switch {
+	case nativeSession == nil:
+	case len(frame)-2 > nativeSession.MaxPayload():
+		count.AnswersOversize.Add(1)
+	case !t.path.Native():
+		count.AnswersRoute.Add(1)
+	default:
+		err := nativeSession.Send(frame[2:])
+		if err == nil {
+			s.udpClientOut(req)
+			count.AnswersNative.Add(1)
+			req.end.nativeDatagram(true)
+			udpBufPool.Put(framePtr)
+			if st := meter.outbound(n); st != SessionAllowed {
+				t.stop(s.endOfAssociation(req, st))
+				return false
+			}
+			return true
+		}
+		if errors.Is(err, ErrNativePayloadTooLarge) {
+			count.AnswersOversize.Add(1)
+		} else {
+			count.AnswersFailed.Add(1)
+		}
+		// This answer goes by TCP either way; only a path that is gone
+		// takes the answers after it there (see NativeAssociation.Send).
+		if errors.Is(err, ErrNativePathGone) {
+			t.path.Gone()
+		}
+	}
+	if t.fallback != nil {
+		// A frame the stream cannot take in time is lost, as the
+		// datagram would be.
+		t.fallback.Submit(frame, nil, n)
+		udpBufPool.Put(framePtr)
+		return true
+	}
+	_, err := t.tcpConn.Write(frame)
+	udpBufPool.Put(framePtr)
+	if err != nil {
+		s.udpDrop(req, UDPDropClientWrite)
+		t.stop(fmt.Errorf("tcp write error: %w", err))
+		return false
+	}
+	s.udpClientOut(req)
+	// The length prefix and the header belong to the tunnel, not to
+	// the client's transfer.
+	if st := meter.outbound(n); st != SessionAllowed {
+		t.stop(s.endOfAssociation(req, st))
+		return false
+	}
+	return true
 }
 
 // fromStream carries client -> Internet by the stream: it reads

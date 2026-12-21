@@ -30,9 +30,8 @@ const (
 	// A frame that waited this long is dropped, as UDP would drop it: a
 	// state update this late is worth less than the room it takes.
 	tunnelFrameAge = 250 * time.Millisecond
-	// GameQueueAge is the low-latency send limit and the negotiated
-	// recovery target for an overloaded reply queue.
-	GameQueueAge = 80 * time.Millisecond
+	// A writer catching up after an expiry skips stale packets until a recent one.
+	tunnelRecoveryAge = 80 * time.Millisecond
 	// Frames of a datagram up to this size take a small buffer, so that a
 	// full queue of them holds no 64 KiB buffers.
 	tunnelSmallFrame = 2048
@@ -75,7 +74,6 @@ type TunnelWriter struct {
 	stopped    atomic.Bool
 	drops      TunnelDrops
 	shared     *TunnelDrops
-	maxAge     time.Duration
 	recoverAge time.Duration
 
 	// What the latency recorder samples of a writer it watches (QueueState).
@@ -92,16 +90,14 @@ type TunnelWriter struct {
 // frame written with the payload the caller gave it, and its error stops the
 // writer.
 func NewTunnelWriter(w io.Writer, control func() []byte, written func(payload int) error) *TunnelWriter {
-	return &TunnelWriter{w: w, control: control, written: written, maxAge: tunnelFrameAge,
+	return &TunnelWriter{w: w, control: control, written: written,
 		frames: make(chan *tunnelFrame, tunnelQueueFrames), wake: make(chan struct{}, 1), stop: make(chan struct{})}
 }
 
-// LimitAge shortens the maximum queue wait before Run and Submit. It
-// never interrupts an in-progress frame or expires a control message.
-func (t *TunnelWriter) LimitAge(age time.Duration) {
-	if age > 0 && age < t.maxAge {
-		t.maxAge = age
-	}
+// RecoverAfterStall shortens the queue only after the normal deadline
+// has already been exceeded. Call before Run.
+func (t *TunnelWriter) RecoverAfterStall() {
+	t.recoverAge = tunnelRecoveryAge
 }
 
 // Submit queues the frame head||body and reports whether it did. Neither is
@@ -198,7 +194,7 @@ func (t *TunnelWriter) Run() error {
 func (t *TunnelWriter) run(watched bool) error {
 	defer t.drain()
 	defer t.Stop()
-	limit := t.maxAge
+	limit := tunnelFrameAge
 	if watched {
 		// QueueState reads it only once writing, stored after it, says a
 		// write began.
@@ -239,7 +235,7 @@ func (t *TunnelWriter) run(watched bool) error {
 				releaseTunnelFrame(f)
 				continue
 			}
-			limit = t.maxAge
+			limit = tunnelFrameAge
 			var err error
 			if watched {
 				t.noteWait(waited)

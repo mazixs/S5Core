@@ -20,6 +20,7 @@ import (
 	"github.com/mazixs/S5Core/internal/socks5"
 	"github.com/mazixs/S5Core/internal/tcptune"
 	"github.com/mazixs/S5Core/internal/udpbuf"
+	"github.com/mazixs/S5Core/internal/udpframe"
 	"github.com/mazixs/S5Core/internal/userstore"
 	"github.com/mazixs/S5Core/pkg/nativeudp"
 	"github.com/mazixs/S5Core/pkg/obfs"
@@ -175,7 +176,6 @@ func NewServerWithOptions(cfg Config, opts ServerOptions) (*Server, error) {
 			return obfs.NegotiatedCapabilitiesOf(c)&obfs.CapShortUDPQueue != 0
 		},
 		UDPDiagnosticsInterval: opts.UDPDiagnosticsInterval,
-		UDPFastEgressRetry:     opts.UDPFastEgressRetry,
 		OnUDPReport:            udpReportHook(logger, opts.UDPDiagnosticsInterval),
 		// A node without UDP_PORT, or a listener without obfs keys, answers
 		// 0x84 with port 0: the client then stays on 0x83 without another
@@ -194,7 +194,11 @@ func NewServerWithOptions(cfg Config, opts ServerOptions) (*Server, error) {
 			}
 			host, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
 			peer, _ := netip.ParseAddr(host)
-			return &nativeAssociation{hub: hub, session: hub.RegisterPeer(keys, peer), watch: watch}, nil
+			a := &nativeAssociation{hub: hub, session: hub.RegisterPeer(keys, peer), watch: watch}
+			if obfs.NegotiatedCapabilitiesOf(conn)&obfs.CapUDPPair != 0 {
+				a.pairs = new(udpframe.Pairs)
+			}
+			return a, nil
 		},
 	}
 	if watch != nil {
@@ -755,7 +759,7 @@ func (s *Server) Start(ctx context.Context) (err error) {
 
 	var udpCapabilities uint16
 	if s.cfg.UDPPort != "" {
-		udpCapabilities = obfs.CapShortUDPQueue
+		udpCapabilities = obfs.CapShortUDPQueue | obfs.CapUDPPair
 	}
 
 	// Start obfuscated listener on a separate port if enabled.

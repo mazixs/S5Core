@@ -136,9 +136,7 @@ type Config struct {
 	// UDPDiagnosticsInterval enables temporary Debug reports without addresses.
 	// Zero disables reporting; positive intervals must be at least one second.
 	UDPDiagnosticsInterval time.Duration
-	// UDPFastEgressRetry allows an early first rotation for game probes.
-	UDPFastEgressRetry bool
-	OnUDPReport        func(net.Conn, UDPRelaySnapshot, UDPRelaySnapshot)
+	OnUDPReport            func(net.Conn, UDPRelaySnapshot, UDPRelaySnapshot)
 
 	// DenyPrivateDest refuses a destination that is the server's own machine
 	// or the network behind it (see privateDestination), by whatever name or

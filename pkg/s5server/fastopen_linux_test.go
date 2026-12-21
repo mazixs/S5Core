@@ -31,7 +31,7 @@ func TestTheObfsListenerTakesFastOpenOnlyWhenAsked(t *testing.T) {
 			var logs lockedBuffer
 			cfg := DefaultConfig()
 			cfg.Logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-			srv, err := NewServerWithOptions(cfg, ServerOptions{ObfsTFO: tc.on, GameTCPMTULimit: tc.on})
+			srv, err := NewServerWithOptions(cfg, ServerOptions{ObfsTFO: tc.on})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -53,7 +53,7 @@ func TestTheObfsListenerTakesFastOpenOnlyWhenAsked(t *testing.T) {
 			if got != tc.want {
 				t.Fatalf("TCP_FASTOPEN = %d, want %d", got, tc.want)
 			}
-			if tc.on {
+			{
 				c, err := net.Dial("tcp", l.Addr().String())
 				if err != nil {
 					t.Fatal(err)

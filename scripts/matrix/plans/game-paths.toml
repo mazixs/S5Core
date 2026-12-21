@@ -1,8 +1,8 @@
-# Hold the build and TCP path constant while changing the listener profile.
-name = "game-profiles"
-description = "Game profiles on a clean link, during a UDP outage and under delay or load"
-base = "native"
-candidate = "low"
+# Compare automatic recovery against a stream-only control on the same build.
+name = "game-paths"
+description = "Native UDP and stream fallback on a clean link, during an outage and under load"
+base = "stream"
+candidate = "native"
 
 [defaults]
 auth = "none"
@@ -18,15 +18,15 @@ ref = "worktree"
 title = "Normal native UDP"
 env = { server = { UDP_PORT = "41443" }, client = { UDP_NATIVE = "true", LOG_LEVEL = "info" } }
 
-[variants.low]
+[variants.stream]
 ref = "worktree"
-title = "Low latency"
-env = { server = { UDP_PORT = "41443" }, client = { UDP_NATIVE = "true", GAME_PROFILE = "low-latency", LOG_LEVEL = "info" } }
+title = "UDP over TCP"
+env = { server = { UDP_PORT = "41443" }, client = { UDP_NATIVE = "false", LOG_LEVEL = "info" } }
 
 [variants.stable]
 ref = "worktree"
-title = "Stable route"
-env = { server = { UDP_PORT = "41443" }, client = { UDP_NATIVE = "true", GAME_PROFILE = "stable-route", LOG_LEVEL = "info" } }
+title = "Native UDP without route search"
+env = { server = { UDP_PORT = "41443" }, client = { UDP_NATIVE = "true", UDP_NATIVE_ROUTE_CANDIDATES = "0", LOG_LEVEL = "info" } }
 
 [[series]]
 name = "steady"

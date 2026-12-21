@@ -144,7 +144,7 @@ func (w *nativeWatch) onTimer(now time.Time, event nativeWake) {
 			w.retry = min(2*w.retry, nativeRetryMax)
 			// Behind a front on another host the probes reach nothing,
 			// and nothing else would say where they went.
-			if !w.verified && !w.reported && w.missed(now) {
+			if !w.verified && !w.reported && missedProbeWindow(w.unanswered, w.firstSent, now) {
 				w.reported = true
 				slog.Info("Native UDP not answering; association using 0x83", "conn", n.logID,
 					"addr", n.current().RemoteAddr().String(), "unanswered_probes", w.unanswered)
@@ -213,13 +213,18 @@ func (w *nativeWatch) nextProbe(now time.Time) time.Time {
 	switch {
 	case !n.up.Load():
 		every = w.retry
-		if n.gameProfile != "" && w.active(now) {
+		if w.active(now) {
 			every = min(every, 2*time.Second)
 		}
 	case w.unanswered > 0 || w.active(now):
 		every = nativeActiveEvery + time.Duration(w.draw*float64(nativeActiveJitter))
-		if n.gameProfile == gameLowLatency && w.active(now) {
-			every = min(every, max(200*time.Millisecond+time.Duration(w.draw*float64(50*time.Millisecond)), 2*w.srtt))
+		// Retry the first missed probe sooner only on a measured, stable
+		// path. Keep a window for a sudden RTT increase and never take
+		// ambiguous samples or an unconfirmed move as evidence of loss.
+		if w.unanswered == 1 && w.active(now) && !w.awaiting && w.samples >= 2 &&
+			w.srtt > 0 && w.srtt <= nativeAnswerWait/2 && !w.lastProbe.Before(w.strayUntil) {
+			fast := 325*time.Millisecond + time.Duration(w.draw*float64(50*time.Millisecond))
+			every = min(every, fast)
 		}
 	default:
 		every = nativeIdleEvery + time.Duration(w.draw*float64(nativeIdleJitter))
@@ -239,20 +244,12 @@ func (w *nativeWatch) deafening(now time.Time) (time.Time, bool) {
 	return n.epoch.Add(time.Duration(at - 1)), true
 }
 
-func (w *nativeWatch) missed(now time.Time) bool {
-	n := w.client
-	if n.gameProfile == gameLowLatency && w.active(now) && n.up.Load() {
-		return w.unanswered >= nativeMisses && now.Sub(w.firstSent) >= max(600*time.Millisecond, 3*w.srtt)
-	}
-	return missedProbeWindow(w.unanswered, w.firstSent, now)
-}
-
 // lost runs before every probe, not only on the timer: under traffic a
 // poke probes first and the timer never fires. The probe that follows
 // tells the server.
 func (w *nativeWatch) lost(now time.Time) bool {
 	n := w.client
-	if !n.up.Load() || !w.missed(now) {
+	if !n.up.Load() || !missedProbeWindow(w.unanswered, w.firstSent, now) {
 		return false
 	}
 	n.up.Store(false)

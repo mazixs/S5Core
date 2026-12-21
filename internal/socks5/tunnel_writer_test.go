@@ -407,10 +407,9 @@ func TestTunnelWriterAgeLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var buf bytes.Buffer
 		tw := NewTunnelWriter(&buf, nil, nil)
-		tw.LimitAge(80 * time.Millisecond)
-		tw.LimitAge(time.Second)
+		tw.RecoverAfterStall()
 		tw.Submit([]byte("stale"), nil, 5)
-		time.Sleep(81 * time.Millisecond)
+		time.Sleep(tunnelFrameAge + time.Millisecond)
 		done := make(chan error, 1)
 		go func() { done <- tw.Run() }()
 		synctest.Wait()
@@ -431,7 +430,7 @@ func TestReplyQueueCatchesUpOnlyAfterExpiry(t *testing.T) {
 			}
 			return nil
 		})
-		tw.recoverAge = GameQueueAge
+		tw.RecoverAfterStall()
 		tw.Submit([]byte("expired"), nil, 7)
 		time.Sleep(150 * time.Millisecond)
 		tw.Submit([]byte("stale"), nil, 5)

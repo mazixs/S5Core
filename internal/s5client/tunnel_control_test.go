@@ -48,9 +48,6 @@ func TestTunnelControlCannotBeSkippedOnRetry(t *testing.T) {
 				return denied
 			}
 			cfg.FastOpen = mode == "fast_open"
-			if cfg.FastOpen || mode == "wss_alt" || mode == "wss_cached" {
-				cfg.GameProfile = gameLowLatency
-			}
 			if strings.HasPrefix(mode, "ws") {
 				cfg.WSUrl = "wss://" + cfg.ServerAddr + "/ws"
 				switch mode {

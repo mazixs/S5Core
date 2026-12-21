@@ -32,7 +32,7 @@ It never grants access or substitutes for authentication.
 ## UDP reply queue
 
 Bit 1 (`0x0002`) is optional. Only a client requesting native UDP
-(`0x84`) with `GAME_PROFILE=low-latency` offers it. A listener with
+(`0x84`) offers it. A listener with
 native UDP configured advertises support. A retry as stream-only
 (`0x83`) drops the request. Ordinary streams and native datagrams keep
 their existing behavior.
@@ -41,9 +41,37 @@ The server gives replies queued on the fallback stream 250 ms. After
 the first expiry it discards older updates until a reply has waited at
 most 80 ms. Writing that reply restores the 250 ms limit. The limit
 cannot retract a write in progress or data already buffered by TCP.
-The client's outgoing fallback queue still uses 80 ms.
+The client's outgoing fallback queue uses the same expiry and recovery
+limits locally. A backlog clears without shortening an ordinary burst.
 
-## Local checks on 2026-12-21
+## Two-packet native delivery
+
+Bit 2 (`0x0004`) is an independent optional extension for `0x84`.
+The client and server check the negotiated bits on this connection
+before sending or joining pieces. A peer that omitted the offer or
+did not confirm it receives only ordinary native packets.
+
+The one-packet payload limit remains the path limit minus 26. Above that
+limit, a SOCKS datagram of at most 1,500 bytes can use two independently
+authenticated data packets. Both use the existing native packet format,
+counter space, replay checks and route validation. The first 12 bytes
+of each inner payload are a big-endian marker `0x5302`, a 64-bit message
+number shifted left once with the side in bit 0, and a 16-bit total
+size. The marker cannot appear in the reserved bytes of a valid SOCKS
+UDP header. Message numbers start at 1 per association and direction.
+The left piece contains the first floor(size / 2) bytes. The right
+piece contains the remainder.
+
+Join only matching opposite sides with exact lengths. Use the higher
+packet counter for delivery. The receiver has 16 slots indexed by message
+number modulo 16. A newer number can evict an incomplete message and
+a piece older than one second cannot complete it. Duplicates cannot
+complete it twice. Other messages proceed independently. A failed
+write can fall back to the stream without sending an incomplete message
+to the application. Loss of either piece in transit loses that datagram.
+The extra packet and the effect on HTTP/3 are measured [here](../benchmarks/automatic-recovery-2026-12-21.md).
+
+## Earlier profile checks on 2026-12-21
 
 On both obfs and WSS, the candidate pair in each game profile and both
 mixed pairs with v2.4.0 delivered eight native and twelve fallback

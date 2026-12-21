@@ -1,5 +1,9 @@
 # Game traffic with missing path MTU feedback, 2026-12-21
 
+> These profile measurements and commands apply to the historical branch
+> through `165cba6`. The current listener selects [automatic recovery](automatic-recovery-2026-12-21.md)
+> without a game profile.
+
 On four 1,400-byte paths without Packet Too Big feedback, the two gaming
 profiles delivered 700 of 1,600 application datagrams in each direction
 before the TCP size limit. With the limit they delivered 1,600 of 1,600.

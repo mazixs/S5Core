@@ -385,7 +385,7 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 	command := socks5.UDPTunnelCommand
 	if requestedNative {
 		command = socks5.UDPNativeCommand
-		cfg.requestShortQueue = cfg.GameProfile == gameLowLatency
+		cfg.requestNativeExtensions = true
 	}
 	optimistic := cfg.OptimisticConnect
 
@@ -588,7 +588,7 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 		fallback := append([]byte(nil), wireReq...)
 		fallback[1] = socks5.UDPTunnelCommand
 		requestedNative, command = false, socks5.UDPTunnelCommand
-		cfg.requestShortQueue = false
+		cfg.requestNativeExtensions = false
 		conn, used, err := dial(cfg, fallback)
 		cfg = used
 		if err != nil {
@@ -626,7 +626,6 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 			slog.Warn("Native UDP unavailable; association using 0x83", "error", err)
 		} else {
 			native = n
-			native.applyGameProfile(cfg.GameProfile)
 			defer native.close()
 		}
 	}
@@ -717,9 +716,8 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 				return
 			}
 
-			if native != nil && !native.tcpAnswer(int(packetLen)) {
-				udpFramePool.Put(framePtr)
-				continue
+			if native != nil {
+				native.tcpAnswer()
 			}
 			// Must know where the client is to send UDP back
 			addr := clientUDPAddr.Load()

@@ -21,7 +21,7 @@ const (
 	maxIngressFallbacks     = 8
 	maxIngressIPs           = 8
 	ingressRotationCooldown = 5 * time.Second
-	ingressConnectTimeout   = 1500 * time.Millisecond
+	ingressConnectTimeout   = 1250 * time.Millisecond
 	ingressProbeConnect     = 500 * time.Millisecond
 	ingressProbeTimeout     = 1500 * time.Millisecond
 	ingressRetryBudget      = 5 * time.Second

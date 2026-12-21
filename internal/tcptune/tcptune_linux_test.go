@@ -12,8 +12,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func TestGameMSSAppliesInBothDirections(t *testing.T) {
-	c, peer := tcpPairWithDialer(t, gameDialer(t))
+func TestTunnelMSSAppliesInBothDirections(t *testing.T) {
+	c, peer := tcpPairWithDialer(t, tunnelDialer(t))
 	for _, conn := range []*net.TCPConn{c, peer} {
 		if mss, err := readOpt(t, conn, unix.TCP_MAXSEG); err != nil || mss <= 0 || mss > 1200 {
 			t.Fatalf("TCP_MAXSEG = %d, %v", mss, err)

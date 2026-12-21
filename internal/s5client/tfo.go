@@ -75,18 +75,8 @@ func dialTCP(ctx context.Context, cfg clientParams) (net.Conn, error) {
 	if fast {
 		dial = dialFastOpen
 	}
-	if control := cfg.tunnelTCPControl(); control != nil {
-		d := net.Dialer{Control: control}
-		if fast {
-			enable := tcptune.DialFastOpen(fastOpenRefused)
-			d.Control = func(network, address string, raw syscall.RawConn) error {
-				if err := control(network, address, raw); err != nil {
-					return err
-				}
-				return enable(network, address, raw)
-			}
-		}
-		dial = d.DialContext
+	if cfg.TunnelControl != nil {
+		dial = cfg.tunnelDialer(fast).DialContext
 	}
 	c, err := dial(ctx, "tcp", cfg.ServerAddr)
 	if err != nil || !fast {
@@ -96,28 +86,36 @@ func dialTCP(ctx context.Context, cfg clientParams) (net.Conn, error) {
 	return newFastOpenConn(c, cfg.state(), key, deadline, bounded), nil
 }
 
-var gameMTURefused sync.Once
+var tunnelMTURefused sync.Once
 
 // Apply only to upstream TCP, including WSS and spare connections. The
 // caller's socket policy runs last and retains its normal failure semantics.
 func (cfg clientParams) tunnelTCPControl() tcptune.SocketControl {
-	if cfg.GameProfile == "" {
-		return cfg.TunnelControl
-	}
-	return tcptune.LimitGameTCP(cfg.TunnelControl, func(err error) {
-		gameMTURefused.Do(func() {
-			slog.Debug("tunnel: game TCP size limit unavailable", "error", err)
+	return tcptune.LimitTunnelTCP(cfg.TunnelControl, func(err error) {
+		tunnelMTURefused.Do(func() {
+			slog.Debug("tunnel: TCP size limit unavailable", "error", err)
 		})
 	})
+}
+
+func (cfg clientParams) tunnelDialer(fast bool) *net.Dialer {
+	control := cfg.tunnelTCPControl()
+	if !fast {
+		return &net.Dialer{Control: control}
+	}
+	enable := tcptune.DialFastOpen(fastOpenRefused)
+	return &net.Dialer{Control: func(network, address string, raw syscall.RawConn) error {
+		if err := control(network, address, raw); err != nil {
+			return err
+		}
+		return enable(network, address, raw)
+	}}
 }
 
 // dialFastOpen is dialOutbound with TCP_FASTOPEN_CONNECT: from the second
 // connection to a server, once the kernel holds its cookie, the opening, the
 // greeting and the request go in the SYN.
-var dialFastOpen = func(ctx context.Context, network, addr string) (net.Conn, error) {
-	d := net.Dialer{Control: tcptune.DialFastOpen(fastOpenRefused)}
-	return d.DialContext(ctx, network, addr)
-}
+var dialFastOpen = clientParams{}.tunnelDialer(true).DialContext
 
 var fastOpenRefusedSaid sync.Once
 

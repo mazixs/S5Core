@@ -10,8 +10,8 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func TestGameSocketMTUOnWindows(t *testing.T) {
-	c, _ := tcpPairWithDialer(t, gameDialer(t))
+func TestTunnelSocketMTUOnWindows(t *testing.T) {
+	c, _ := tcpPairWithDialer(t, tunnelDialer(t))
 	var mtu int
 	if err := control(c, func(fd uintptr) error {
 		var err error

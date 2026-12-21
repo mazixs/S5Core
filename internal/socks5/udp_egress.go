@@ -39,6 +39,8 @@ type rotatingUDP struct {
 	tx          int64          // successful sends on the current socket
 	firstSend   time.Time      // when its reply window started
 	firstTarget netip.AddrPort // cleared when a second target shares the socket
+	previous    *net.UDPConn   // one overlapping early retry at most
+	drainUntil  time.Time
 }
 
 func newRotatingUDP(bindIP net.IP) (*rotatingUDP, error) {
@@ -151,7 +153,7 @@ func (e *rotatingUDP) rotate(now time.Time) (bool, error) {
 	if e.closed || e.n.Load() >= udpRotateMax || !e.deadLongEnough(now) {
 		return false, nil
 	}
-	return e.replaceLocked()
+	return e.replaceLocked(false)
 }
 
 // A region check can send its last packet before the ordinary one-second
@@ -168,12 +170,12 @@ func (e *rotatingUDP) retryFirstPort(dest netip.AddrPort, now time.Time) bool {
 	} else if e.firstTarget != dest {
 		e.firstTarget = netip.AddrPort{}
 	}
-	if e.firstTarget != dest || e.tx < 3 || now.Sub(e.firstSend) < 650*time.Millisecond {
+	if e.firstTarget != dest || e.tx < 3 || e.tx > 16 || now.Sub(e.firstSend) < 650*time.Millisecond {
 		return false
 	}
 	// If a spare socket is unavailable, keep sending on the original.
 	// Leave subsequent attempts to the ordinary timer.
-	ok, err := e.replaceLocked()
+	ok, err := e.replaceLocked(true)
 	if err != nil {
 		e.firstTarget = netip.AddrPort{}
 		return false
@@ -181,19 +183,60 @@ func (e *rotatingUDP) retryFirstPort(dest netip.AddrPort, now time.Time) bool {
 	return ok
 }
 
-func (e *rotatingUDP) replaceLocked() (bool, error) {
+func (e *rotatingUDP) replaceLocked(early bool) (bool, error) {
 	c, err := e.open()
 	if err != nil {
 		return false, err
 	}
-	old := e.conn.Swap(c)
+	old := e.current()
+	// Publishing the replacement must also publish the rotation count
+	// to a reader that may be between two reads.
 	e.n.Add(1)
+	e.conn.Store(c)
 	e.tx = 0
 	e.firstSend = time.Time{}
-	if old != nil {
+	if early && old != nil && old.SetReadDeadline(time.Now()) == nil {
+		// Interrupt the sole reader. It will start draining the old
+		// port after returning from its current read. A delayed answer
+		// must not pin the replacement or migrate to another association.
+		e.previous = old
+		e.drainUntil = time.Now().Add(udpRotateWindow)
+	} else if old != nil {
 		_ = old.Close()
 	}
 	return true, nil
+}
+
+// drainPrevious runs only at the first port change. The caller serializes
+// delivery with replies on the new port and joins this reader on shutdown.
+func (e *rotatingUDP) drainPrevious(readers *sync.WaitGroup, deliver func([]byte, netip.AddrPort) bool) {
+	e.mu.Lock()
+	c, until, target := e.previous, e.drainUntil, e.firstTarget
+	e.mu.Unlock()
+	if c == nil {
+		return
+	}
+	readers.Go(func() {
+		defer func() {
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			_ = c.Close()
+			e.previous = nil
+		}()
+		if err := c.SetReadDeadline(until); err != nil {
+			return
+		}
+		buf := make([]byte, 65535)
+		for time.Now().Before(until) {
+			n, addr, err := c.ReadFromUDPAddrPort(buf)
+			if err != nil {
+				return
+			}
+			if addr.Addr().Unmap() == target.Addr().Unmap() && addr.Port() == target.Port() && !deliver(buf[:n], addr) {
+				return
+			}
+		}
+	})
 }
 
 // Close closes the current socket once. It is safe to call alongside rotate:
@@ -206,6 +249,9 @@ func (e *rotatingUDP) Close() error {
 		return nil
 	}
 	e.closed = true
+	if e.previous != nil {
+		_ = e.previous.Close()
+	}
 	if c := e.conn.Load(); c != nil {
 		return c.Close()
 	}

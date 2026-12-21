@@ -11,4 +11,4 @@ func set(syscall.Conn) (Skipped, error) { return nil, errUnsupported }
 
 func setDeadAfter(syscall.Conn, time.Duration) error { return errUnsupported }
 
-func setGameMTU(uintptr, string) error { return errUnsupported }
+func setTunnelMTU(uintptr, string) error { return errUnsupported }

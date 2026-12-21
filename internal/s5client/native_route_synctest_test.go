@@ -339,7 +339,7 @@ func (rt *routed) input() {
 				rt.tunnel = append(rt.tunnel, routeDatum{at: time.Since(rt.start), d: d})
 			}
 			rt.mu.Unlock()
-			if how == dropped {
+			if how != byNative && how != byTunnel {
 				rt.t.Errorf("%s was dropped", d)
 			}
 		}

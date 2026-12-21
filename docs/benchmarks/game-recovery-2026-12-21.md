@@ -1,5 +1,9 @@
 # UDP fallback, burst loss and packet sizes
 
+> These profile measurements and commands apply to the historical branch
+> through `165cba6`. The current listener selects [automatic recovery](automatic-recovery-2026-12-21.md)
+> without a game profile.
+
 These are local measurements on 2026-12-21. The initial peers were built with Go 1.27.5
 from the local integration of PRs #77 through #85, including the game
 profiles in #81 at `9151844`. The legacy server was built from v2.2.0.

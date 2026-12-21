@@ -7,10 +7,52 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestDelayedAnswersStayWithTheOriginalAssociation(t *testing.T) {
+	listen := func() *net.UDPConn {
+		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		return c
+	}
+	target, other := listen(), listen()
+	e, err := newRotatingUDP(net.IPv4(127, 0, 0, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	old := e.current()
+	addr := target.LocalAddr().(*net.UDPAddr).AddrPort()
+	e.retryFirstPort(addr, time.Now())
+	for range 3 {
+		e.sentToTarget(old)
+	}
+	if !e.retryFirstPort(addr, e.firstSend.Add(700*time.Millisecond)) {
+		t.Fatal("missed early retry")
+	}
+	var readers sync.WaitGroup
+	var answer string
+	e.drainPrevious(&readers, func(data []byte, _ netip.AddrPort) bool {
+		answer = string(data)
+		return false
+	})
+	for _, c := range []*net.UDPConn{other, target} {
+		if _, err := c.WriteToUDP([]byte(c.LocalAddr().String()), old.LocalAddr().(*net.UDPAddr)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readers.Wait()
+	if answer != target.LocalAddr().String() || e.recvCount() != 0 {
+		t.Fatalf("wrong reply %q or pinned the silent port", answer)
+	}
+}
 
 func TestARotatingSocketOpensAndCloses(t *testing.T) {
 	e, err := newRotatingUDP(net.IPv4zero)

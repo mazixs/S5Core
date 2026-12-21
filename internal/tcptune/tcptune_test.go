@@ -32,8 +32,8 @@ func tcpPair(t testing.TB) (*net.TCPConn, *net.TCPConn) {
 	return tcpPairWithDialer(t, &net.Dialer{})
 }
 
-func gameDialer(t *testing.T) *net.Dialer {
-	return &net.Dialer{Control: LimitGameTCP(nil, func(err error) { t.Error(err) })}
+func tunnelDialer(t *testing.T) *net.Dialer {
+	return &net.Dialer{Control: LimitTunnelTCP(nil, func(err error) { t.Error(err) })}
 }
 
 func tcpPairWithDialer(t testing.TB, dialer *net.Dialer) (*net.TCPConn, *net.TCPConn) {

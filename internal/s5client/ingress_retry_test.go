@@ -26,8 +26,8 @@ func TestIngressConnectBudget(t *testing.T) {
 		}{
 			{clientParams{}, 10000, 10000, 0},
 			{clientParams{IngressRotation: true, IngressIPs: "192.0.2.2"}, 10000, 10000, 0},
-			{clientParams{IngressFallbacks: "192.0.2.2"}, 10000, 1500, 1500},
-			{clientParams{IngressFallbacks: "192.0.2.2"}, 1000, 1000, 1500},
+			{clientParams{IngressFallbacks: "192.0.2.2"}, 10000, 1250, 1250},
+			{clientParams{IngressFallbacks: "192.0.2.2"}, 1000, 1000, 1250},
 			{clientParams{ingressProbe: true}, 1500, 500, 500},
 		} {
 			ctx, cancel := context.WithTimeout(t.Context(), tc.outer*time.Millisecond)

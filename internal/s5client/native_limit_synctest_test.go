@@ -56,8 +56,8 @@ func TestTheClientFindsTheLimitOfANarrowPath(t *testing.T) {
 		if l.client.carry(make([]byte, l.client.session.MaxPayload())) != byNative {
 			t.Fatal("the longest payload did not go native")
 		}
-		if l.client.carry(make([]byte, l.client.session.MaxPayload()+1)) != dropped {
-			t.Fatal("a payload past the limit was not dropped")
+		if l.client.carry(make([]byte, l.client.session.MaxPayload()+1)) != byTunnel {
+			t.Fatal("a payload past the limit missed TCP")
 		}
 		synctest.Wait()
 		if l.path.data.Load() != 1 {
@@ -105,8 +105,8 @@ func TestOneRoundFindsTheLimitOfAWidePath(t *testing.T) {
 		if got := l.announced(); len(got) != 1 || got[0] != limit {
 			t.Fatalf("the probes announced %v", got)
 		}
-		if !l.client.bounded.Load() {
-			t.Fatal("a wide path sends long datagrams by 0x83")
+		if l.client.carry(make([]byte, l.client.session.MaxPayload())) != byNative {
+			t.Fatal("payload at the path limit left native UDP")
 		}
 	})
 }
@@ -169,11 +169,7 @@ func TestALostFirstAnswerStillTimesTheSearch(t *testing.T) {
 	})
 }
 
-// Below the floor the smallest QUIC packet does not fit native, and the rule
-// stays the same: long datagrams are dropped both ways. Sending them by 0x83
-// from the start had the search of quic-go take the stream for the path again
-// (stand of M-1, IPv6 1280), where a browser whose QUIC does not come up uses
-// TCP.
+// Below the floor the smallest QUIC packet can still use the stream.
 func TestBelowTheFloorTheRuleIsTheSame(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		logs := captureLogs(t)
@@ -182,11 +178,8 @@ func TestBelowTheFloorTheRuleIsTheSame(t *testing.T) {
 		if l.client.session.Limit() > 1240 {
 			t.Fatalf("limit %d on a path of 1240", l.client.session.Limit())
 		}
-		if l.client.carry(make([]byte, l.client.session.MaxPayload()+1)) != dropped {
-			t.Fatal("a long datagram below the floor was not dropped")
-		}
-		if l.client.tcpAnswer(nativeudp.MaxWire) {
-			t.Fatal("a long answer below the floor was delivered")
+		if l.client.carry(make([]byte, l.client.session.MaxPayload()+1)) != byTunnel {
+			t.Fatal("a long datagram below the floor missed TCP")
 		}
 		if logged(logs, "narrower than the smallest QUIC packet") != 1 {
 			t.Fatalf("logs:\n%s", logs)
@@ -212,41 +205,25 @@ func TestAServerWithoutTheSearchIsNotSearched(t *testing.T) {
 		if heard == 0 {
 			t.Fatal("the server never heard ProbeHeard in the form it reads")
 		}
-		if l.client.session.Limit() != nativeudp.MaxWire || !l.client.bounded.Load() {
+		if l.client.session.Limit() != nativeudp.MaxWire {
 			t.Fatal("the limit of a server without the search is not MaxWire")
 		}
 	})
 }
 
-// Long datagrams are dropped both ways until the eighth of one direction:
-// then they go by 0x83 to the end of the association, with one line.
-func TestTheEighthDroppedDatagramMovesTheLongOnesTo0x83(t *testing.T) {
+func TestLargeDatagramsUseTCPWithoutMovingSmallPackets(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		logs := captureLogs(t)
 		l := startLiveness(t, nil)
 		l.at(100 * time.Millisecond)
-		long := l.client.session.MaxPayload() + 1
-		for i := 1; i < nativeOversizeDrops; i++ {
-			if l.client.tcpAnswer(long) {
-				t.Fatalf("long answer %d was delivered", i)
+		long := make([]byte, l.client.session.MaxPayload()+1)
+		for range 12 {
+			if l.client.carry(long) != byTunnel || l.client.carry([]byte("input")) != byNative {
+				t.Fatal("wrong path for a large or small datagram")
 			}
+			l.client.tcpAnswer()
 		}
-		for i := 1; i <= nativeOversizeDrops; i++ {
-			if l.client.carry(make([]byte, long)) != dropped {
-				t.Fatalf("long datagram %d was not dropped", i)
-			}
-		}
-		if l.client.carry(make([]byte, long)) != byTunnel || !l.client.tcpAnswer(long) {
-			t.Fatal("long datagrams after the eighth did not go by 0x83")
-		}
-		if l.client.carry([]byte("input")) != byNative {
-			t.Fatal("a short datagram left native")
-		}
-		if logged(logs, "keeps sending datagrams longer than native carries") != 1 {
-			t.Fatalf("logs:\n%s", logs)
-		}
-		if l.client.stats.droppedSent.Load() != nativeOversizeDrops || l.client.stats.droppedRecv.Load() != nativeOversizeDrops-1 {
-			t.Fatalf("dropped %d sent, %d received", l.client.stats.droppedSent.Load(), l.client.stats.droppedRecv.Load())
+		if l.client.stats.sentOversize.Load() != 12 || l.client.stats.receivedTCP.Load() != 12 {
+			t.Fatal("incorrect stream counts")
 		}
 	})
 }
@@ -266,12 +243,10 @@ func TestOversizeDatagramsUseTCPWhileNativeUnavailable(t *testing.T) {
 					if got := l.client.carry(make([]byte, l.client.session.MaxPayload()+1)); got != byTunnel {
 						t.Fatalf("oversize datagram went by %v, want TCP", got)
 					}
-					if !l.client.tcpAnswer(nativeudp.MaxWire) {
-						t.Fatal("an answer carried by TCP was discarded")
-					}
+					l.client.tcpAnswer()
 				}
-				if !l.client.bounded.Load() || l.client.stats.droppedSent.Load() != 0 || l.client.stats.droppedRecv.Load() != 0 {
-					t.Fatal("unavailable native consumed the oversize drop allowance")
+				if l.client.stats.sentOversize.Load() != 12 || l.client.stats.receivedTCP.Load() != 12 {
+					t.Fatal("missing packets on the stream")
 				}
 			})
 		})
@@ -323,13 +298,13 @@ func TestOversizeDatagramsUseTCPWhenAVerifiedPathStopsBeingHeard(t *testing.T) {
 			t.Fatal("the test did not reach an unheard, still verified path")
 		}
 		long := l.client.session.MaxPayload() + 1
-		if l.client.carry(make([]byte, long)) != byTunnel || !l.client.tcpAnswer(long) {
+		if l.client.carry(make([]byte, long)) != byTunnel {
 			t.Fatal("an unheard native path dropped a working TCP fallback packet")
 		}
 		l.path.dropUp.Store(false)
 		l.at(2 * time.Second)
-		if l.client.carry(make([]byte, long)) != dropped || l.client.stats.droppedSent.Load() != 1 {
-			t.Fatal("the restored path lost its PMTU drop policy")
+		if l.client.carry(make([]byte, long)) != byTunnel || l.client.stats.sentOversize.Load() != 2 {
+			t.Fatal("the restored path lost its fallback")
 		}
 	})
 }

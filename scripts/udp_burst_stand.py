@@ -221,7 +221,7 @@ def run(a):
                 METRICS_BIND_ADDR="127.0.0.1", REQUIRE_AUTH="false", ALLOW_PRIVATE_DEST="true", LOG_LEVEL="info")
     cenv = dict(CLIENT_LISTEN_ADDR=f"127.0.0.1:{cport}", SERVER_ADDR=f"127.0.0.1:{obfs}",
                 OBFS_PSK=psk, TRANSPORT="obfs", UDP_NATIVE="true" if a.path == "native" else "false",
-                GAME_PROFILE=a.game_profile or "", OPTIMISTIC_CONNECT=str(a.optimistic).lower(), LOG_LEVEL="info")
+                OPTIMISTIC_CONNECT=str(a.optimistic).lower(), LOG_LEVEL="info")
     if a.no_native_port:
         senv.pop("UDP_PORT")
     if a.server_profile:
@@ -266,14 +266,10 @@ def run(a):
         for f in logs.values():
             f.close()
     rep = json.load(open(report))
-    if a.game_profile:
-        with open(os.path.join(out, f"{a.label}-client.log")) as log:
-            if not any(json.loads(line).get("game_profile") == a.game_profile for line in log if line.startswith("{")):
-                raise RuntimeError("client did not confirm the requested game profile")
     server_log = open(os.path.join(out, f"{a.label}-server.log")).read().splitlines()
     result = {
         "label": a.label, "path": a.path, "pin": a.pin, "hog": a.hog, "cut_native": a.cut_native,
-        "game_profile": a.game_profile, "optimistic": a.optimistic, "no_native_port": a.no_native_port,
+        "optimistic": a.optimistic, "no_native_port": a.no_native_port,
         "cut_direction": a.cut_direction if a.cut_native is not None else None, "cut_drops": drops,
         "root": os.geteuid() == 0 and os.environ.get("UDP_BURST_STAND_NS") == "root", "server_user": a.server_user,
         "server_sha256": sha256(a.server), "client_sha256": sha256(a.client),
@@ -325,7 +321,6 @@ def main():
     p.add_argument("--cut-native", type=float, metavar="N",
                    help="drop one direction of native UDP after N seconds")
     p.add_argument("--cut-direction", choices=("up", "down"), help="client to server (up) or server to client (down)")
-    p.add_argument("--game-profile", choices=("low-latency", "stable-route"))
     p.add_argument("--optimistic", action="store_true", help="reply to the client before the tunnel is ready")
     p.add_argument("--server-profile", action="store_true",
                    help="collect queue peaks and server CPU samples (requires -tags profiling)")
@@ -335,8 +330,8 @@ def main():
         p.error("--hog needs --pin")
     if a.path != "direct" and not a.server or a.path in ("native", "tcp") and not a.client:
         p.error(f"--path {a.path} needs --server" + (" and --client" if a.path in ("native", "tcp") else ""))
-    if (a.cut_native is not None or a.game_profile or a.no_native_port) and a.path != "native":
-        p.error("cut, game profile and no-native-port options need --path native")
+    if (a.cut_native is not None or a.no_native_port) and a.path != "native":
+        p.error("cut and no-native-port options need --path native")
     if a.cut_native is not None and (a.no_native_port or not math.isfinite(a.cut_native) or a.cut_native < 0):
         p.error("--cut-native needs an enabled native port and a finite nonnegative delay")
     if a.cut_direction and a.cut_native is None:

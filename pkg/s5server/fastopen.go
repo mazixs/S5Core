@@ -8,11 +8,8 @@ import (
 )
 
 func (s *Server) ingressControl(next tcptune.SocketControl) tcptune.SocketControl {
-	if !s.opts.GameTCPMTULimit {
-		return next
-	}
-	return tcptune.LimitGameTCP(next, func(err error) {
-		s.logger.Warn("game TCP size limit unavailable", "error", err)
+	return tcptune.LimitTunnelTCP(next, func(err error) {
+		s.logger.Debug("tunnel TCP size limit unavailable", "error", err)
 	})
 }
 

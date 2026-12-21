@@ -1,18 +1,14 @@
 # Short UDP region probes
 
-Set `UDP_FAST_EGRESS_RETRY=true` on a dedicated game server or use
-`s5server.ServerOptions.UDPFastEgressRetry`. The default is off.
-Restart the server to change the setting. The option applies to
-tunneled UDP associations (0x83 and 0x84). It is independent of the
-client profile and requires no protocol change.
+The integrated server checks eligibility automatically on tunneled UDP associations (0x83 and 0x84). This local decision requires no protocol change.
 
 The ordinary timer waits at least one second without a reply before
 replacing the server's outbound UDP socket. A game may have already
-sent all five region probes by then. With the option enabled, a new
+sent all five region probes by then. A new
 send can use a fresh source port when all these conditions hold.
 
 * The association has never rotated and has received no reply.
-* At least three sends succeeded and the first was at least 650 ms ago.
+* Three to sixteen sends succeeded and the first was at least 650 ms ago.
 * The same destination IP and port is still the only target.
 
 The previous datagrams are never replayed. The new socket keeps the
@@ -20,7 +16,12 @@ configured exit IP. The early change counts against the existing limit
 of four rotations. Subsequent attempts use the ordinary timer. No new
 timer or per-user port cache is needed.
 
-Keep the default for general traffic and paths with slow first replies.
+The first change keeps reading the previous port for up to one second.
+Only replies from the original IP and port are forwarded during that
+interval. They cannot pin a silent replacement. In 12 concurrent
+sessions with a target answering only the original port after 890 ms,
+all four original replies arrived in each session. The fifth probe
+used the replacement. No session received another session's reply.
 A target that answers after 650 ms may see a changed port before the
 first reply arrives. The change cannot help an application that finishes
 sending before the threshold. Reusing previously successful ports across
@@ -29,7 +30,7 @@ port cannot be claimed exclusively and a new NAT mapping can change the
 external port. This implementation keeps the lifetime of a socket inside
 one association.
 
-## Local measurement on 2026-12-21
+## Earlier opt-in comparison on 2026-12-21
 
 On Linux loopback in an isolated namespace, a test endpoint recorded each
 association's source port and echoed its numbered probes. For each of 12

@@ -86,6 +86,10 @@ const CapWSEarlyData uint16 = 1 << 0
 // fallback reply expires. It has no effect on streams without a native path.
 const CapShortUDPQueue uint16 = 1 << 1
 
+// CapUDPPair allows a SOCKS datagram up to 1500 bytes to use two
+// native packets when it exceeds the verified one-packet path limit.
+const CapUDPPair uint16 = 1 << 2
+
 // ErrRequiredCapability means the peer lacks a required extension.
 var ErrRequiredCapability = errors.New("obfs: required capability unavailable")
 
