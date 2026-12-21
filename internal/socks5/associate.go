@@ -705,8 +705,17 @@ func (s *Server) handleUDPTcpmux(ctx context.Context, conn conn, req *Request) e
 			s.udpDrop(req, UDPDropPrivate)
 			return true
 		}
+		if s.config.UDPFastEgressRetry && egress.recvCount() == 0 && egress.rotations() == 0 &&
+			egress.retryFirstPort(dest, time.Now()) {
+			s.config.Logger.Debug("socks: rotated udp egress socket for a short probe", "rotation", 1)
+		}
 		socket := egress.current()
 		nw, err := socket.WriteToUDPAddrPort(payload, dest)
+		if nw == 0 && errors.Is(err, net.ErrClosed) && egress.replaced(socket) {
+			// A timer rotated the socket between current and WriteTo.
+			socket = egress.current()
+			nw, err = socket.WriteToUDPAddrPort(payload, dest)
+		}
 		if err != nil {
 			s.udpTargetWriteError(req, err)
 			return true
@@ -891,7 +900,7 @@ func (t *udpTunnel) answers() {
 			t.stop(fmt.Errorf("udp socket read error: %w", err))
 			return
 		}
-		egress.replied(s.config.Logger)
+		egress.replied(c, s.config.Logger)
 		s.udpTargetIn(req)
 
 		// Length prefix, header and payload are written into one pooled

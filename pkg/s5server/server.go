@@ -168,6 +168,7 @@ func NewServerWithOptions(cfg Config, opts ServerOptions) (*Server, error) {
 		NativeCounters:         nativeCounters,
 		UDPRelayCounters:       udpCounters,
 		UDPDiagnosticsInterval: opts.UDPDiagnosticsInterval,
+		UDPFastEgressRetry:     opts.UDPFastEgressRetry,
 		OnUDPReport:            udpReportHook(logger, opts.UDPDiagnosticsInterval),
 		// A node without UDP_PORT, or a listener without obfs keys, answers
 		// 0x84 with port 0: the client then stays on 0x83 without another
