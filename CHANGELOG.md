@@ -33,7 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   two-packet delivery for oversized UDP payloads. Older peers keep
   stream fallback. No game-specific configuration is required.
 - Use the existing spare connection for predictable UDP socket changes
-  while two-way traffic continues. Idle polls do not trigger this behavior.
+  while two-way traffic continues. Ten-second health checks alone no
+  longer trigger extra TCP or TLS handshakes on standby transports.
 - A busy Linux UDP socket can request more receive capacity after
   observed drops. The process limits growth to two socket allowances.
 - Update the Go toolchain and keep the pinned ohmyGO development

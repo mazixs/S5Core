@@ -8,14 +8,14 @@ Optimistic CONNECT was on. All trials started with a fresh process pair.
 The first request includes startup and authentication work. Several
 trials ran concurrently, so CPU and cold-start timing are indicative.
 
-## WSS prewarming
+## First WSS prewarming comparison
 
 The previous policy opened a spare when the last connection was less
 than 30 seconds ago. Every spare expires within ten seconds. A periodic
 check just outside this lifetime therefore paid for an extra TCP, TLS
 and WSS setup on every poll after the first.
 
-The candidate uses ten seconds for WSS and keeps 30 seconds for obfs.
+The first candidate used ten seconds for WSS and 30 seconds for obfs.
 After a gap of 10 to 30 seconds, the first new WSS connection no longer
 orders a spare. If a burst follows, the second connection may now pay
 the full setup time. A subsequent one can still take a ready spare.
@@ -60,3 +60,34 @@ data with TFO on. Medians were 122 ms in both modes.
 Keep TFO opt-in. The benefit depended on a warm route, kernel support
 and the absence of an already open socket. The test covered no real
 middleboxes or WAN loss.
+
+## Ten-second health checks with Mihomo
+
+A follow-up on 2026-12-22 used stock Mihomo v1.19.35, two S5Core
+servers, three local clients and a local HTTPS endpoint returning 204
+in an isolated network namespace. A fallback group checked all three
+members every ten seconds. Six TCP echoes arrived about four seconds
+after successive checks on the selected member. Each run recorded
+21 successful checks, six verified echoes and zero setup failures.
+
+The first candidate above still ordered a spare when the gap was just
+under ten seconds. The obfs client always ordered one on the second
+and subsequent polls. Both transports now use an eight-second activity
+window, halfway between the minimum and maximum spare ages. The limit
+on spare age stays at ten seconds.
+
+| Selected member | Activity window for WSS / obfs | WSS SYNs | First obfs SYNs | Second obfs SYNs | Unused spares on the two standby members |
+| --- | --- | ---: | ---: | ---: | ---: |
+| WSS | 10 / 30 s | 14 | 13 | 13 | 12 |
+| WSS | 8 / 8 s | 14 | 7 | 7 | 0 |
+| First obfs | 10 / 30 s | 9 | 14 | 13 | 8 |
+| First obfs | 8 / 8 s | 7 | 14 | 7 | 0 |
+
+All four selected clients used 11 spares and discarded one at the end.
+The counts include initial connections. They depend on scheduling and
+the spare age. A deterministic test uses gaps of 9.8, 10.2, 9.999 and
+10.001 seconds. Before this change, five polls opened seven WSS and nine
+obfs connections. Now both open five. The next burst can still reuse a
+spare. A request following an eight to ten second gap can pay an extra
+setup if another request follows quickly. No traffic classification or
+additional configuration is involved.

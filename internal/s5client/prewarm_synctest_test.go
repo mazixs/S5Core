@@ -208,6 +208,40 @@ func TestSparseWSSPollsSkipSpareUntilTrafficResumes(t *testing.T) {
 	})
 }
 
+func TestHealthPollsDoNotOrderSpares(t *testing.T) {
+	for _, transport := range []transportKind{transportWS, transportObfs} {
+		t.Run(string(transport), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				server := newCountingServer(t)
+				var p prewarmPool
+				cfg := prewarmParams(true)
+				cfg.transport = transport
+				startPool(t, &p, cfg)
+				tunnel(t, &p, cfg)
+				// A ten-second ticker can be early or late relative to the previous dial.
+				for _, gap := range []time.Duration{9800 * time.Millisecond, 10200 * time.Millisecond, 9999 * time.Millisecond, 10001 * time.Millisecond} {
+					time.Sleep(gap - prewarmRTT)
+					if _, used := tunnel(t, &p, cfg); used {
+						t.Fatal("poll consumed a speculative connection")
+					}
+				}
+				time.Sleep(prewarmAgeMax)
+				synctest.Wait()
+				if got := server.count(); got != 5 {
+					t.Fatalf("five checks cost %d connections", got)
+				}
+				tunnel(t, &p, cfg)
+				tunnel(t, &p, cfg)
+				spareOf(t, &p)
+				if _, used := tunnel(t, &p, cfg); !used {
+					t.Fatal("ordinary burst missed the spare")
+				}
+				spareOf(t, &p) // let the replacement dial finish before leaving the clock
+			})
+		})
+	}
+}
+
 func TestRepeatedUDPHandoffUsesOneSpareOnlyWithLiveTraffic(t *testing.T) {
 	for _, scenario := range []string{"active", "quiet", "irregular", "different node", "closed", "disabled", "unused"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -276,7 +310,7 @@ func TestASpareSavesTheDial(t *testing.T) {
 		startPool(t, &p, cfg)
 
 		tunnel(t, &p, cfg)
-		tunnel(t, &p, cfg) // the second within 30 s orders a spare
+		tunnel(t, &p, cfg) // the second in a burst orders a spare
 		spare := spareOf(t, &p)
 		if server.count() != 3 {
 			t.Fatalf("%d dials, want two tunnels and one spare", server.count())
@@ -592,7 +626,7 @@ func TestASpareThatCrossedASleepIsNotTaken(t *testing.T) {
 		sleep   time.Duration
 		ordered int // spares ordered by the tunnel after the sleep
 	}{
-		{"past the age of a spare", prewarmAgeMax + time.Second, 1},
+		{"past the age of a short-lived spare", prewarmAgeMin + time.Second, 1},
 		{"past the activity window", prewarmActivity + time.Second, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -606,6 +640,11 @@ func TestASpareThatCrossedASleepIsNotTaken(t *testing.T) {
 				tunnel(t, &p, cfg)
 				tunnel(t, &p, cfg)
 				spare := spareOf(t, &p)
+				// Use the shortest possible lifetime. Only wall time
+				// advances, so the expiry timer cannot fire here.
+				p.mu.Lock()
+				spare.maxAge = prewarmAgeMin
+				p.mu.Unlock()
 				slept.Store(int64(tc.sleep))
 
 				before := server.count()

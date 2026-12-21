@@ -21,8 +21,8 @@ import (
 // use is an empty connection on the wire, so the rules keep them rare and
 // bound their lifetime:
 //   - a new tunnel can order a spare when it comes within
-//     prewarmActivity of the one before it, capped at prewarmAgeMax for
-//     WSS so periodic polls outside the spare lifetime skip the upgrade;
+//     prewarmActivity of the one before it. At the midpoint of the age
+//     range half of the spares would expire before a similar next gap;
 //   - a regular replacement of an active UDP association can order the same
 //     single spare just ahead of the next replacement (observeUDP);
 //   - a spare that reaches its age is closed and not replaced; the age is
@@ -31,9 +31,9 @@ import (
 //   - a spare is taken only by a tunnel to the same transport, address and
 //     WebSocket frame shape it was dialed for (spareKey).
 const (
-	prewarmActivity = 30 * time.Second
 	prewarmAgeMin   = 6 * time.Second
 	prewarmAgeMax   = 10 * time.Second
+	prewarmActivity = (prewarmAgeMin + prewarmAgeMax) / 2
 )
 
 type prewarmPool struct {
@@ -121,11 +121,7 @@ func (p *prewarmPool) take(cfg clientParams) (conn net.Conn, spare bool, err err
 		return conn, false, err
 	}
 	now := p.stamp()
-	window := prewarmActivity
-	if cfg.usesWS() {
-		window = prewarmAgeMax
-	}
-	busy := !p.lastAt.mono.IsZero() && p.lastAt.since(now) < window
+	busy := !p.lastAt.mono.IsZero() && p.lastAt.since(now) < prewarmActivity
 	key := spareKey(cfg)
 	p.lastKey, p.lastAt = key, now
 	s := p.spare
