@@ -254,7 +254,7 @@ behaviour: `Config.DenyPrivateDest` is false unless the application sets it.
 | `OBFS_MEMBER_KEY` | String | *Empty* | The account's `tunnel_key` from `users.json`, in standard base64 and exactly 32 bytes after decoding. Set `OBFS_MEMBER_ID` and the separate deployment PSK as well. A rejected member key fails the encrypted handshake before password negotiation. |
 | `ROUTE_DOMAINS` | String | *Empty* | Comma-separated allow-list for SOCKS5 CONNECT requests that carry a domain name. A nonmatching domain gets SOCKS5 reply `0x02`. IP-literal CONNECT requests and UDP are unaffected. A pattern such as `*.example.test` matches the base domain and its subdomains. |
 | `TIMEZONE_CHECK` | Boolean | `false` | CLI-only opt-in check at startup. It sends a public literal server IP to ipapi.co for a timezone lookup. The command `s5client timezone` requests the check separately. The Go SDK has no timezone lookup. |
-| `DIAL_TIMEOUT` | Duration | `10s` | Budget for the client to reach its upstream, including DNS and TCP, plus TLS and HTTP upgrade for WSS. The smaller positive value of this and `HANDSHAKE_TIMEOUT` bounds that dial. |
+| `DIAL_TIMEOUT` | Duration | `10s` | Budget for the client to reach its upstream, including DNS and TCP, plus TLS and HTTP upgrade for WSS. The smaller positive value of this and `HANDSHAKE_TIMEOUT` bounds that dial. With `INGRESS_FALLBACKS`, the initial dial is also capped at half a positive `HANDSHAKE_TIMEOUT`. |
 | `HANDSHAKE_TIMEOUT` | Duration | `15s` | Separate budgets of this duration cover the local SOCKS5 handshake and remote tunnel setup (transport dial including WSS, greeting, authentication and CONNECT reply). Each deadline is cleared when its phase finishes. A non-positive value still gives the local handshake a 15s limit; established idle tunnels are unaffected. |
 | `OPTIMISTIC_CONNECT` | Boolean | `false` | By default the client waits for the server's SOCKS5 reply to `CONNECT` and `UDP ASSOCIATE`, preserving the server's refusal code (such as `0x05` or `0x02`). Set `true` to answer `CONNECT` with success after checking `ROUTE_DOMAINS`, before dialling the tunnel, and send the application's bytes behind the request without waiting for the reply. The server keeps them until the destination is connected. This saves one round trip per new stream; server-first protocols such as SSH and SMTP still work, and the first packet on the wire is unchanged. For `UDP ASSOCIATE`, `true` returns the local UDP port immediately and sends early datagrams behind the request (up to 32 datagrams and 64 KiB are held until the request is out, and for the `0x83` retry after a refused `0x84`). Once success has been sent, a refusal or setup failure closes the application's SOCKS5 connection instead of returning a reply code. The client log still records `closed_by=server` and `reply` for a TCP refusal, or the phase for a failed setup. `HANDSHAKE_TIMEOUT` still bounds setup. No server change is required. |
 | `PREWARM` | Boolean | `true` | Keeps at most one spare transport to the server (TCP for obfs; TCP, TLS and the WebSocket upgrade for WSS, waiting for the `101` even on a node that takes early frames) while the client is busy, so a new tunnel skips those round trips. A spare is ordered only by a new tunnel that comes within 30 s of the previous one, so a lone tunnel after a quiet spell or a once-a-minute poll orders nothing. A spare is closed unused at an age drawn from 6-10 s, by whichever of the monotonic and the wall clock says more (a laptop that slept), and is not replaced; it is taken only for the transport, address and WebSocket frame shape it was dialed for. `HANDSHAKE_TIMEOUT` counts from the moment a tunnel takes it. A tunnel whose spare turns out dead (the server closed it, the machine slept, the network changed) does not rest the transport, and is set up once more on a fresh dial only where the server is proven not to have got the request: the failure came before the request was written, the stream ended without an answer to the greeting, or the kernel (`TCP_INFO`, Linux only) says the server acknowledged nothing of the spare since it was taken; otherwise, and on every platform without `TCP_INFO`, the tunnel fails. On a repeat the request is written again, with `OPTIMISTIC_CONNECT` together with up to 64 KiB of what the application already sent and its end of stream, so the application notices nothing, and past 64 KiB its connection is reset instead; the early UDP datagrams of an association on a spare are held until the server answers, within the same 32 datagrams and 64 KiB, and follow the request to the fresh dial. A timeout on a spare counts against the transport as on a fresh dial. The server's `HANDSHAKE_TIMEOUT` must be above 10 s, the oldest a spare gets, or the server closes spares before they are used; the server warns about it at start. The client's minute summary reports `prewarm_used` (the server answered the greeting on a spare) and `prewarm_wasted`. A 2.4 server counts an unused spare in `s5core_obfs_idle_closes_total` and does not drain it; a 2.3 server counts it as `eof_before_frame`, and its drain ends at once on the same end of stream. Neither counts it against the source. `false` dials every tunnel as before. |
@@ -340,7 +340,36 @@ INGRESS_IPS=192.0.2.10,192.0.2.11
 
 For example, set `SERVER_ADDR=192.0.2.10:28479` and `INGRESS_FALLBACKS=192.0.2.11,192.0.2.12` when all three addresses lead to the same server. In full-tunnel mode each address needs a route through the physical uplink. The bundled Windows launcher installs these routes for IPv4 addresses.
 
-With failover enabled, a failed tunnel dial, greeting or authentication exchange can start a check of the selected transport. Concurrent failures on that transport share the check. A probe has 1.5 seconds to open a fresh session and complete the encrypted SOCKS greeting and any password check. It then closes without requesting a destination. Two failed probes on the active address start a search through the backups. The first one to pass becomes active for that transport. An explicit SOCKS credential refusal pauses automatic probes on both transports for ten minutes. Applications can still connect during that pause.
+With ordered IP failover, the TCP connection has up to 1.5 seconds to
+open. With the default timeouts the initial dial including TLS and HTTP
+upgrade still has up to 7.5 seconds. Shorter dial limits still apply.
+Each follow-up check gives TCP up to 500 ms within its 1.5 second
+authentication budget. A high-latency path can miss these limits. Single
+endpoints and the carousel keep their configured dial limits.
+
+After two failed checks of the active IP the client tests alternates in
+order. Only the request that initiated the check can take the authenticated
+alternate connection. Its request must still be unsent, and the original
+setup deadline still applies. Other callers share the route decision and
+open separate connections. A shared check can finish after the caller
+leaves. A canceled dial does not trigger a check.
+See the [full-tunnel observations](../benchmarks/dns-ingress-2026-12-21.md#full-tunnel-follow-up).
+
+Literal ingress IPs let the tunnel start without DNS. Applications that
+resolve locally still need a working resolver. Use SOCKS5 remote name
+resolution (for example, `curl --socks5-hostname`) when the exit should
+resolve the destination. An exit-side lookup failure does not rotate ingress.
+For applications using system DNS, see the optional loopback
+[s5dns and mosdns forwarders](../../examples/dns/README.md). The standalone
+`s5dns` command shares resolver health across queries and switches back
+after two successful probes. Neither forwarder is started by the client.
+
+A failed tunnel dial, greeting or authentication exchange can start a
+check of the selected transport. A probe verifies the SOCKS greeting and
+any password without requesting a destination. Unclaimed probes close.
+The first alternate to pass becomes active for that transport. An explicit
+SOCKS credential refusal pauses automatic probes on both transports for
+ten minutes. Applications can still connect during that pause.
 
 Existing TCP streams and UDP associations keep their original connection. A new request can retry once on a confirmed backup if its initial dial failed before sending the request. The client stays on a working backup until that address fails.
 
