@@ -29,6 +29,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -173,7 +174,7 @@ class Stand:
             os.close(own)
             os.close(target)
 
-    def start(self, binaries, native=True, echo=()):
+    def start(self, binaries, native=True, echo=(), game_profile=""):
         a = self.a
         self.spawn("echo", "B", [binaries["mtuprobe"], "echo", "-udp", hostport(a["b2"], PORT["echo"]),
                                  "-http", hostport(a["b2"], PORT["http"]), "-h3", hostport(a["b2"], PORT["h3"]),
@@ -188,6 +189,8 @@ class Stand:
             raise RuntimeError("server or echo did not start, see server.log / echo.log")
         cli = dict(CLIENT_LISTEN_ADDR=f"127.0.0.1:{PORT['client']}", SERVER_ADDR=hostport(a["b1"], PORT["obfs"]),
                    OBFS_PSK=PSK, TRANSPORT="obfs", UDP_NATIVE="true" if native else "false", LOG_LEVEL="info")
+        if game_profile:
+            cli["GAME_PROFILE"] = game_profile
         self.spawn("client", "A", [binaries["s5client"]], cli)
         if not self.wait_tcp("A", "127.0.0.1", PORT["client"]):
             raise RuntimeError("client did not start, see client.log")
@@ -245,18 +248,23 @@ def kernel_delta(a, b):
     return {k: b[k] - a.get(k, 0) for k in b if any(s in k for s in KERNEL_KEYS) and b[k] != a.get(k, 0)}
 
 
-def client_stats(log):
-    stats = []
+def client_stats(log, expected_profile=""):
+    stats, profile = [], ""
     try:
         for line in open(log):
             try:
                 rec = json.loads(line)
             except ValueError:
                 continue
+            if rec.get("event") == "process_start":
+                stats.clear()
+                profile = rec.get("game_profile", "")
             if rec.get("msg") == "UDP Tunnel closed":
                 stats.append({k: v for k, v in rec.items() if k not in ("time", "level", "msg")})
     except OSError:
         pass
+    if expected_profile and profile != expected_profile:
+        raise RuntimeError(f"client did not report requested game profile {expected_profile!r}")
     return stats
 
 
@@ -289,7 +297,7 @@ def run_udp_cell(args, bins, fam, mtu, ptb, sizes, n, name=None):
     st = Stand(fam, mtu, ptb, out=out).up()
     t0 = time.time()
     try:
-        st.start(bins)
+        st.start(bins, game_profile=args.game_profile)
         a = st.a
         k0 = {h: read_kernel(p) for h, p in st.pids().items() if p != "self"}
         sweep = os.path.join(out, "sweep.json")
@@ -301,11 +309,11 @@ def run_udp_cell(args, bins, fam, mtu, ptb, sizes, n, name=None):
         if r.returncode != 0:
             raise RuntimeError(f"sweep exited {r.returncode}: {r.stdout[-2000:]}")
         doc = json.load(open(sweep))
-        closed = client_stats(os.path.join(out, "client.log"))
+        closed = client_stats(os.path.join(out, "client.log"), args.game_profile)
         # Since M-2 the client finds the limit per association and reports it
         # in its closing line; a build before M-2 has the constant.
         wire = next((c["native_limit"] for c in reversed(closed) if "native_limit" in c), NATIVE_MAX + NATIVE_OVERHEAD)
-        doc["cell"] = dict(family=fam, mtu=mtu, ptb=ptb, delay_ms=DELAY_MS, sizes=sizes, n=n,
+        doc["cell"] = dict(family=fam, mtu=mtu, ptb=ptb, delay_ms=DELAY_MS, sizes=sizes, n=n, game_profile=args.game_profile,
                            native_limit=wire - NATIVE_OVERHEAD - SOCKS_HEAD[fam], native_wire=wire,
                            started=t0, seconds=round(time.time() - t0, 1))
         doc["client_closed"] = closed
@@ -314,6 +322,28 @@ def run_udp_cell(args, bins, fam, mtu, ptb, sizes, n, name=None):
         return doc
     finally:
         st.down()
+
+
+def delivery_complete(row):
+    return (row["sent"] > 0 and row["sent"] == row["up"] == row["asked"] == row["down"]
+            and not any(row.get(k) for k in ("send_errors", "up_bad", "down_bad")))
+
+
+def smoke_delivery(doc):
+    """Return full delivery and whether every miss is an accounted default drop."""
+    missing = [r for r in doc["results"] if not delivery_complete(r)]
+    if doc.get("warmup_failed") or not delivery_complete(doc["warmup"]):
+        return False, False
+    if not missing:
+        return True, True
+    if doc["cell"].get("game_profile") or len(missing) != 1:
+        return False, False
+    # The default listener can deliberately drop the first oversized packets.
+    r = missing[0]
+    drops = (doc["client_closed"] or [{}])[-1].get("dropped_oversize_sent", 0)
+    expected = (r["mode"] == "tunnel" and r["size"] > doc["cell"]["native_limit"] and 0 < drops <= 8
+                and delivery_complete(r | {"up": r["up"] + drops}))
+    return False, expected
 
 
 def cmd_smoke(args):
@@ -329,8 +359,10 @@ def cmd_smoke(args):
     for row in rows:
         print(*row)
     print("client:", doc["client_closed"])
-    ok = any(r[4] > 0 for r in rows if r[1] == "tunnel") and any(r[6] > 0 for r in rows if r[1] == "tunnel")
-    print("SMOKE", "OK" if ok else "FAILED: native not counted")
+    native = any(r[4] > 0 for r in rows if r[1] == "tunnel") and any(r[6] > 0 for r in rows if r[1] == "tunnel")
+    full, accounted = smoke_delivery(doc)
+    ok = native and accounted
+    print("SMOKE", "native_counted", native, "full_delivery", full, "required_checks", "passed" if ok else "failed")
     return 0 if ok else 1
 
 
@@ -339,21 +371,43 @@ def metric(m, direction, path):
                and f'direction="{direction}"' in k and f'path="{path}"' in k)
 
 
+def udp_sizes(spec, mtu):
+    if spec == "auto":
+        spec = "1100:1452:4" if mtu == 1280 else "1200:1452:4"
+    if ":" in spec:
+        lo, hi, step = map(int, spec.split(":"))
+        if not (11 <= lo <= hi <= 65535 and 0 < step <= 65535):
+            raise ValueError(f"invalid UDP size range {spec!r}")
+        return spec, (hi - lo) // step + 1
+    sizes = list(map(int, spec.split(",")))
+    if len(set(sizes)) != len(sizes) or min(sizes) < 11 or max(sizes) > 65535:
+        raise ValueError(f"invalid UDP sizes {spec!r}")
+    return spec, len(sizes)
+
+
 def cmd_udp(args):
     bins = binaries(args)
     budget = Budget(args.budget)
     cells = UDP_CELLS
     if args.cells:
         want = set(args.cells.split(","))
+        missing = want - {cell_name(*c) for c in cells}
+        if missing:
+            sys.exit(f"unknown UDP cells: {sorted(missing)}")
         cells = [c for c in cells if cell_name(*c) in want]
-    todo = [c for c in cells if not os.path.exists(os.path.join(args.out, cell_name(*c) + ".json"))]
+    todo = []
+    for c in cells:
+        path = os.path.join(args.out, cell_name(*c) + ".json")
+        if not os.path.exists(path):
+            todo.append(c)
+            continue
+        with open(path) as f:
+            old = json.load(f)["cell"]
+        if (old["sizes"], old["n"], old.get("game_profile", "")) != (udp_sizes(args.sizes, c[1])[0], args.n, args.game_profile):
+            sys.exit(f"{path} has different sizes, count or profile. Choose another --out directory.")
     for c in todo:
-        sizes = args.sizes
-        if sizes == "auto":
-            # At 1280 the band of native is below 1200: IPv4 1184-1215, IPv6 1152-1183.
-            sizes = "1100:1452:4" if c[1] == 1280 else "1200:1452:4"
-        lo, hi, step = map(int, sizes.split(":"))
-        need = ((hi - lo) // step + 1) * 2 * (args.n * 0.0005 + 0.36) + 8
+        sizes, count = udp_sizes(args.sizes, c[1])
+        need = count * 2 * (args.n * 0.0005 + 0.36) + 8
         if not budget.fits(need):
             print(f"budget: {len(todo) - todo.index(c)} cells left, run again to resume")
             return 0
@@ -537,6 +591,7 @@ def udp_summary(doc):
     closed = doc.get("client_closed") or [{}]
     return dict(
         family=c["family"], mtu=c["mtu"], ptb=c["ptb"], native_limit=limit, sizes=c["sizes"], n=c["n"],
+        game_profile=c.get("game_profile", ""), warmup_failed=doc.get("warmup_failed", False),
         warmup_ms=doc.get("warmup_ms"), association_closed_at=doc.get("association_closed_at_size"),
         direct_ceiling_up=ceiling("d_up"), direct_ceiling_down=ceiling("d_down"),
         native_ceiling_up=ceiling("t_up"), native_ceiling_down=ceiling("t_down"),
@@ -657,20 +712,19 @@ def cmd_summary(args):
 
 
 def cmd_build(args):
+    args.bin = os.path.abspath(args.bin)
     os.makedirs(args.bin, exist_ok=True)
-    src = os.path.join(args.bin, "src")
-    sh("rm", "-rf", src)
-    os.makedirs(src)
-    rev = sh("git", "-C", ROOT, "rev-parse", "--short", args.ref).stdout.strip()
-    archive = subprocess.Popen(["git", "-C", ROOT, "archive", args.ref], stdout=subprocess.PIPE)
-    subprocess.run(["tar", "-x", "-C", src], stdin=archive.stdout, check=True)
-    archive.wait()
+    rev = sh("git", "-C", ROOT, "rev-parse", "--verify", "--end-of-options", args.ref + "^{commit}").stdout.strip()
     env = dict(os.environ, CGO_ENABLED="0")
-    for cmd in ("s5core", "s5client"):
-        subprocess.run(["go", "build", "-trimpath", "-o", os.path.join(args.bin, cmd), f"./cmd/{cmd}"],
-                       cwd=src, env=env, check=True)
+    with tempfile.TemporaryDirectory(dir=args.bin, prefix="mtu-") as src:
+        with subprocess.Popen(["git", "-C", ROOT, "archive", rev], stdout=subprocess.PIPE) as archive:
+            subprocess.run(["tar", "-x", "-C", src], stdin=archive.stdout, check=True)
+        if archive.returncode:
+            raise RuntimeError(f"git archive failed for {rev}")
+        for cmd in ("s5core", "s5client"):
+            subprocess.run(["go", "build", "-trimpath", "-o", os.path.join(args.bin, cmd), f"./cmd/{cmd}"],
+                           cwd=src, env=env, check=True)
     subprocess.run(["go", "build", "-o", os.path.join(args.bin, "mtuprobe"), "./mtuprobe"], cwd=HERE, env=env, check=True)
-    sh("rm", "-rf", src)
     print(f"built {rev} into {args.bin}")
     return 0
 
@@ -686,9 +740,11 @@ def main():
         s.add_argument("--bin", default=BIN)
         s.add_argument("--out", required=True)
         s.add_argument("--budget", type=float, default=280)
+        if name in ("smoke", "udp"):
+            s.add_argument("--game-profile", choices=("low-latency", "stable-route"), default="")
         if name == "udp":
             s.add_argument("--cells", default="")
-            s.add_argument("--sizes", default="auto")
+            s.add_argument("--sizes", default="auto", help="auto, first:last:step, or a list such as 1001,1300,1364,1400")
             s.add_argument("--n", type=int, default=200)
         if name == "quic":
             s.add_argument("--down", type=int, default=8 << 20)

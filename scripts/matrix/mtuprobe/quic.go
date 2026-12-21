@@ -10,10 +10,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"sort"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -129,8 +129,12 @@ func runQUIC(args []string) {
 	pmtud := fs.Bool("pmtud", true, "path MTU discovery of QUIC; false keeps -initial for the whole connection")
 	out := fs.String("out", "", "JSON output")
 	must(fs.Parse(args))
+	if *up < 0 || *down < 0 || *timeout <= 0 || *initial > 65535 {
+		fmt.Fprintln(os.Stderr, "invalid transfer size, timeout or initial packet size")
+		os.Exit(2)
+	}
 
-	ta, err := net.ResolveUDPAddr("udp", *target)
+	ta, err := probeTarget(*target)
 	must(err)
 	res := quicOut{Mode: "direct", Target: *target}
 	originBefore := len(fetchMTU(*mgmt))
@@ -139,7 +143,7 @@ func runQUIC(args []string) {
 	dialTo := ta
 	var qc *net.UDPConn
 	if *socks == "" {
-		qc, err = net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP(*bind)})
+		qc, err = directSocket(*bind)
 		must(err)
 	} else {
 		res.Mode = "tunnel"
@@ -151,10 +155,13 @@ func runQUIC(args []string) {
 		res.WarmupMs = warmNative(assoc, *echo, *metrics)
 		fwd, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 		must(err)
+		defer func() { must(fwd.Close()) }()
 		_ = fwd.SetReadBuffer(8 << 20)
 		_ = fwd.SetWriteBuffer(8 << 20)
 		fw = &forwarded{start: time.Now()}
-		var client atomic.Pointer[net.UDPAddr]
+		qc, err = net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		must(err)
+		client := qc.LocalAddr().(*net.UDPAddr)
 		go func() {
 			b := make([]byte, 65535)
 			w := make([]byte, 0, 65600)
@@ -163,7 +170,9 @@ func runQUIC(args []string) {
 				if err != nil {
 					return
 				}
-				client.Store(a)
+				if a.Port != client.Port || !a.IP.Equal(client.IP) {
+					continue
+				}
 				fw.add(true, n)
 				_ = assoc.send(w, head, b[:n])
 			}
@@ -171,23 +180,21 @@ func runQUIC(args []string) {
 		go func() {
 			b := make([]byte, 65535)
 			for {
-				d, err := assoc.recv(b)
+				d, err := assoc.recv(b, head)
 				if err != nil {
 					return
 				}
-				if a := client.Load(); a != nil {
-					fw.add(false, len(d))
-					_, _ = fwd.WriteToUDP(d, a)
-				}
+				fw.add(false, len(d))
+				_, _ = fwd.WriteToUDP(d, client)
 			}
 		}()
 		dialTo = fwd.LocalAddr().(*net.UDPAddr)
-		qc, err = net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-		must(err)
 	}
 	// A real *net.UDPConn under quic.Transport: quic-go sets DF and searches
 	// the path MTU only on such a socket.
 	tr := &quic.Transport{Conn: qc}
+	defer func() { must(qc.Close()) }()
+	defer func() { must(tr.Close()) }()
 	h3 := &http3.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS13},
 		QUICConfig: &quic.Config{MaxIdleTimeout: 30 * time.Second, InitialPacketSize: uint16(*initial),
@@ -196,8 +203,8 @@ func runQUIC(args []string) {
 			return tr.DialEarly(ctx, dialTo, tlsCfg, cfg)
 		},
 	}
-	defer h3.Close()
-	client := &http.Client{Transport: h3, Timeout: *timeout}
+	defer func() { must(h3.Close()) }()
+	client := &http.Client{Transport: h3, Timeout: *timeout, CheckRedirect: noRedirect}
 	base := "https://" + *target
 
 	run := func(name string, do func() (int64, error)) {
@@ -226,22 +233,32 @@ func runQUIC(args []string) {
 		res.Phases = append(res.Phases, p)
 	}
 	download := func() (int64, error) {
-		resp, err := client.Get(base + "/bytes?n=" + strconv.FormatInt(*down, 10))
+		body, err := probeBody(client, base+"/bytes?n="+strconv.FormatInt(*down, 10), nil)
 		if err != nil {
 			return 0, err
 		}
-		defer resp.Body.Close()
-		return io.Copy(io.Discard, resp.Body)
+		defer body.Close()
+		n, err := io.Copy(io.Discard, body)
+		if err == nil && n != *down {
+			err = fmt.Errorf("origin sent %d of %d bytes", n, *down)
+		}
+		return n, err
 	}
 	run("download", download)
 	run("upload", func() (int64, error) {
-		resp, err := client.Post(base+"/sink", "application/octet-stream", io.LimitReader(zeros{}, *up))
+		body, err := probeBody(client, base+"/sink", io.LimitReader(zeros{}, *up))
 		if err != nil {
 			return 0, err
 		}
-		defer resp.Body.Close()
-		b, _ := io.ReadAll(resp.Body)
-		n, _ := strconv.ParseInt(string(bytes.TrimSpace(b)), 10, 64)
+		defer body.Close()
+		b, err := io.ReadAll(io.LimitReader(body, 65))
+		if err != nil {
+			return 0, err
+		}
+		n, err := strconv.ParseInt(string(bytes.TrimSpace(b)), 10, 64)
+		if err != nil || len(b) > 64 || n < 0 {
+			return 0, fmt.Errorf("invalid upload acknowledgement")
+		}
 		if n != *up {
 			return n, fmt.Errorf("origin took %d of %d bytes", n, *up)
 		}
@@ -267,7 +284,10 @@ func (zeros) Read(b []byte) (int, error) {
 // warmNative sends small datagrams to the echo until the server counts
 // native both ways, and reports how long it took (-1 if it never did).
 func warmNative(assoc *socksUDP, echo, metrics string) int64 {
-	ea, err := net.ResolveUDPAddr("udp", echo)
+	if echo == "" || metrics == "" {
+		return -1
+	}
+	ea, err := probeTarget(echo)
 	must(err)
 	head := socksHeader(ea)
 	start := time.Now()
@@ -276,22 +296,14 @@ func warmNative(assoc *socksUDP, echo, metrics string) int64 {
 	w := make([]byte, 0, 128)
 	for i := 0; time.Since(start) < 15*time.Second; i++ {
 		putHeader(ask, kindAsk, 7, 64, uint32(i))
-		_ = assoc.send(w, head, ask)
+		if err := assoc.send(w, head, ask); err != nil {
+			return -1
+		}
 		time.Sleep(20 * time.Millisecond)
 		if i%5 == 4 {
 			d := metricDelta(m0, scrape(metrics))
 			if metric(d, "s5core_native_udp_datagrams_total", `direction="from_client"`, `path="native"`) > 0 &&
 				metric(d, "s5core_native_udp_datagrams_total", `direction="to_client"`, `path="native"`) > 0 {
-				// Late answers of the warmup must not reach QUIC.
-				time.Sleep(300 * time.Millisecond)
-				b := make([]byte, 65535)
-				_ = assoc.udp.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
-				for {
-					if _, _, err := assoc.udp.ReadFromUDP(b); err != nil {
-						break
-					}
-				}
-				_ = assoc.udp.SetReadDeadline(time.Time{})
 				return time.Since(start).Milliseconds()
 			}
 		}
@@ -303,12 +315,10 @@ func fetchMTU(base string) []mtuEvent {
 	if base == "" {
 		return nil
 	}
-	resp, err := httpc.Get(base + "/mtu")
-	if err != nil {
-		return nil
-	}
-	defer resp.Body.Close()
+	body, err := probeBody(httpc, base+"/mtu", nil)
+	must(err)
+	defer body.Close()
 	var out []mtuEvent
-	_ = json.NewDecoder(resp.Body).Decode(&out)
+	must(json.NewDecoder(body).Decode(&out))
 	return out
 }

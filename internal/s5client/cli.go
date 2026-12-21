@@ -14,7 +14,12 @@ import (
 
 // Main runs the standalone command and returns its exit code.
 func Main(checkTimezone func(string)) int {
-	defer diagnostics.Start()()
+	stopProfiles, err := diagnostics.Start()
+	if err != nil {
+		slog.Error("Failed to start profiling", "error", err)
+		return 1
+	}
+	defer stopProfiles()
 	if _, err := logging.Setup(os.Stdout); err != nil {
 		slog.Warn("Invalid LOG_LEVEL, falling back to info", "error", err)
 	}
