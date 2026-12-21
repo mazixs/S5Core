@@ -405,6 +405,7 @@ func (s *Server) relayConnect(ctx context.Context, conn conn, req *Request, targ
 	// timeout replaces the handshake budget.
 	sess.Enter(session.Relay)
 	targetBudget := &relayTarget{Conn: target, session: sess}
+	defer targetBudget.stopGuard()
 	target = targetBudget
 
 	// The wait for the destination's first byte starts once the client has its
@@ -421,8 +422,9 @@ func (s *Server) relayConnect(ctx context.Context, conn conn, req *Request, targ
 	// difference is exactly what is worth counting.
 	var targetWriteOnce sync.Once
 	closeTargetWrite := func() {
+		// Revocation can add an earlier deadline after the client sent FIN.
+		targetBudget.boundRemainingRead()
 		targetWriteOnce.Do(func() {
-			targetBudget.boundRemainingRead()
 			relay.HalfClose(target, s.halfCloseObserver())
 		})
 	}
@@ -571,9 +573,6 @@ func (s *Server) connectHalves(conn conn, req *Request, target net.Conn, targetS
 		return func(st SessionStatus) bool {
 			if sess.Exhaust(st.AccountState()) && sess.InGrace() {
 				closeTargetWrite()
-				if end, ok := sess.GraceDeadline(); ok {
-					_ = target.SetReadDeadline(end)
-				}
 			}
 			return toClient && sess.InGrace()
 		}
