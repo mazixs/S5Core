@@ -369,4 +369,54 @@ func TestAnErrorOfWrittenStopsTheTunnelWriter(t *testing.T) {
 	if buf.String() != "ababc" {
 		t.Fatalf("written %q", buf.String())
 	}
+	if tw.Submit([]byte("late"), nil, 4) {
+		t.Fatal("accepted a frame after the writer failed")
+	}
+}
+
+func TestStoppedTunnelWriterDiscardsPendingWork(t *testing.T) {
+	var buf bytes.Buffer
+	tw := NewTunnelWriter(&buf, func() []byte { return []byte("control") }, nil)
+	tw.Submit([]byte("data"), nil, 4)
+	tw.Control()
+	tw.Stop()
+	if err := tw.Run(); err != nil {
+		t.Fatal(err)
+	}
+	if buf.Len() != 0 || tw.Submit([]byte("late"), nil, 4) || tw.QueueState().Bytes != 0 {
+		t.Fatalf("writer after Stop wrote %q, queue %+v", buf.String(), tw.QueueState())
+	}
+}
+
+type shortFrameWriter struct{}
+
+func (shortFrameWriter) Write(p []byte) (int, error) { return len(p) - 1, nil }
+
+func TestTunnelWriterRejectsInvalidFrames(t *testing.T) {
+	tw := NewTunnelWriter(shortFrameWriter{}, nil, nil)
+	if tw.Submit([]byte{0, 0}, make([]byte, 65536), 65536) || tw.QueueState().Bytes != 0 {
+		t.Fatal("reserved a frame beyond the length prefix limit")
+	}
+	tw.Submit([]byte("frame"), nil, 5)
+	if err := tw.Run(); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("partial frame written without stopping the stream: %v", err)
+	}
+}
+
+func TestTunnelWriterAgeLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var buf bytes.Buffer
+		tw := NewTunnelWriter(&buf, nil, nil)
+		tw.LimitAge(80 * time.Millisecond)
+		tw.LimitAge(time.Second)
+		tw.Submit([]byte("stale"), nil, 5)
+		time.Sleep(81 * time.Millisecond)
+		done := make(chan error, 1)
+		go func() { done <- tw.Run() }()
+		synctest.Wait()
+		tw.Stop()
+		if err := <-done; err != nil || tw.Dropped() != 1 || buf.Len() != 0 {
+			t.Fatalf("stale frame written %q, drops %d, err %v", buf.String(), tw.Dropped(), err)
+		}
+	})
 }
