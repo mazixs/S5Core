@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	dns "golang.org/x/net/dns/dnsmessage"
@@ -67,6 +68,35 @@ func quad9(socks string) (*upstream, error) {
 		return nil, errors.New("SOCKS dialer does not support cancellation")
 	}
 	return newUpstream(quad9URL, quad9Addr, dialer)
+}
+
+// Use a second local proxy only after a transport failure. A successful
+// SOCKS greeting can precede a broken TLS path, so switch on the complete
+// DoH exchange. Both routes authenticate the same Quad9 endpoint.
+func alternateRelay(a, b exchange) exchange {
+	var preferB atomic.Bool
+	return func(ctx context.Context, wire []byte, q dns.Question) ([]byte, error) {
+		first, second := a, b
+		reversed := preferB.Load()
+		if reversed {
+			first, second = b, a
+		}
+		budget := 2500 * time.Millisecond
+		if end, ok := ctx.Deadline(); ok {
+			budget = min(budget, time.Until(end)/2)
+		}
+		attempt, cancel := context.WithTimeout(ctx, budget)
+		reply, err := first(attempt, wire, q)
+		cancel()
+		if err == nil || errors.Is(err, errServfail) || ctx.Err() != nil {
+			return reply, err
+		}
+		reply, err = second(ctx, wire, q)
+		if err == nil {
+			preferB.CompareAndSwap(reversed, !reversed)
+		}
+		return reply, err
+	}
 }
 
 func (u *upstream) exchange(ctx context.Context, wire []byte, question dns.Question) ([]byte, error) {

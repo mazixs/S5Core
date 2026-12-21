@@ -207,6 +207,41 @@ func TestCoalesceWithoutSharingIDs(t *testing.T) {
 	})
 }
 
+func TestAlternateRelay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var slow, fast int
+		stalled := func(ctx context.Context, _ []byte, _ dns.Question) ([]byte, error) {
+			slow++
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		healthy := func(_ context.Context, _ []byte, q dns.Question) ([]byte, error) {
+			fast++
+			return response(q, dns.RCodeSuccess, 60)
+		}
+		r := resolver{timeout: 5 * time.Second, primary: stalled, backup: alternateRelay(stalled, healthy)}
+		start := time.Now()
+		for _, name := range []string{"one.example", "two.example"} {
+			decoded(t, r.answer(t.Context(), query(t, name, 42), true), dns.RCodeSuccess)
+		}
+		if slow != 2 || fast != 2 || time.Since(start) != 3250*time.Millisecond {
+			t.Fatalf("calls %d/%d, elapsed %s", slow, fast, time.Since(start))
+		}
+		unavailable := func(context.Context, []byte, dns.Question) ([]byte, error) { return nil, errServfail }
+		if _, err := alternateRelay(unavailable, healthy)(t.Context(), nil, dns.Question{}); !errors.Is(err, errServfail) || fast != 2 {
+			t.Fatal("retried the same resolver for a valid SERVFAIL")
+		}
+	})
+	for _, extra := range []string{"", "localhost:1080", "127.0.0.1:5354", "[::ffff:127.0.0.1]:1080", "127.0.0.1:1081,127.0.0.1:1082"} {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		err := run(ctx, "127.0.0.1:5354", "https://resolver.example/dns-query", "192.0.2.1:443", "127.0.0.1:1080,"+extra, "", 4*time.Second)
+		if err == nil || errors.Is(err, context.Canceled) {
+			t.Fatalf("invalid alternate %q accepted", extra)
+		}
+	}
+}
+
 func TestBackupPolicy(t *testing.T) {
 	var code dns.RCode
 	calls := 0

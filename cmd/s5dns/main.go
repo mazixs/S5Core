@@ -30,7 +30,7 @@ func main() {
 	listen := flag.String("listen", "127.0.0.1:5354", "loopback DNS IP:port (UDP and TCP)")
 	primaryURL := flag.String("primary", "", "primary DoH URL (required)")
 	primaryAddr := flag.String("primary-addr", "", "fixed primary IP:port (required)")
-	socks := flag.String("socks", "127.0.0.1:1080", "local S5Core SOCKS5 IP:port")
+	socks := flag.String("socks", "127.0.0.1:1080", "one or two comma-separated loopback S5Core SOCKS5 endpoints")
 	private := flag.String("private-zones", "", "additional comma-separated suffixes to refuse")
 	// Allow a cold S5Core ingress switch (default handshake budget 15s)
 	// after the primary resolver has used its own 1.5s.
@@ -55,8 +55,15 @@ func sameSocket(a, b string) bool {
 	return err == nil && other == nil && x.Addr().Unmap() == y.Addr().Unmap() && x.Port() == y.Port()
 }
 
+func validRelay(socks, listen, addr string) bool {
+	return loopback(socks) && !sameSocket(listen, socks) && !sameSocket(socks, addr)
+}
+
 func run(ctx context.Context, listen, endpoint, addr, socks, private string, timeout time.Duration) error {
-	if !loopback(listen) || sameSocket(listen, socks) || sameSocket(listen, addr) || sameSocket(socks, addr) {
+	first, second, pair := strings.Cut(socks, ",")
+	first, second = strings.TrimSpace(first), strings.TrimSpace(second)
+	if !loopback(listen) || !validRelay(first, listen, addr) || sameSocket(listen, addr) ||
+		(pair && (!validRelay(second, listen, addr) || sameSocket(first, second))) {
 		return errors.New("use distinct listener, SOCKS and upstream sockets and listen only on loopback")
 	}
 	if sameSocket(addr, quad9Addr) {
@@ -70,12 +77,21 @@ func run(ctx context.Context, listen, endpoint, addr, socks, private string, tim
 		return fmt.Errorf("primary: %w", err)
 	}
 	defer primary.transport.CloseIdleConnections()
-	backup, err := quad9(socks)
+	backup, err := quad9(first)
 	if err != nil {
 		return err
 	}
 	defer backup.transport.CloseIdleConnections()
-	r := &resolver{primary: primary.exchange, backup: backup.exchange, timeout: timeout}
+	fallback := backup.exchange
+	if pair {
+		alt, err := quad9(second)
+		if err != nil {
+			return err
+		}
+		defer alt.transport.CloseIdleConnections()
+		fallback = alternateRelay(fallback, alt.exchange)
+	}
+	r := &resolver{primary: primary.exchange, backup: fallback, timeout: timeout}
 	r.private = strings.Fields("localhost local localdomain lan internal home arpa onion")
 	if private != "" {
 		for _, suffix := range strings.Split(private, ",") {

@@ -33,6 +33,12 @@ lookups. Keep the S5Core SOCKS port out of recursive interception.
   Valid NXDOMAIN, NODATA and REFUSED responses are final.
 - The backup is Quad9 Secure at `9.9.9.9:443` over the SOCKS connection,
   with TLS verified for `dns.quad9.net`. There is no direct backup.
+  If two independent S5Core nodes are already running, pass their
+  loopback listeners in order with `-socks 127.0.0.1:1080,127.0.0.1:1081`.
+  Only a failed exchange through the first node uses the second. The first
+  attempt gets at most 2.5 seconds and half the remaining lookup budget.
+  The next fallback starts on the last working route. Both reach the same
+  resolver, so an actual DNS SERVFAIL from Quad9 ends the lookup.
   A failed backup transport returns SERVFAIL and pauses retries for one
   second. No system resolver is used to bootstrap either connection.
 - During an outage, check `example.org` A on the primary every five
