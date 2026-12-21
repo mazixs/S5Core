@@ -554,8 +554,7 @@ func (m *udpMeter) flush() {
 // session records why.
 func (s *Server) endOfAssociation(req *Request, st SessionStatus) error {
 	req.session.Exhaust(st.AccountState())
-	s.config.Logger.Debug("socks: udp association ended by its account",
-		"username", extractUsername(req), "status", st)
+	s.config.Logger.Debug("socks: udp association ended by its account", "status", st)
 	return ErrSessionNotAllowed
 }
 
