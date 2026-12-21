@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -25,6 +26,7 @@ import (
 // dial would reach a real listener on this host and fail the counters.
 type hopAudit struct {
 	next    string
+	named   bool
 	seen    atomic.Int32
 	refused atomic.Bool
 	wrong   atomic.Bool
@@ -32,6 +34,13 @@ type hopAudit struct {
 
 func (a *hopAudit) dial(ctx context.Context, network, addr string) (net.Conn, error) {
 	a.seen.Add(1)
+	if a.named {
+		// A v6 localhost record in the system hosts file is valid for this
+		// name. The controlled TCP target itself listens on v4 only.
+		if ep, err := netip.ParseAddrPort(addr); err == nil && ep.Addr().IsLoopback() {
+			addr = netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), ep.Port()).String()
+		}
+	}
 	if addr != a.next {
 		a.wrong.Store(true)
 		return nil, errors.New("unexpected target")
@@ -50,6 +59,10 @@ func chainServer(t *testing.T, ws bool, audit *hopAudit) s5client.Config {
 	cfg.ListenIP, cfg.Port = "127.0.0.1", "0"
 	cfg.RequireAuth = false
 	cfg.Dial = audit.dial
+	cfg.AllowedDestFqdn = `127\.0\.0\.1`
+	if audit.named {
+		cfg.AllowedDestFqdn = "localhost"
+	}
 	cfg.Logger = slog.New(slog.DiscardHandler)
 	cfg.ObfsPSK = base64.RawStdEncoding.EncodeToString(secret[:])
 	kind := s5server.TransportObfs
@@ -99,8 +112,10 @@ func chainServer(t *testing.T, ws bool, audit *hopAudit) s5client.Config {
 
 func TestChainRefusesUnsafeRoutes(t *testing.T) {
 	entry, exit := s5client.DefaultConfig(), s5client.DefaultConfig()
-	entry.PSK, entry.ServerAddr = "12345678901234567890123456789012", "192.0.2.1:443"
-	exit.PSK, exit.ServerAddr = "abcdefghijklmnopabcdefghijklmnop", "192.0.2.2:443"
+	var keys [48]byte
+	rand.Read(keys[:])
+	entry.PSK, entry.ServerAddr = base64.RawStdEncoding.EncodeToString(keys[:24]), "192.0.2.1:443"
+	exit.PSK, exit.ServerAddr = base64.RawStdEncoding.EncodeToString(keys[24:]), "192.0.2.2:443"
 	exit.ListenAddr = "127.0.0.1:0"
 	for _, change := range []func(*s5client.Config){
 		func(x *s5client.Config) { x.PSK = entry.PSK },
@@ -118,7 +133,7 @@ func TestChainRefusesUnsafeRoutes(t *testing.T) {
 }
 
 func TestChainedSockets(t *testing.T) {
-	for _, n := range []int{2, 3} {
+	for _, n := range []int{2, 3, 4} {
 		t.Run(fmt.Sprintf("%d hops", n), func(t *testing.T) {
 			target, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 			if err != nil {
@@ -128,6 +143,12 @@ func TestChainedSockets(t *testing.T) {
 			route := make([]s5client.Config, n)
 			audit := make([]hopAudit, n)
 			next := target.Addr().String()
+			dest := next
+			named := n == 4
+			if named {
+				audit[n-1].named = true
+				dest = fmt.Sprintf("localhost:%d", target.Addr().(*net.TCPAddr).Port)
+			}
 			for i := n - 1; i >= 0; i-- {
 				audit[i].next = next
 				route[i] = chainServer(t, i%2 == 1, &audit[i])
@@ -156,7 +177,7 @@ func TestChainedSockets(t *testing.T) {
 			dial := func() (net.Conn, error) {
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 				defer cancel()
-				return p.(proxy.ContextDialer).DialContext(ctx, "tcp", target.Addr().String())
+				return p.(proxy.ContextDialer).DialContext(ctx, "tcp", dest)
 			}
 			roundTrip := func() {
 				t.Helper()
@@ -184,12 +205,16 @@ func TestChainedSockets(t *testing.T) {
 				}
 			}
 			roundTrip()
-			chainUDP(t, c.Addr())
-			if outside.Load() != 2 {
+			sockets := int32(1)
+			if !named {
+				chainUDP(t, c.Addr())
+				sockets++
+			}
+			if outside.Load() != sockets {
 				t.Fatalf("first hop sockets: %d", outside.Load())
 			}
 			for i := range audit {
-				want := int32(2)
+				want := sockets
 				if i == n-1 {
 					want = 1
 				}

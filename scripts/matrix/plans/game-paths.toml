@@ -38,6 +38,8 @@ only = ["=game/64hz-200b"]
 
 [[series]]
 name = "blackout"
+# Only 0x84 has a UDP path to interrupt. Keep the stream control in the other series.
+variants = ["native", "stable"]
 network = { rtt_ms = 50, udp_blackout_after_s = 10, udp_blackout_for_s = 12 }
 transports = ["obfs"]
 compare = []

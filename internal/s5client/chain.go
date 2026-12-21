@@ -91,7 +91,7 @@ func (cfg clientParams) dialNext(ctx context.Context, network, address string) (
 	// The outer dial context expires once this CONNECT succeeds. Keep the
 	// nested connection alive until its owner closes it, while still allowing
 	// cancellation to interrupt greeting, authentication and the CONNECT reply.
-	life, cancel := context.WithCancel(context.Background())
+	life, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	stop := context.AfterFunc(ctx, cancel)
 	cfg.sessionCtx, cfg.retryDialCtx = life, ctx
 	c, used, err := dialAttempt(cfg.attempt(), req)
@@ -113,8 +113,7 @@ func (cfg clientParams) dialNext(ctx context.Context, network, address string) (
 	}
 	if err != nil {
 		cancel()
-		_ = c.Close()
-		return nil, err
+		return nil, errors.Join(err, c.Close())
 	}
 	tuneStream(c, used.TunnelDeadTimeout)
 	noteFastOpen(c)
