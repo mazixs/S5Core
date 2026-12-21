@@ -48,6 +48,11 @@ var tcpFields = [...]struct {
 	{tcptune.CounterBytesSent, "bytes_sent", func(c *tcptune.Counters) uint64 { return c.BytesSent }},
 	{tcptune.CounterBytesRetrans, "bytes_retrans", func(c *tcptune.Counters) uint64 { return c.BytesRetrans }},
 	{tcptune.CounterTimeoutEpisodes, "timeout_episodes", func(c *tcptune.Counters) uint64 { return uint64(c.TimeoutEpisodes) }},
+	{tcptune.CounterBusyTime, "busy_us", func(c *tcptune.Counters) uint64 { return c.BusyMicros }},
+	{tcptune.CounterReceiveWindowLimited, "rwnd_limited_us", func(c *tcptune.Counters) uint64 { return c.ReceiveWindowLimitedMicros }},
+	{tcptune.CounterSendBufferLimited, "sndbuf_limited_us", func(c *tcptune.Counters) uint64 { return c.SendBufferLimitedMicros }},
+	{tcptune.CounterCongestionLimited, "cwnd_limited_us", func(c *tcptune.Counters) uint64 { return c.CongestionLimitedMicros }},
+	{tcptune.CounterApplicationLimited, "app_limited_us", func(c *tcptune.Counters) uint64 { return c.ApplicationLimitedMicros }},
 }
 
 func micros(d time.Duration) uint64 { return uint64(d / time.Microsecond) }

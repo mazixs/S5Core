@@ -410,13 +410,14 @@ class Plans(PlanFixture):
     def test_tcp_info_is_read_per_connection(self):
         out = ("0 0 127.0.0.1:41443 127.0.0.1:50000 \n"
                "\t cubic rto:252 backoff:2 rtt:50.1/3.2 bytes_sent:900 bytes_retrans:300 segs_out:40 data_segs_out:30"
-               " retrans:1/7 lost:1 dsack_dups:2 reordering:4\n"
+               " retrans:1/7 lost:1 dsack_dups:2 reordering:4 busy:7400ms rwnd_limited:7096ms(95.9%) sndbuf_limited:0ms\n"
                "0 0 127.0.0.1:50000 127.0.0.1:41443 \n"
-               "\t cubic rto:251 rtt:50.0/2.9 bytes_sent:500 segs_out:20 data_segs_out:10\n")
+               "\t cubic rto:251 rtt:50.0/2.9 bytes_sent:500 segs_out:20 data_segs_out:10 busy:20us\n")
         socks = cell.parse_ss(out)
         self.assertEqual(socks[("127.0.0.1:41443", "127.0.0.1:50000")],
                          {"rto": 252, "backoff": 2, "bytes_sent": 900, "bytes_retrans": 300, "segs_out": 40,
-                          "data_segs_out": 30, "retrans": 7, "lost": 1, "dsack_dups": 2, "reordering": 4})
+                          "data_segs_out": 30, "retrans": 7, "lost": 1, "dsack_dups": 2, "reordering": 4,
+                          "busy_ms": 7400, "rwnd_limited_ms": 7096, "sndbuf_limited_ms": 0})
         self.assertNotIn("retrans", socks[("127.0.0.1:50000", "127.0.0.1:41443")])
         t = cell.TCPStats(41443)
         t.poll = lambda: None
@@ -425,6 +426,10 @@ class Plans(PlanFixture):
         t.start()
         sides = t.stop()
         self.assertEqual(sides["server"]["retrans"], 7)
+        self.assertEqual(sides["server"]["main_busy_ms"], 7400)
+        self.assertEqual(sides["server"]["main_rwnd_limited_ms"], 7096)
+        self.assertEqual(sides["server"]["main_sndbuf_limited_ms"], 0)
+        self.assertNotIn("main_busy_ms", sides["client"])
         self.assertEqual(sides["client"]["data_segs_out"], 10)
         self.assertEqual(sides["client"]["retrans"], 0)
 

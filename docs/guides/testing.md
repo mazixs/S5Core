@@ -240,7 +240,14 @@ What the script does:
 - installs split default routes (`0.0.0.0/1` and `128.0.0.0/1`) so all other IPv4 traffic goes into the tunnel;
 - removes the ordinary default route during the session and restores it on `stop`.
 
-This keeps the obfuscation intact: `tun2socks` talks only to local `s5client`, and only `s5client` talks to the remote obfuscated port.
+At startup and on `status`, the helper checks which route Windows would
+select for each remote ingress, including backups and preexisting routes.
+`uplink` counts matches with the saved interface and gateway. `other`
+can indicate an intentional second VPN or an unexpected route. `unknown`
+means the check could not establish a path. A confirmed `own-tunnel`
+route points back into this same adapter and rolls back startup. A later
+status check only reports the problem. The counts describe local routing,
+not the reachability of the remote service.
 
 #### Latency in a full tunnel: `ping` does not measure it
 
@@ -259,5 +266,7 @@ What does measure the path:
   ([observability policy](../design/observability-policy.md));
 - `ping` to the server's own address, which the script pins outside the
   tunnel, gives the path to the server and nothing past it.
+
+For intermittent failures see [collecting a network incident](network-incidents.md).
 
 [Documentation index](../README.md) · [Project home](../../README.md)

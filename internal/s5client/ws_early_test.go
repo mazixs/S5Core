@@ -39,15 +39,15 @@ func earlyNode(t *testing.T, earlyData string) (clientParams, string) {
 	}
 	cfg := s5server.DefaultConfig()
 	cfg.ListenIP = "127.0.0.1"
-	cfg.Port = streamPort(t)
+	cfg.Port = "0"
 	cfg.RequireAuth = false
 	cfg.ObfsEnabled = true
-	cfg.ObfsPort = streamPort(t)
+	cfg.ObfsPort = "0"
 	cfg.ObfsPSK = testPSK32
 	cfg.ObfsMaxPadding = 64
 	cfg.ObfsMTU = 1400
 	cfg.WSEnabled = true
-	cfg.WSAddr = "127.0.0.1:" + streamPort(t)
+	cfg.WSAddr = "127.0.0.1:0"
 	cfg.WSCertFile = cert
 	cfg.WSKeyFile = key
 	cfg.WSPath = "/ws"
@@ -56,22 +56,7 @@ func earlyNode(t *testing.T, earlyData string) (clientParams, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- srv.Start(ctx) }()
-	t.Cleanup(func() { cancel(); srv.Stop(); <-done })
-	for i := 0; srv.WSAddr() == ""; i++ {
-		select {
-		case err := <-done:
-			done <- err
-			t.Fatalf("the server did not start: %v", err)
-		default:
-		}
-		if i == 300 {
-			t.Fatal("the WS listener did not start")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	startStreamServer(t, srv)
 
 	echo, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -90,7 +75,7 @@ func earlyNode(t *testing.T, earlyData string) (clientParams, string) {
 
 	cp := clientParams{PSK: testPSK32, MTU: 1400, MaxPadding: 64, Prologue: "printable", Format: "v1",
 		HandshakeTimeout: 5 * time.Second, DialTimeout: 5 * time.Second, Transport: "ws",
-		WSUrl: "wss://" + cfg.WSAddr + "/ws", WSMinFrame: 256, WSMaxFrame: 4096}
+		WSUrl: "wss://" + srv.WSAddr() + "/ws", WSMinFrame: 256, WSMaxFrame: 4096}
 	cp.rootCAs = x509.NewCertPool()
 	pemBytes, err := os.ReadFile(cert)
 	if err != nil || !cp.rootCAs.AppendCertsFromPEM(pemBytes) {

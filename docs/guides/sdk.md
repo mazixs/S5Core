@@ -136,7 +136,7 @@ as it accepts SOCKS5 connections without local authentication.
 
 ## Embed the server in a Go application
 
-The module requires Go 1.27.0 or newer, and its `go.mod` sets `toolchain go1.27.4`.
+The module requires Go 1.27.0 or newer, and its `go.mod` sets `toolchain go1.27.5`.
 That directive is not a strict compiler pin, so check the actual `go version`
 when reproducing measurements or verifying an SDK build.
 
@@ -365,6 +365,14 @@ the wire, so a listing that carried one would let anyone with
 `manage accounts`, which only `admin` has.
 
 ### Runtime controls and run IDs
+
+Use port `"0"` for a kernel-assigned TCP port. After launching `Start`,
+read `server.ListenerAddr(s5server.TransportPlain)` or use
+`TransportObfs` or `TransportWS` for the other listeners.
+`server.WSAddr()` returns the WebSocket address as well. A listener
+returns an empty address before binding and after shutdown. Bound your
+startup wait and also check the return value of `Start`. The first
+listener can bind before a later one reports a startup error.
 
 `UpdateWhitelist`, `UpdateTimeouts`, `UpdateHandshakeTimeout` and
 `UpdateSessionTimeouts` retain their latest values on the `Server`, including
