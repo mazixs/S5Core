@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"log/slog"
 	"sync"
@@ -15,6 +16,7 @@ const (
 	primaryBudget = 1500 * time.Millisecond
 	probeInterval = 5 * time.Second
 	cacheSize     = 512
+	maxTTL        = 1<<31 - 1
 )
 
 var errServfail = errors.New("resolver returned SERVFAIL")
@@ -96,12 +98,15 @@ func (r *resolver) lookup(ctx context.Context, wire []byte, question dns.Questio
 	return bytes.Clone(f.result)
 }
 
-// Only repack simple positive address answers. Pass DNSSEC, negative and
-// unfamiliar records through unchanged, including any compression pointers.
+// Only retain simple positive address answers.
 func cacheTTL(wire []byte) uint32 {
 	var m dns.Message
 	if len(wire) > 4096 || m.Unpack(wire) != nil || m.RCode != dns.RCodeSuccess ||
-		len(m.Answers) == 0 || len(m.Authorities) != 0 {
+		len(m.Questions) != 1 || len(m.Answers) == 0 || len(m.Authorities) != 0 {
+		return 0
+	}
+	q := m.Questions[0]
+	if q.Class != dns.ClassINET || (q.Type != dns.TypeA && q.Type != dns.TypeAAAA) {
 		return 0
 	}
 	for _, rr := range m.Additionals {
@@ -112,11 +117,11 @@ func cacheTTL(wire []byte) uint32 {
 	var address bool
 	ttl := uint32(3600)
 	for _, rr := range m.Answers {
-		if rr.Header.TTL > 1<<31-1 {
+		if rr.Header.TTL > maxTTL || rr.Header.Class != q.Class {
 			return 0
 		}
 		switch rr.Header.Type {
-		case dns.TypeA, dns.TypeAAAA:
+		case q.Type:
 			address = true
 		case dns.TypeCNAME:
 		default:
@@ -131,18 +136,65 @@ func cacheTTL(wire []byte) uint32 {
 }
 
 func (c cached) remaining(age uint32) []byte {
-	var m dns.Message
-	if err := m.Unpack(c.wire); err != nil {
-		return nil
-	}
-	for i := range m.Answers {
-		m.Answers[i].Header.TTL -= age
-	}
-	wire, err := m.Pack()
-	if err != nil {
+	wire := bytes.Clone(c.wire)
+	if !adjustTTLs(wire, age, maxTTL) {
 		return nil
 	}
 	return wire
+}
+
+// Update a validated single-question answer in place. Repacking unknown
+// record bodies could move the targets of compression pointers. An OPT
+// record uses the TTL field for flags and the extended response code.
+func adjustTTLs(wire []byte, age, limit uint32) bool {
+	if len(wire) < 12 || binary.BigEndian.Uint16(wire[4:]) != 1 {
+		return false
+	}
+	count := int(binary.BigEndian.Uint16(wire[6:])) + int(binary.BigEndian.Uint16(wire[8:])) + int(binary.BigEndian.Uint16(wire[10:]))
+	b := wire[12:]
+	for i := 0; i <= count; i++ {
+		for {
+			if len(b) == 0 {
+				return false
+			}
+			n := int(b[0])
+			if n >= 192 && len(b) >= 2 {
+				b = b[2:]
+				break
+			}
+			if n > 63 || n >= len(b) {
+				return false
+			}
+			b = b[1+n:]
+			if n == 0 {
+				break
+			}
+		}
+		if i == 0 {
+			if len(b) < 4 {
+				return false
+			}
+			b = b[4:]
+			continue
+		}
+		if len(b) < 10 {
+			return false
+		}
+		size := 10 + int(binary.BigEndian.Uint16(b[8:]))
+		if len(b) < size {
+			return false
+		}
+		if dns.Type(binary.BigEndian.Uint16(b)) != dns.TypeOPT {
+			ttl := binary.BigEndian.Uint32(b[4:])
+			if ttl > maxTTL {
+				ttl = 0
+			}
+			ttl = min(ttl, limit)
+			binary.BigEndian.PutUint32(b[4:], ttl-min(ttl, age))
+		}
+		b = b[size:]
+	}
+	return true
 }
 
 func (r *resolver) resolve(ctx context.Context, wire []byte, q dns.Question, generation uint64) []byte {

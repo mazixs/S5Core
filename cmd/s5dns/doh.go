@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -102,5 +103,39 @@ func (u *upstream) exchange(ctx context.Context, wire []byte, question dns.Quest
 	if answer.RCode == dns.RCodeServerFailure {
 		return nil, errServfail
 	}
+	age, limit := freshness(resp.Header)
+	if (age != 0 || limit != maxTTL) && !adjustTTLs(body, age, limit) {
+		return nil, errors.New("invalid DoH record layout")
+	}
 	return body, nil
+}
+
+// Account for time already spent in an HTTP cache (RFC 8484 section 5.1).
+// Without a revalidation mechanism, prefer an uncached answer when upstream
+// freshness is restricted or ambiguous.
+func freshness(h http.Header) (age, limit uint32) {
+	limit = maxTTL
+	if s := h.Get("Age"); s != "" {
+		n, err := strconv.ParseUint(strings.TrimSpace(s), 10, 32)
+		if err != nil {
+			return 0, 0
+		}
+		age = uint32(n)
+	}
+	for _, line := range h.Values("Cache-Control") {
+		for part := range strings.SplitSeq(line, ",") {
+			name, value, _ := strings.Cut(strings.TrimSpace(part), "=")
+			switch strings.ToLower(strings.TrimSpace(name)) {
+			case "no-store", "no-cache", "private":
+				return 0, 0
+			case "max-age", "s-maxage":
+				n, err := strconv.ParseUint(strings.Trim(strings.TrimSpace(value), "\""), 10, 32)
+				if err != nil {
+					return 0, 0
+				}
+				limit = min(limit, uint32(n))
+			}
+		}
+	}
+	return age, limit
 }

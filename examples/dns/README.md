@@ -40,12 +40,18 @@ lookups. Keep the S5Core SOCKS port out of recursive interception.
   stay open and cached entries expire normally.
 - Concurrent identical misses share one lookup. Up to 512 simple positive
   address answers are cached in memory until the shortest TTL, at most
-  one hour. Other responses pass through without caching.
+  one hour. The forwarder deducts HTTP `Age` and respects shorter
+  `max-age` and `s-maxage` limits. `no-store`, `no-cache` and `private`
+  yield zero-TTL records because this shared forwarder cannot revalidate
+  them. See [DoH freshness](https://www.rfc-editor.org/rfc/rfc8484.html#section-5.1)
+  and [HTTP cache directives](https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2.2).
+  Other record types pass through without local caching.
 - The default `-timeout 17s` includes the primary wait and a cold ingress
   switch. Shorter application deadlines can expire first. Adjust the
   client dial timeout only after measuring TCP and WSS setup on the link.
 
-Use the [path checks](#check-the-paths) below. After restoring the
+Use the [path checks](#check-the-paths) below and compare with the
+[isolated network results](../../docs/benchmarks/dns-ingress-2026-12-21.md). After restoring the
 primary, wait for the recovery log before testing a new name. To roll
 back, restore the previous public DNS upstream and stop the process.
 

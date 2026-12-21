@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -40,6 +41,49 @@ func decoded(t *testing.T, wire []byte, code dns.RCode) dns.Message {
 		t.Fatalf("want %v, got %+v: %v", code, got.Header, err)
 	}
 	return got
+}
+
+func TestDoHFreshness(t *testing.T) {
+	q := dns.Question{Name: dns.MustNewName("address.example."), Class: dns.ClassINET, Type: dns.TypeA}
+	raw, err := response(q, dns.RCodeSuccess, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := decoded(t, raw, dns.RCodeSuccess)
+	opt := dns.Resource{Body: &dns.OPTResource{}}
+	if err := opt.Header.SetEDNS0(1232, 0, true); err != nil {
+		t.Fatal(err)
+	}
+	m.Additionals = []dns.Resource{opt}
+	for _, tt := range []struct {
+		age, policy string
+		want        uint32
+	}{
+		{"25", "", 5},
+		{"32", "", 0},
+		{"5", "public, max-age=15", 10},
+		{"", "NO-STORE", 0},
+		{"", "max-age=20, no-cache", 0},
+		{"invalid", "", 0},
+	} {
+		wire, err := m.Pack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		age, limit := freshness(http.Header{"Age": {tt.age}, "Cache-Control": {tt.policy}})
+		if !adjustTTLs(wire, age, limit) || cacheTTL(wire) != tt.want {
+			t.Fatalf("age %q policy %q cache TTL %d, want %d", tt.age, tt.policy, cacheTTL(wire), tt.want)
+		}
+		got := decoded(t, wire, dns.RCodeSuccess)
+		if got.Answers[0].Header.TTL != tt.want || !got.Additionals[0].Header.DNSSECAllowed() {
+			t.Fatalf("bad TTL or EDNS flags for %+v", tt)
+		}
+	}
+	for n := range raw {
+		if adjustTTLs(raw[:n], 1, maxTTL) {
+			t.Fatalf("accepted truncated answer (%d bytes)", n)
+		}
+	}
 }
 
 func TestOutageAndRecovery(t *testing.T) {
