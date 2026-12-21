@@ -63,9 +63,6 @@ func DialUDP(network string, laddr, raddr *net.UDPAddr) (*net.UDPConn, error) {
 // DialRoute opens a connected UDP socket for an upstream route. A controller
 // must run on the new descriptor before the kernel selects the route.
 func DialRoute(ctx context.Context, remote *net.UDPAddr, control func(string, string, syscall.RawConn) error) (*net.UDPConn, error) {
-	if control == nil {
-		return DialUDP("udp", nil, remote)
-	}
 	d := net.Dialer{Control: control}
 	raw, err := d.DialContext(ctx, "udp", remote.String())
 	if err != nil {
