@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"time"
 
 	utls "github.com/refraction-networking/utls"
 )
@@ -54,6 +55,8 @@ type Options struct {
 	PinSHA256 []string
 	// SessionCache belongs to one endpoint and immutable trust configuration.
 	SessionCache utls.ClientSessionCache
+	// ConnectTimeout applies only to the initial TCP dial.
+	ConnectTimeout time.Duration
 }
 
 // HandshakeError reports a TLS failure after the TCP dial returned a socket.
@@ -83,7 +86,7 @@ func DialContext(ctx context.Context, network, addr string, opts Options) (net.C
 		serverName = host
 	}
 
-	var dialer net.Dialer
+	dialer := net.Dialer{Timeout: opts.ConnectTimeout}
 	tcpConn, err := dialer.DialContext(ctx, network, addr)
 	if err != nil {
 		return nil, fmt.Errorf("utls dial tcp: %w", err)

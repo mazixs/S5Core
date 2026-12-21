@@ -21,11 +21,25 @@ const (
 	maxIngressFallbacks     = 8
 	maxIngressIPs           = 8
 	ingressRotationCooldown = 5 * time.Second
+	ingressConnectTimeout   = 1500 * time.Millisecond
+	ingressProbeConnect     = 500 * time.Millisecond
 	ingressProbeTimeout     = 1500 * time.Millisecond
 	ingressRetryBudget      = 5 * time.Second
 	ingressRetryDelay       = 2 * time.Second
 	ingressAuthBackoff      = 10 * time.Minute
 )
+
+// Bound only the TCP connect to a literal IP. Two subsequent authenticated
+// checks still confirm a failure. WS dialers are built before the pool.
+func (cfg clientParams) ingressConnectLimit() time.Duration {
+	if cfg.ingressProbe {
+		return ingressProbeConnect
+	}
+	if !cfg.IngressRotation && strings.TrimSpace(cfg.IngressFallbacks) != "" {
+		return ingressConnectTimeout
+	}
+	return 0
+}
 
 type ingressEndpoint struct {
 	serverAddr string
@@ -229,7 +243,7 @@ func (p *ingressPool) withEndpoint(cfg clientParams, index int) clientParams {
 
 func (p *ingressPool) notify(cfg clientParams, err error) {
 	if p.rotate {
-		if ingressPathFailure(err) && countsAgainstThePath(err) && !errors.Is(err, context.Canceled) {
+		if ingressPathFailure(err) {
 			p.mu.Lock()
 			s := p.state(cfg)
 			if cfg.ingressRound != s.round || cfg.ingressSelectedAt.Before(s.succeededAt[cfg.ingressIndex]) {
@@ -252,7 +266,7 @@ func (p *ingressPool) notify(cfg clientParams, err error) {
 	switch {
 	case tunnelPhaseOf(err) == phaseAuthRejected:
 		p.pauseAfterRejection()
-	case ingressPathFailure(err) && countsAgainstThePath(err):
+	case ingressPathFailure(err):
 		p.startCheck(cfg)
 	}
 }
@@ -285,7 +299,7 @@ func (p *ingressPool) rotationSucceeded(cfg clientParams) {
 func ingressPathFailure(err error) bool {
 	switch tunnelPhaseOf(err) {
 	case phaseDial, phaseGreeting, phaseAuth:
-		return true
+		return countsAgainstThePath(err) && !errors.Is(err, context.Canceled)
 	}
 	return false
 }
@@ -391,26 +405,57 @@ func (p *ingressPool) probeIfAllowed(ctx context.Context, cfg clientParams) (err
 	return err, false
 }
 
+// The check writes this only before it closes checking. The initiating
+// request reads it only after that signal. A timeout closes the connection
+// even if the request left before the shared check finished.
+type checkedIngress struct {
+	ctx   context.Context
+	index int
+	conn  net.Conn
+	stop  func() bool
+}
+
 // Probe the authenticated tunnel up to its SOCKS greeting and optional auth.
 // It sends no CONNECT, so no destination, public service or IP checker votes.
 func probeIngress(ctx context.Context, attempt clientParams) error {
 	timeout := ingressProbeTimeout
-	if attempt.fastGameDial() {
-		timeout = gameProbeTimeout
+	if attempt.usesWS() {
+		// Allow time for TLS and the HTTP upgrade on longer routes.
+		// The separate TCP connect limit still catches silent IPs.
+		timeout = 2 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cfg := waitingForUpgrade(attempt)
-	cfg.sessionCtx = ctx
+	cfg.sessionCtx = nil // The probe owns cancellation until it hands off.
 	cfg.noFastOpen = true
+	cfg.ingressProbe = true
+	if cfg.wsDialer != nil {
+		cfg.wsDialer = cfg.wsDialer.WithConnectTimeout(ingressProbeConnect)
+	}
 	cfg.deferGreeting = false
 	cfg.requestSent, cfg.setup, cfg.policy = nil, nil, nil
 	cfg.HandshakeTimeout = timeout
+	var stop func() bool
 	conn, _, err := handshakeTunnel(cfg, nil, func(cfg clientParams) (net.Conn, bool, error) {
 		raw, err := dialTransport(ctx, cfg)
+		if err == nil {
+			stop = context.AfterFunc(ctx, func() { _ = raw.Close() })
+		}
 		return raw, false, err
 	})
 	if conn != nil {
+		if !stop() {
+			return ctx.Err()
+		}
+		if offer := attempt.probeOffer; offer != nil && offer.index != attempt.ingressIndex {
+			offer.index, offer.conn = attempt.ingressIndex, conn
+			offer.stop = context.AfterFunc(offer.ctx, func() {
+				endWrite(conn)
+				_ = conn.Close()
+			})
+			return nil
+		}
 		endWrite(conn)
 		_ = conn.Close()
 	}
