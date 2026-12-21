@@ -652,6 +652,7 @@ Both binaries read the same three variables; what the recorder writes and how mu
 |---|---|---|---|
 | `S5_DIAGNOSTICS_DIR` | String | *Empty* | Turns the latency recorder on and keeps its incidents in this directory, which must be private or not exist yet. One directory per process; the same UUID in the markers of several directories matches their incidents. Empty keeps it off. |
 | `S5_DIAGNOSTICS_RUN_ID` | String | *A new UUID* | The run's name in every manifest, at most 256 bytes. |
+| `S5_DIAGNOSTICS_READ_WAITS` | String | *Empty* | With diagnostics enabled, `1` saves each read that returned data after at least 100 ms. See [TCP read waits](operations.md#tcp-read-waits). |
 | `S5_DIAGNOSTICS_TRACE` | String | *Empty* | `1` saves the last 30 seconds of the Go execution trace with each incident. |
 
 *Note on durations:* Use standard Go duration strings like `30s`, `1m`, `1.5h`.

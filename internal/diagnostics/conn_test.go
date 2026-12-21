@@ -9,8 +9,8 @@ import (
 	"github.com/mazixs/S5Core/internal/tcptune"
 )
 
-// One write in transportSampleEvery is recorded, and every slow one; a read
-// only in its turn, however long it waited, and its wait goes to the socket.
+// The default records periodic reads and writes plus every slow write.
+// Read waits still contribute to the maximum in the socket sample.
 func TestPeriodicCallsAndSlowWritesAreRecorded(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := testRecorder(t)
@@ -45,6 +45,30 @@ func TestPeriodicCallsAndSlowWritesAreRecorded(t *testing.T) {
 		s := o.(*observedConn).s
 		if s.readWait.Load() != int64(time.Second) || s.reads.Load() != 2*transportSampleEvery {
 			t.Fatalf("read wait %v after %d reads", time.Duration(s.readWait.Load()), s.reads.Load())
+		}
+	})
+}
+
+func TestIndividualReadWaitsRequireDataAndKeepPeriodicSampling(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := testRecorder(t)
+		r.readWaits = true
+		c := new(fakeConn)
+		o := ObserveConn(c, "outer", "obfs")
+		for i, d := range []time.Duration{longRead, longRead - 1, longRead, time.Second} {
+			c.readDelay.Store(int64(d))
+			p := make([]byte, 8)
+			if i == 3 {
+				p = nil
+			}
+			if _, err := o.Read(p); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got := ofKind(r.records(), kindStage)
+		if len(got) != 2 || got[0].flags != flagPeriodic || got[1].flags != 0 ||
+			got[1].what != stageRead || got[1].dur != int64(longRead) || got[1].n != 8 {
+			t.Fatalf("unexpected read records %+v", got)
 		}
 	})
 }

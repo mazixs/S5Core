@@ -34,8 +34,8 @@ func (c *observedConn) Read(p []byte) (int, error) {
 	d := time.Since(start)
 	op.end()
 	c.s.noteReadWait(d)
-	if periodic {
-		c.r.stage(c.s, stageRead, d, n, err, true)
+	if periodic || (c.r.readWaits && n > 0 && d >= longRead) {
+		c.r.stage(c.s, stageRead, d, n, err, periodic)
 	}
 	return n, err
 }

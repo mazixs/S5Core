@@ -240,6 +240,7 @@ The latency recorder is a black box for latency that comes and goes. While it is
 |---|---|
 | `S5_DIAGNOSTICS_DIR` | The directory for incidents. The recorder creates it if it is missing; on POSIX it gets `0700`, on Windows an access list for the process user, `SYSTEM` and `Administrators` that passes on to the files inside. A directory that exists must be as private already: on POSIX no group or other bits and owned by the effective user; on Windows owned by one of those three, with a protected access list that grants nobody else. A symbolic link or a junction is refused. |
 | `S5_DIAGNOSTICS_RUN_ID` | Names the run in every manifest, so the incidents of the server and the client of one test can be matched. At most 256 bytes; a new UUID by default. |
+| `S5_DIAGNOSTICS_READ_WAITS` | `1` saves individual reads that returned data after at least 100 ms. The default keeps periodic reads and the per-sample maximum. |
 | `S5_DIAGNOSTICS_TRACE` | `1` also keeps a flight recorder of the Go execution trace and saves its last 30 seconds with each incident. Up to 32 MiB more memory. |
 
 The recorder starts in the background after the logging is set up. It writes `Latency diagnostics are on` or, if the directory cannot be used, `Latency diagnostics are off` with the reason; forwarding goes on either way.
@@ -266,7 +267,7 @@ The client's UDP socket of a native path is not a flow of its own: the verified 
 
 For each flow the recorder keeps:
 
-- **stage records**: one read and one write in 512, and every write that took 25 ms or more. A read waits for the peer, so a long read is not recorded on its own; the longest read between two samples goes into the next socket sample instead. On the client an outer flow that carried an accepted CONNECT also has the stage record of its setup;
+- **stage records** include one read and one write in 512, all writes of at least 25 ms and optionally [individual read waits](#tcp-read-waits). The longest read between two samples goes into the next socket sample. On the client an outer flow that carried an accepted CONNECT also has the stage record of its setup.
 - **socket samples**: the kernel's counters at the open, every 500 ms, and at the close;
 - **queue records**, for an outer flow with a native UDP association: its queue every 500 ms, right after the socket sample;
 - **native path records**, on the client, for an outer flow with a native UDP association: the changes of the path and the round trips of its probes;
@@ -298,6 +299,45 @@ The native path of an association and the samples of its tunnel are read side by
 - a recorded probe went out `rtt_ns` before its `elapsed_ns`. The probes of a busy association, one with a datagram either way in the last 2 s or with a probe unanswered, go out every 400–600 ms, those of an idle one every 10–20 s. While the path is up and the association busy, more than 600 ms between the sending of two recorded probes means probes in between whose answers were lost or came while the next probe was out, and then for 10 s after the last of them no round trip is recorded but the first of the association and that of the echo of a new route;
 - `lost` is the moment the client stopped sending datagrams natively, after `unanswered_probes` probes in a row went unanswered over at least a second, and `restored` the first answer after it; the probes in between go every 1 s, then 2, 4 and 8, then every 10 s. Between the two the datagrams travel in `0x83` frames on the tunnel's socket: their waits are those of the queue (`frame_wait_max_ns`, `queued_frames`) and of the socket (`not_sent_bytes`, `slow` writes) above;
 - `moved` is the moment the server answered on the socket of a faster route the client found: `rtt_before_ns` is the shortest recent round trip of the route the association left, `rtt_after_ns` the round trip the candidate measured, `candidate` its number. From the candidate's win until then, about the round trip of each route, the datagrams travel in `0x83` frames, as between `lost` and `restored`. The `native_probe` records after it are the new route's. The new socket's addresses are not recorded: in a packet capture it is the native socket of the association with the other source port.
+
+### TCP read waits
+
+For a short capture of an intermittent stall, set `S5_DIAGNOSTICS_DIR` and
+`S5_DIAGNOSTICS_READ_WAITS=1` before starting the process. Check the startup
+log for `read_waits=true`. While the connection is still open, mark an
+[incident](#incidents) as soon as the symptom appears. Wait for the manifest.
+Keep both files private. They include connection addresses.
+
+```sh
+python3 scripts/read_waits.py /private/diag/ID.manifest.json --min-ms 100 --limit 20
+```
+
+The script reads the matching events file offline. Its JSON summary uses local
+flow numbers and times and excludes addresses and run names. Use `--flow 2`
+to select a single recorded flow. A wait starts when the relay calls Read and
+ends when it returns bytes. Compare `end_utc` with frame times on the same host.
+Use `start_ms` and `end_ms` for intervals within one process.
+
+- On the client, `application` waits for the local sender, which may itself be
+  a proxy such as Mihomo. On the server, `target` waits for the destination.
+  An `outer` read waits for tunnel bytes, including setup and framing.
+- `overlapping_slow_writes` counts completed slow writes overlapping the wait on
+  the indicated flow and its tunnel. `outer_tcp` gives the actual enclosing
+  sample times, RTT at both ends and counter changes across that wider interval.
+  A missing or distant sample, a counter reset or an unavailable counter yields
+  `null`. These samples can include traffic outside the wait.
+- A long read is normal on an idle connection. Scheduling, flow control and
+  network delays can all extend it. A wait alone cannot identify packet loss
+  or a stalled game. It never triggers an incident. Additional records can
+  shorten the history that fits in the ring. Check omitted flows, lost records,
+  truncation and early shutdown before interpreting an empty report.
+
+On isolated Linux loopback with two-way traffic through an obfs tunnel,
+a 712 ms pause in application sends produced a 712.5 ms client application
+read and a 712.5 ms server outer read. A 219 ms pause in destination sends
+produced a 219.5 ms server target read and a 219.5 ms client outer read.
+Neither surrounding TCP interval recorded retransmitted bytes. Traffic
+continued in the opposite direction during each pause.
 
 ### Incidents
 
@@ -399,7 +439,7 @@ for an example of a slow transfer with no retransmissions.
 | `window` | `first_seq`, `last_seq`, `start_elapsed_ns`, `end_elapsed_ns`, `start_utc`, `end_utc` of the records saved; `lost_before_capture` (records the ring gave up before they were saved); `shutdown_before_post_end`; `truncated` |
 | `trace` | `disabled`, `captured`, `failed`, `skipped` (an earlier incident's trace was still being written) or `writing` (the manifest was written before the trace was done, as when the process stops; a `<id>.trace` there is complete) |
 | `flows` | each flow in the records: `flow`, `leg`, `transport`, `local`, `remote`, and for a related flow `outer_flow` |
-| `limits` | every constant that shaped the records, from `sample_interval_ns` to `trace_max_bytes` |
+| `limits` | every constant that shaped the records, from `sample_interval_ns` to `trace_max_bytes`. The optional `read_wait_ns` gives the threshold for individual reads that returned bytes. |
 | `health` | since the start of the process: `overwritten` (records a full ring pushed out before their two minutes), `rejected_marker` (polls of a marker that could not be read), `rejected_while_manual`, `rejected_while_automatic`, `failed_snapshots`, `rotated_incidents`, and `selection`: `admitted`, `omitted_rate`, `omitted_active` of the outer sockets, and `evicted_closed` (flows found closed under their wrapper, related ones included) |
 | `runtime_histogram_bounds` | the bucket bounds of each runtime histogram; `null` is an open end |
 

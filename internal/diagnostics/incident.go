@@ -277,6 +277,7 @@ type manifestLimits struct {
 	SampleIntervalNS     int64 `json:"sample_interval_ns"`
 	TransportSampleEvery int   `json:"transport_sample_every"`
 	SlowWriteNS          int64 `json:"slow_write_ns"`
+	ReadWaitNS           int64 `json:"read_wait_ns,omitempty"`
 	RingRecords          int   `json:"ring_records"`
 	HistoryWindowNS      int64 `json:"history_window_ns"`
 	PostWindowNS         int64 `json:"post_window_ns"`
@@ -344,6 +345,9 @@ func (r *recorder) manifest(p *incident, shutdown bool) *manifest {
 			Selection: manifestSelection{Admitted: sel.admitted, OmittedRate: sel.omittedRate, OmittedActive: sel.omittedActive, EvictedClosed: sel.evictedClosed},
 		},
 		RuntimeHistogramBounds: r.sampler.histogramBounds(),
+	}
+	if r.readWaits {
+		m.Limits.ReadWaitNS = int64(longRead)
 	}
 	if p.manual {
 		m.Trigger.Source = sourceManual
