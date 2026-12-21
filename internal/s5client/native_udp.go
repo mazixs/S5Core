@@ -1,6 +1,8 @@
 package s5client
 
 import (
+	"cmp"
+	"context"
 	"encoding/binary"
 	"errors"
 	"log/slog"
@@ -158,7 +160,7 @@ func udpCommandFor(cfg clientParams) byte {
 // dialNative opens the native path to the port the server announced, on the
 // address the tunnel reached, with the keys of the tunnel. The client owns
 // every socket of the path from then on, and close closes them.
-func dialNative(tunnel net.Conn, port uint16, candidates int) (*nativeClient, error) {
+func (cfg clientParams) dialNative(tunnel net.Conn, port uint16) (*nativeClient, error) {
 	keys, err := obfs.DatagramKeysOf(tunnel)
 	if err != nil {
 		return nil, err
@@ -171,19 +173,21 @@ func dialNative(tunnel net.Conn, port uint16, candidates int) (*nativeClient, er
 	if err != nil {
 		return nil, err
 	}
-	c, err := dialRoute(remote)
+	control := cfg.TunnelControl
+	ctx := cmp.Or(cfg.sessionCtx, context.Background())
+	c, err := dialRoute(ctx, remote, control)
 	if err != nil {
 		return nil, err
 	}
 	n := newNativeClient(c, nativeudp.NewSession(keys), nil)
 	n.dial = func() (datagramConn, error) {
-		c, err := dialRoute(remote)
+		c, err := dialRoute(ctx, remote, control)
 		if err != nil {
 			return nil, err
 		}
 		return c, nil
 	}
-	n.candidates = candidates
+	n.candidates = cfg.UDPRouteCandidates
 	n.logID = obfs.LogIDOf(tunnel)
 	n.flow = diagnostics.FlowOf(tunnel)
 	n.writer = socks5.NewTunnelWriter(tunnel, n.signalFrame, nil)
@@ -193,8 +197,8 @@ func dialNative(tunnel net.Conn, port uint16, candidates int) (*nativeClient, er
 
 // dialRoute opens a socket to the server's native port. A candidate's is
 // opened as the first one: the source port is the kernel's pick.
-func dialRoute(remote *net.UDPAddr) (*net.UDPConn, error) {
-	c, err := udpbuf.DialUDP("udp", nil, remote)
+func dialRoute(ctx context.Context, remote *net.UDPAddr, control func(string, string, syscall.RawConn) error) (*net.UDPConn, error) {
+	c, err := udpbuf.DialRoute(ctx, remote, control)
 	if err != nil {
 		return nil, err
 	}
