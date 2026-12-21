@@ -11,6 +11,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -86,7 +87,8 @@ func associate(socks string) (*socksUDP, error) {
 	}
 	_ = udp.SetReadBuffer(4 << 20)
 	_ = udp.SetWriteBuffer(4 << 20)
-	ctl, err := net.DialTimeout("tcp", socks, 5*time.Second)
+	dialer := net.Dialer{Timeout: 5 * time.Second}
+	ctl, err := dialer.DialContext(context.Background(), "tcp", socks)
 	if err != nil {
 		_ = udp.Close()
 		return nil, err
@@ -153,12 +155,12 @@ func (s *socksUDP) send(buf, head, payload []byte) error {
 // recv returns the payload of the next datagram from the relay.
 func (s *socksUDP) recv(b []byte) ([]byte, error) {
 	for {
-		n, _, err := s.udp.ReadFromUDP(b)
+		n, from, err := s.udp.ReadFromUDP(b)
 		if err != nil {
 			return nil, err
 		}
 		d := b[:n]
-		if len(d) < 4 {
+		if !from.IP.Equal(s.relay.IP) || from.Port != s.relay.Port || len(d) < 4 || d[0] != 0 || d[1] != 0 || d[2] != 0 {
 			continue
 		}
 		skip := map[byte]int{1: 10, 4: 22}[d[3]]
@@ -267,7 +269,34 @@ func kernelDelta(a, b map[string]map[string]int64) map[string]map[string]int64 {
 
 // httpc reaches the management link only: a proxy of the environment would
 // take the scrape off the stand.
-var httpc = &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: nil}}
+var httpc = &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: nil}, CheckRedirect: noRedirect}
+
+func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+// Neither a redirect nor an error page measures delivery on the selected path.
+// The client's timeout includes reading the entire response body.
+func probeBody(client *http.Client, url string, upload io.Reader) (io.ReadCloser, error) {
+	method := http.MethodGet
+	if upload != nil {
+		method = http.MethodPost
+	}
+	req, err := http.NewRequestWithContext(context.Background(), method, url, upload)
+	if err != nil {
+		return nil, err
+	}
+	if upload != nil {
+		req.Header.Set("Content-Type", "application/octet-stream")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("unexpected probe status: %s", resp.Status)
+	}
+	return resp.Body, nil
+}
 
 var metricLine = regexp.MustCompile(`^(s5core_native_udp_[a-z_]+)(\{[^}]*\})?\s+([0-9.eE+-]+)$`)
 
@@ -276,21 +305,27 @@ func scrape(url string) map[string]float64 {
 	if url == "" {
 		return nil
 	}
-	resp, err := httpc.Get(url)
+	body, err := probeBody(httpc, url, nil)
 	if err != nil {
 		return map[string]float64{"scrape_error": 1}
 	}
-	defer resp.Body.Close()
+	defer body.Close()
 	out := map[string]float64{}
-	sc := bufio.NewScanner(resp.Body)
+	sc := bufio.NewScanner(body)
 	sc.Buffer(make([]byte, 1<<20), 1<<20)
 	for sc.Scan() {
 		m := metricLine.FindStringSubmatch(sc.Text())
 		if m == nil {
 			continue
 		}
-		v, _ := strconv.ParseFloat(m[3], 64)
+		v, err := strconv.ParseFloat(m[3], 64)
+		if err != nil {
+			return map[string]float64{"scrape_error": 1}
+		}
 		out[m[1]+cleanLabels(m[2])] = v
+	}
+	if sc.Err() != nil {
+		return map[string]float64{"scrape_error": 1}
 	}
 	return out
 }
@@ -307,6 +342,9 @@ func cleanLabels(l string) string {
 }
 
 func metricDelta(a, b map[string]float64) map[string]float64 {
+	if a["scrape_error"] != 0 || b["scrape_error"] != 0 {
+		return map[string]float64{"scrape_error": 1}
+	}
 	if b == nil {
 		return nil
 	}

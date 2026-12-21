@@ -91,8 +91,22 @@ func runSweep(args []string) {
 	must(fs.Parse(args))
 
 	var lo, hi, step int
-	if _, err := fmt.Sscanf(strings.ReplaceAll(*sizes, ":", " "), "%d %d %d", &lo, &hi, &step); err != nil || step <= 0 {
-		panic("bad -sizes")
+	if _, err := fmt.Sscanf(strings.ReplaceAll(*sizes, ":", " "), "%d %d %d", &lo, &hi, &step); err != nil ||
+		lo < hdrLen || hi < lo || hi > 65535 || step <= 0 || step > 65535 || *n <= 0 || *mgmt == "" {
+		fmt.Fprintln(os.Stderr, "expected valid -sizes, positive -n and a -mgmt URL")
+		os.Exit(2)
+	}
+	if *socks == "" && *modes == "tunnel,direct" {
+		*modes = "direct"
+	}
+	modesToRun := strings.Split(*modes, ",")
+	seen := map[string]bool{}
+	for _, mode := range modesToRun {
+		if seen[mode] || (mode != "direct" && (mode != "tunnel" || *socks == "")) {
+			fmt.Fprintln(os.Stderr, "choose each mode once and supply -socks for tunnel mode")
+			os.Exit(2)
+		}
+		seen[mode] = true
 	}
 	target, err := net.ResolveUDPAddr("udp", *echo)
 	must(err)
@@ -106,11 +120,12 @@ func runSweep(args []string) {
 	var tun *socksUDP
 	var closed <-chan struct{}
 	var direct *net.UDPConn
-	for _, m := range strings.Split(*modes, ",") {
+	for _, m := range modesToRun {
 		switch m {
 		case "tunnel":
 			tun, err = associate(*socks)
 			must(err)
+			defer tun.Close()
 			closed = tun.closed()
 			res.SocksHeader = len(head)
 			go func() {
@@ -126,6 +141,7 @@ func runSweep(args []string) {
 		case "direct":
 			direct, err = net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP(*bind)})
 			must(err)
+			defer func() { must(direct.Close()) }()
 			_ = direct.SetReadBuffer(8 << 20)
 			_ = direct.SetWriteBuffer(8 << 20)
 			go func() {
@@ -212,7 +228,7 @@ func runSweep(args []string) {
 	}
 
 	for size := lo; size <= hi; size += step {
-		for _, mode := range strings.Split(*modes, ",") {
+		for _, mode := range modesToRun {
 			if mode == "tunnel" && res.ClosedAt == 0 {
 				select {
 				case <-closed:
@@ -225,7 +241,8 @@ func runSweep(args []string) {
 	}
 	time.Sleep(500 * time.Millisecond)
 	counts := map[uint32]map[string]count{}
-	for _, run := range runs {
+	for _, mode := range modesToRun {
+		run := runs[mode]
 		counts[run] = fetchCounts(*mgmt, run)
 	}
 	for i := range res.Results {
@@ -238,19 +255,18 @@ func runSweep(args []string) {
 		c := fetchCounts(*mgmt, base+3)["64"]
 		res.Warmup.Up, res.Warmup.Asked = c.Up, c.Asked
 		res.Warmup.Down, res.Warmup.DownBad = rep.at(base+3, 64)
-		tun.Close()
 	}
 	writeJSON(*out, res)
 }
 
 func fetchCounts(base string, run uint32) map[string]count {
-	resp, err := httpc.Get(fmt.Sprintf("%s/count?run=%d", base, run))
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "counts:", err)
-		return nil
-	}
-	defer resp.Body.Close()
+	body, err := probeBody(httpc, fmt.Sprintf("%s/count?run=%d", base, run), nil)
+	must(err)
+	defer body.Close()
 	out := map[string]count{}
-	_ = json.NewDecoder(resp.Body).Decode(&out)
+	must(json.NewDecoder(body).Decode(&out))
+	if out == nil {
+		must(fmt.Errorf("missing echo counts for run %d", run))
+	}
 	return out
 }

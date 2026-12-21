@@ -158,6 +158,13 @@ named after ignored binaries, and skips local archives under `bench/`.
 Arguments go directly to the upstream tool. Review warnings separately
 from blocking findings. The three
 file-specific exceptions are documented in `.ohmygo/project.json`.
+
+The root `go test ./...` and `golangci-lint run ./...` stop at module
+boundaries. Run the measurement module checks from its own directory as well.
+
+```sh
+(cd scripts/matrix && go test -race ./... && golangci-lint run --max-same-issues 0 ./...)
+```
 Run `sh scripts/ohmygo.sh doctor` to check the local Go tools. Use
 `sh scripts/ohmygo.sh gate` in a clean checkout for the upstream checks.
 The gate scans the entire directory, including any local benchmark copies.
