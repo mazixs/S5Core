@@ -14,6 +14,56 @@ import (
 	"time"
 )
 
+type rejectDeadlineClear struct {
+	net.Conn
+	err error
+}
+
+func (c rejectDeadlineClear) SetDeadline(t time.Time) error {
+	if t.IsZero() {
+		return c.err
+	}
+	return c.Conn.SetDeadline(t)
+}
+
+func TestUDPDoesNotInheritAnUnclearableHandshakeDeadline(t *testing.T) {
+	for _, cmd := range []byte{AssociateCommand, UDPTunnelCommand} {
+		s, err := New(&Config{BindIP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		client, server := net.Pipe()
+		t.Cleanup(func() { _ = client.Close() })
+		want := errors.New("cannot clear deadline")
+		finished := make(chan error, 1)
+		go func() { finished <- s.ServeConnContext(t.Context(), rejectDeadlineClear{server, want}) }()
+		if err := client.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		// Send each request only after the method selection reply.
+		for _, data := range [][]byte{{5, 1, 0}, {5, cmd, 0, 1, 0, 0, 0, 0, 0, 0}} {
+			if _, err := client.Write(data); err != nil {
+				t.Fatal(err)
+			}
+			n := 10
+			if len(data) == 3 {
+				n = 2
+			}
+			if _, err := io.ReadFull(client, make([]byte, n)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		select {
+		case err := <-finished:
+			if !errors.Is(err, want) {
+				t.Fatalf("command %x returned %v", cmd, err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("command %x started workers with a stale deadline", cmd)
+		}
+	}
+}
+
 func TestAnAssociationEndIsNamedByItsCause(t *testing.T) {
 	for _, c := range []struct {
 		err  error

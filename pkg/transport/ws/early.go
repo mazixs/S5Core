@@ -201,8 +201,16 @@ func (e *EarlyConn) finish(wsConn *websocket.Conn, resp *http.Response, err erro
 		return
 	}
 	c := WrapWithLimit(wsConn, readLimit)
-	_ = c.SetReadDeadline(e.readDL)
-	_ = c.SetWriteDeadline(e.writeDL)
+	// The upgrade has succeeded and early data may have reached the
+	// application. A local deadline error must never trigger an upgrade retry.
+	if err := c.SetReadDeadline(e.readDL); err != nil {
+		e.err = fmt.Errorf("set upgraded read deadline: %w", errors.Join(err, c.Close()))
+		return
+	}
+	if err := c.SetWriteDeadline(e.writeDL); err != nil {
+		e.err = fmt.Errorf("set upgraded write deadline: %w", errors.Join(err, c.Close()))
+		return
+	}
 	if e.shaper != nil {
 		e.shaper.Conn = c
 		e.conn = e.shaper

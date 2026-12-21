@@ -68,10 +68,15 @@ func (s *Server) handleAssociate(ctx context.Context, conn conn, req *Request) e
 	a.errCh = make(chan error, 3)
 	a.done = make(chan struct{})
 	var workers sync.WaitGroup
-	workers.Add(3)
 	defer func() {
 		cancel()
-		_ = client.SetDeadline(time.Now())
+		if err := client.SetDeadline(time.Now()); err != nil {
+			// A wrapper without deadline support still has to wake the
+			// control reader before we join it.
+			if closeErr := client.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+				s.config.Logger.Debug("Failed to close UDP control connection", "error", closeErr)
+			}
+		}
 		_ = a.clientConn.Close()
 		_ = a.targetConn.Close()
 		workers.Wait()
@@ -84,7 +89,10 @@ func (s *Server) handleAssociate(ctx context.Context, conn conn, req *Request) e
 	// stops arming a new one - it cannot retract one already set.
 	req.session.Become(session.Tunnel)
 	req.session.Enter(session.Relay)
-	_ = client.SetDeadline(time.Time{})
+	if err := client.SetDeadline(time.Time{}); err != nil {
+		s.associationEnded(req, AssociationPlain, err, nil)
+		return fmt.Errorf("clear UDP control deadline: %w", err)
+	}
 
 	// TCP Connection monitor - if TCP closes, all UDP goroutines must terminate.
 	// It reads through the handshake buffer, not the socket: a client that
@@ -92,6 +100,7 @@ func (s *Server) handleAssociate(ctx context.Context, conn conn, req *Request) e
 	// from the socket would wait for a byte that has already arrived (plan
 	// task Ф6-5).
 	var closed error
+	workers.Add(3)
 	go func() {
 		defer workers.Done()
 		var b [1]byte
@@ -297,7 +306,14 @@ func (a *plainAssociation) fromTargets() {
 		default:
 		}
 
-		_ = a.targetConn.SetReadDeadline(time.Now().Add(udpPollInterval))
+		if err := a.targetConn.SetReadDeadline(time.Now().Add(udpPollInterval)); err != nil {
+			select {
+			case <-a.done:
+			default:
+				a.errCh <- fmt.Errorf("set UDP target deadline: %w", err)
+			}
+			return
+		}
 		n, rAddr, err := a.targetConn.ReadFromUDP(buf)
 		if err != nil {
 			if isTimeout(err) {
@@ -629,6 +645,19 @@ func (s *Server) handleUDPTcpmux(ctx context.Context, conn conn, req *Request) e
 		return fmt.Errorf("failed to send reply: %w", err)
 	}
 
+	// No relay workers may inherit a handshake deadline, even when the
+	// application is idle for a long time after opening the association.
+	kind := AssociationTunnel
+	if nativeSession != nil {
+		kind = AssociationNative
+	}
+	req.session.Become(session.Tunnel)
+	req.session.Enter(session.Relay)
+	if err := tcpConn.SetDeadline(time.Time{}); err != nil {
+		s.associationEnded(req, kind, err, egress)
+		return fmt.Errorf("clear UDP tunnel deadline: %w", err)
+	}
+
 	tunnelCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -673,15 +702,6 @@ func (s *Server) handleUDPTcpmux(ctx context.Context, conn conn, req *Request) e
 		}()
 		defer tcpMeter.flush()
 	}
-	// A tunnel is idle whenever the application has nothing to send, so no idle
-	// timeout may apply to it. The session's Tunnel kind is what tells the
-	// transport to stop arming the relay idle timeout; the explicit clear
-	// drops the deadline the handshake already set, which the session cannot
-	// retract on its own.
-	req.session.Become(session.Tunnel)
-	req.session.Enter(session.Relay)
-	_ = tcpConn.SetDeadline(time.Time{})
-
 	// Only one goroutine below writes to the TCP connection - the one
 	// carrying datagrams from the internet, or on a native association the
 	// TunnelWriter it queues for - so there is nothing to serialise. The
@@ -788,9 +808,7 @@ func (s *Server) handleUDPTcpmux(ctx context.Context, conn conn, req *Request) e
 	// closes once.
 	t.stop(err)
 	halves.Wait()
-	kind := AssociationTunnel
 	if nativeSession != nil {
-		kind = AssociationNative
 		req.end.pathEnded(t.path.moves.Load(), t.fallback.Dropped())
 	}
 	s.associationEnded(req, kind, err, egress)

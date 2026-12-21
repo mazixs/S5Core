@@ -83,7 +83,9 @@ func (c *timeoutConn) Write(b []byte) (int, error) {
 		}
 		c.writeArmed = true
 	} else if c.writeArmed {
-		_ = c.SetWriteDeadline(time.Time{})
+		if err := c.SetWriteDeadline(time.Time{}); err != nil {
+			return 0, err
+		}
 		c.writeArmed = false
 	}
 	n, err := c.Conn.Write(b)

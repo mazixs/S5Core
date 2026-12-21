@@ -1355,7 +1355,11 @@ func (c *conn) lingerAfterRefusal() {
 	c.lingered = true
 
 	deadline := time.Now().Add(c.cfg.RefuseLinger)
-	_ = c.Conn.SetReadDeadline(deadline)
+	if err := c.Conn.SetReadDeadline(deadline); err != nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, io.ErrClosedPipe) {
+		// A closed transport returns immediately on the final read. On
+		// a live one without deadline support the read could block forever.
+		return
+	}
 	buf := make([]byte, lingerBufferSize)
 	for time.Now().Before(deadline) {
 		if _, err := c.Conn.Read(buf); err != nil {
