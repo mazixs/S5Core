@@ -16,9 +16,11 @@ import (
 	"os/signal"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/mazixs/S5Core/internal/signals"
+	"github.com/mazixs/S5Core/internal/sockerr"
 	dns "golang.org/x/net/dns/dnsmessage"
 )
 
@@ -197,7 +199,15 @@ func (r *resolver) serveUDP(ctx context.Context, c net.PacketConn, wg *sync.Wait
 		buf := make([]byte, maxQuery+1)
 		n, peer, err := c.ReadFrom(buf)
 		if err != nil {
+			// Winsock reports a truncated datagram as WSAEMSGSIZE.
+			// Discard this query and keep both DNS listeners running.
+			if sockerr.Is(err, syscall.EMSGSIZE) {
+				continue
+			}
 			return err
+		}
+		if n > maxQuery {
+			continue
 		}
 		select {
 		case slots <- struct{}{}:

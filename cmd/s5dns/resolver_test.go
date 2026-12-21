@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -41,6 +42,46 @@ func decoded(t *testing.T, wire []byte, code dns.RCode) dns.Message {
 		t.Fatalf("want %v, got %+v: %v", code, got.Header, err)
 	}
 	return got
+}
+
+func TestOversizedDatagramLeavesDNSAvailable(t *testing.T) {
+	c, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := resolver{timeout: 3 * time.Second, primary: func(_ context.Context, _ []byte, q dns.Question) ([]byte, error) {
+		return response(q, dns.RCodeSuccess, 10)
+	}}
+	var wg sync.WaitGroup
+	done := make(chan error, 1)
+	wg.Go(func() { done <- r.serveUDP(t.Context(), c, &wg) })
+	defer func() { _ = c.Close(); wg.Wait() }()
+	client, err := net.Dial("udp4", c.LocalAddr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if err := client.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	for _, wire := range [][]byte{make([]byte, maxQuery*2), query(t, "still.example", 41)} {
+		if _, err := client.Write(wire); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var buf [512]byte
+	n, err := client.Read(buf[:])
+	if err != nil {
+		select {
+		case stopped := <-done:
+			t.Fatalf("listener stopped on oversized input: %v", stopped)
+		default:
+			t.Fatal(err)
+		}
+	}
+	if decoded(t, buf[:n], dns.RCodeSuccess).ID != 41 {
+		t.Fatal("wrong DNS response")
+	}
 }
 
 func TestDoHFreshness(t *testing.T) {
