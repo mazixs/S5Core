@@ -54,6 +54,7 @@ const (
 type gameShape struct {
 	tcp             bool          // fixed-size ticks on one dedicated stream
 	quic            bool          // one unreliable QUIC DATAGRAM per tick
+	voice           bool          // replace the UDP association every minute
 	on, pause       time.Duration // the stream stops for pause after every on
 	bulkOff, bulkOn time.Duration // an upload runs for bulkOn after every bulkOff
 }
@@ -116,6 +117,7 @@ type gameStream struct {
 	maxGap      time.Duration
 	down        time.Time // last echo before a break, zero when none is open
 	resumes     []resume
+	voice       voiceTrace
 	// began gets the time the stream's schedule starts from.
 	began chan time.Time
 }
@@ -260,6 +262,9 @@ func (g *gameStream) recordEcho(seq int, now time.Time, rtt time.Duration) {
 	defer g.mu.Unlock()
 	if seq < g.highestSeq {
 		g.reordered++
+		if g.shape.voice {
+			g.voice.reordered[voicePeriod(time.Duration(seq)*g.gap)]++
+		}
 	}
 	g.highestSeq = max(g.highestSeq, seq)
 	if !g.lastArrival.IsZero() {
@@ -330,6 +335,7 @@ func (g *gameStream) run(ctx context.Context) {
 	opened := time.Now()
 	msg := make([]byte, g.size)
 	start := time.Now()
+	g.voice.start = g.epoch.UnixNano() + start.Sub(g.epoch).Nanoseconds()
 	g.began <- start
 	var resumed time.Time
 	var wakes sync.WaitGroup
@@ -377,7 +383,19 @@ func (g *gameStream) run(ctx context.Context) {
 			lost = true
 		default:
 		}
-		if lost {
+		if g.shape.voice && i > 0 && (time.Duration(i)*g.gap)%time.Minute == 0 {
+			// Leave time for the last replies on the old association.
+			// A scheduled handoff is independent of a detected outage.
+			g.retireUDP(ctx, pc)
+			if lost {
+				g.breaks++
+			}
+			if pc, dead = g.open(ctx); pc == nil {
+				return
+			}
+			opened = time.Now()
+			g.voice.changes++
+		} else if lost {
 			g.breaks++
 			g.mu.Lock()
 			if g.down.IsZero() {
@@ -476,6 +494,9 @@ func (g *gameStream) summary() (stats, []gameWindow) {
 				st.Errors, st.FirstErr = 1, "no tick replies"
 			}
 		}
+		if g.shape.voice {
+			g.voiceSummary(&st)
+		}
 		return st, nil
 	}
 	sorted := slices.Clone(got)
@@ -520,6 +541,9 @@ func (g *gameStream) summary() (stats, []gameWindow) {
 		"breaks":          float64(g.breaks),
 		"breaks_closed":   float64(g.closed),
 		"downtime_s":      g.downtime.Seconds(),
+	}
+	if g.shape.voice {
+		g.voiceSummary(&st)
 	}
 	if n := len(g.gaps); n > 0 {
 		slices.Sort(g.gaps)
@@ -804,6 +828,19 @@ func (p *prober) game(n, hz, size int, shape gameShape) stats {
 			"gap_p95_ms", "gap_p99_ms", "late_tick_pct", "reordered_pct", "over_100ms_pct", "skipped_ticks"} {
 			if v, ok := c.Extra[k]; ok {
 				st.Extra["ctl_"+k] = v
+			}
+		}
+		for k, v := range c.Extra {
+			if strings.HasPrefix(k, "voice_") {
+				st.Extra["ctl_"+k] = v
+			}
+		}
+		for k, v := range c.Marks {
+			if strings.HasPrefix(k, "voice_") {
+				if st.Marks == nil {
+					st.Marks = make(map[string][]float64)
+				}
+				st.Marks["ctl_"+k] = v
 			}
 		}
 		st.Bytes += c.Bytes

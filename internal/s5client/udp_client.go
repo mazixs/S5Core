@@ -655,6 +655,7 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 		established = append(established, "early_datagrams", early.taken, "early_dropped", early.lost)
 	}
 	slog.Info("UDP Tunnel established", established...)
+	cfg.state().spares.observeUDP(cfg, &stats)
 	opened := time.Now()
 
 	if native != nil {

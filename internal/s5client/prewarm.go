@@ -19,10 +19,12 @@ import (
 // upgrade for wss, and nothing of the obfuscation on it. A new tunnel that
 // takes it skips the transport's round trips. Every spare the client does not
 // use is an empty connection on the wire, so the rules keep them rare and
-// without a rhythm:
-//   - a spare is ordered only by a new tunnel that comes within
+// bound their lifetime:
+//   - a new tunnel can order a spare when it comes within
 //     prewarmActivity of the one before it, capped at prewarmAgeMax for
 //     WSS so periodic polls outside the spare lifetime skip the upgrade;
+//   - a regular replacement of an active UDP association can order the same
+//     single spare just ahead of the next replacement (observeUDP);
 //   - a spare that reaches its age is closed and not replaced; the age is
 //     drawn from [prewarmAgeMin, prewarmAgeMax) and stays well inside the
 //     server's 15 s handshake budget, which starts at the server's accept;
@@ -44,6 +46,7 @@ type prewarmPool struct {
 	spare   *spareConn
 	lastKey string // the key of the last new tunnel
 	lastAt  stamp
+	udp     udpCadence
 	now     func() time.Time // the wall clock: time.Now unless a test sets it
 }
 
@@ -101,7 +104,7 @@ func (p *prewarmPool) stop() {
 	p.mu.Lock()
 	p.on = false
 	p.gen++
-	p.lastKey, p.lastAt = "", stamp{}
+	p.lastKey, p.lastAt, p.udp = "", stamp{}, udpCadence{}
 	s := p.spare
 	p.spare = nil
 	p.mu.Unlock()
@@ -132,9 +135,7 @@ func (p *prewarmPool) take(cfg clientParams) (conn net.Conn, spare bool, err err
 	}
 	if busy && !p.dialing {
 		p.dialing = true
-		spareCfg := cfg
-		spareCfg.sessionCtx = p.ctx
-		go p.fill(spareCfg, key, p.gen)
+		go p.fill(forSpare(p.ctx, cfg), key, p.gen)
 	}
 	p.mu.Unlock()
 
@@ -146,6 +147,84 @@ func (p *prewarmPool) take(cfg clientParams) (conn net.Conn, spare bool, err err
 	}
 	conn, err = dialServer(cfg)
 	return conn, false, err
+}
+
+// A spare belongs to the pool. Release references to any setup buffer
+// and the short-lived retry deadline of the request that ordered it.
+func forSpare(ctx context.Context, cfg clientParams) clientParams {
+	cfg.sessionCtx, cfg.retryDialCtx = ctx, nil
+	cfg.setup, cfg.requestSent, cfg.probeOffer = nil, nil, nil
+	return cfg
+}
+
+type udpCadence struct {
+	key string
+	at  stamp
+	gap time.Duration
+}
+
+// Observe successful opens only. Three associations must show two matching
+// intervals. There is one record per client, with no application addresses.
+// A quiet poll cannot start a second connection.
+func (p *prewarmPool) observeUDP(cfg clientParams, stats *assocStats) {
+	if !cfg.Prewarm || cfg.sessionCtx == nil || cfg.via != nil || cfg.IngressRotation {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.on {
+		return
+	}
+	key := spareKey(cfg)
+	now := p.stamp()
+	prev := p.udp
+	p.udp = udpCadence{key: key, at: now}
+	gap := prev.at.since(now)
+	if prev.key != key || gap < 30*time.Second || gap > 2*time.Minute {
+		return
+	}
+	p.udp.gap = gap
+	if gap-prev.gap > time.Second || prev.gap-gap > time.Second {
+		return
+	}
+	go p.beforeUDP(cfg.sessionCtx, forSpare(p.ctx, cfg), stats, p.udp)
+}
+
+func (p *prewarmPool) beforeUDP(ctx context.Context, cfg clientParams, stats *assocStats, next udpCadence) {
+	// Sample the previous two seconds just before the expected handoff.
+	// No timers or extra counters run on the packet path.
+	t := time.NewTimer(next.gap - 4*time.Second)
+	defer t.Stop()
+	wait := func() bool {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-cfg.sessionCtx.Done():
+			return false
+		case <-t.C:
+			return true
+		}
+	}
+	if !wait() {
+		return
+	}
+	start := stats.totals()
+	t.Reset(2 * time.Second)
+	if !wait() {
+		return
+	}
+	recent := stats.totals().minus(start)
+	if recent.sent < 20 || recent.received < 20 || spareKey(cfg.attempt()) != next.key {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.on || p.udp != next || p.lastKey != next.key || p.spare != nil || p.dialing ||
+		ctx.Err() != nil || next.at.since(p.stamp()) >= next.gap {
+		return
+	}
+	p.dialing = true
+	go p.fill(cfg, next.key, p.gen)
 }
 
 func (p *prewarmPool) fill(cfg clientParams, key string, gen uint64) {
@@ -173,8 +252,7 @@ func (p *prewarmPool) fill(cfg clientParams, key string, gen uint64) {
 	p.mu.Unlock()
 }
 
-// expire closes a spare that reached its age unused. Nothing replaces it:
-// only a new tunnel orders a spare.
+// expire closes an unused spare without requesting another.
 func (p *prewarmPool) expire(s *spareConn) {
 	p.mu.Lock()
 	if p.spare != s {

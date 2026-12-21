@@ -208,6 +208,66 @@ func TestSparseWSSPollsSkipSpareUntilTrafficResumes(t *testing.T) {
 	})
 }
 
+func TestRepeatedUDPHandoffUsesOneSpareOnlyWithLiveTraffic(t *testing.T) {
+	for _, scenario := range []string{"active", "quiet", "irregular", "different node", "closed", "disabled", "unused"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				server := newCountingServer(t)
+				var p prewarmPool
+				cfg := prewarmParams(scenario != "disabled")
+				cfg.WSUrl = "wss://198.51.100.3/ws"
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				cfg.sessionCtx = ctx
+				startPool(t, &p, cfg)
+				var stats assocStats
+				for i := range 3 {
+					if i == 1 && scenario == "different node" {
+						cfg.WSUrl = "wss://198.51.100.4/ws"
+					}
+					if _, spare := tunnel(t, &p, cfg); spare {
+						t.Fatal("predicted a handoff without two matching intervals")
+					}
+					p.observeUDP(cfg, &stats)
+					if i < 2 {
+						time.Sleep(time.Minute - prewarmRTT)
+						if i == 0 && scenario == "irregular" {
+							time.Sleep(7 * time.Second)
+						}
+					}
+				}
+				time.Sleep(57 * time.Second)
+				stats.sent.Add(40)
+				if scenario != "quiet" {
+					stats.received.Add(40)
+				}
+				if scenario == "closed" {
+					cancel()
+				}
+				time.Sleep(3 * time.Second)
+				synctest.Wait()
+				if scenario == "active" {
+					if _, spare := tunnel(t, &p, cfg); !spare {
+						t.Fatal("missed regular handoff")
+					}
+				} else if scenario != "unused" && server.count() != 3 {
+					t.Fatalf("unnecessary dials: %d", server.count())
+				}
+				time.Sleep(3 * time.Minute)
+				synctest.Wait()
+				noSpare(t, &p)
+				want := 3
+				if scenario == "active" || scenario == "unused" {
+					want++
+				}
+				if got := server.count(); got != want {
+					t.Fatalf("dials=%d, want %d", got, want)
+				}
+			})
+		})
+	}
+}
+
 func TestASpareSavesTheDial(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		server := newCountingServer(t)

@@ -193,6 +193,7 @@ func (p *prober) suite(scale float64) []scenario {
 		{"udp/sweep-20mbit", func() stats { return p.udpStream(sweepN(20), 1200, 20) }},
 		{"udp/sweep-40mbit", func() stats { return p.udpStream(sweepN(40), 1200, 40) }},
 		// An hour at scale 1 of 64 ticks a second, 200 bytes each way (game.go).
+		{"game/voice-50hz-120b", func() stats { return p.game(n(50*3600), 50, 120, gameShape{voice: true}) }},
 		{"game/64hz-200b", func() stats { return p.game(n(64*3600), 64, 200, gameShape{}) }},
 		{quicTicksName, func() stats { return p.game(n(64*3600), 64, 200, gameShape{quic: true}) }},
 		{"game/tcp-64hz-200b", func() stats { return p.game(n(64*3600), 64, 200, gameShape{tcp: true}) }},
