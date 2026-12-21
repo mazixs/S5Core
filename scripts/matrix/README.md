@@ -4,6 +4,10 @@ The pipeline compares direct connections with fixed S5Core builds on local,
 emulated and WAN paths. It records content checks, latency, throughput, resource
 usage and unrelated load.
 
+Run `python3 scripts/matrix/game_recovery.py` for the
+[offline UDP loss and deadline comparison](../../docs/benchmarks/game-loss-recovery-2026-12-21.md).
+It prints CSV and uses no live endpoints.
+
 See [the complete command reference and measurement methodology](details.md)
 (in Russian) and the example plans in [plans](plans).
 
