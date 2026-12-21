@@ -7,8 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The optional [s5dns forwarder](cmd/s5dns) tries a pinned HTTPS
+  resolver first. On failure it can reach Quad9 through one or two
+  local SOCKS relays. Valid negative answers stay with the primary.
+- The [client SDK](docs/guides/sdk.md) supports explicit routes through
+  two to four authenticated servers, per-application local access
+  and a socket control callback for a selected uplink.
+- The separate [s5session SDK](docs/guides/sdk.md#bidirectional-sessions)
+  provides revocable bidirectional services, loopback TCP forwarding
+  and authenticated reverse SOCKS. It supports shared and isolated
+  streams, path renewal, migration and short in-memory recovery.
+  It requires mutual TLS at dedicated endpoints.
+- Debug logs can show complete early WebSocket frames per connection.
+  Optional TCP wait reports and Linux per-socket UDP drop counts help
+  distinguish a slow reader from network or queue delays.
+- The [voice handoff benchmark](docs/benchmarks/voice-handoff-2026-12-22.md)
+  measures missed deadlines and reordering after a UDP socket change.
+
+### Changed
+
+- Apply TCP packet size limits, native UDP recovery and bounded fallback
+  queues automatically on shared tunnels. Current peers negotiate
+  two-packet delivery for oversized UDP payloads. Older peers keep
+  stream fallback. No game-specific configuration is required.
+- Use the existing spare connection for predictable UDP socket changes
+  while two-way traffic continues. Idle polls do not trigger this behavior.
+- A busy Linux UDP socket can request more receive capacity after
+  observed drops. The process limits growth to two socket allowances.
+- Update the Go toolchain and keep the pinned ohmyGO development
+  checks outside the runtime module graph.
+
 ### Fixed
 
+- Bound incomplete SOCKS handshakes and half-closed transfers, preserve
+  late UDP replies during an early port retry and retain diagnostic
+  evidence of unclean shutdowns.
+- Reject short WebSocket upgrade and early frame writes. Preserve
+  connection and certificate checks across a change of ingress IP.
 - With `INGRESS_FALLBACKS`, reserve half the handshake budget for checks
   and a safe retry when the active IP does not answer. Canceled dials no
   longer trigger ingress probes.

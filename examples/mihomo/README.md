@@ -68,3 +68,47 @@ outage test with your actual routes and deadlines.
 If applications use Linux TUN, also test what happens when the device
 disappears. The [isolated output filter example](locked-client.md)
 shows both physical routes and a check for direct packets during restart.
+
+## Two transports on the first host
+
+For a host offering WSS and obfs, order the group as primary WSS,
+primary obfs, secondary obfs. Use separate loopback ports and keep
+both primary clients' IP lists limited to the primary identity. The
+secondary client has its own credentials. Exclude `DIRECT` from
+this group. An outer selector can refer to the group by name.
+
+In an isolated [Mihomo v1.19.35](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.35)
+test with S5Core at `ab85f1f`, the group used a local HTTPS 204 target,
+a 6 s timeout, lazy checks and two failed attempts. The origin reported
+a distinct source IP for each server. Both TCP and UDP were verified.
+The figures include time until the next test request. They describe
+individual observations.
+
+| Event | 30 s interval | 10 s interval |
+| --- | ---: | ---: |
+| First local WSS client stopped, primary obfs available | 0.39 s | 0.42 s |
+| Primary host stopped, its local obfs client still running | 28.90 s | 9.04 s |
+| Primary restored, new connections back on WSS | 28.40 s | 7.86 s |
+
+A local SOCKS endpoint can still accept TCP after its server goes away.
+In this version the [SOCKS client](https://github.com/MetaCubeX/mihomo/blob/v1.19.35/transport/socks5/socks5.go#L264-L275)
+reads the CONNECT response header without checking its status before
+reading the address. Repeated application failures did not always cause
+immediate failover. A periodic end-to-end check remains important.
+Shortening the interval from 30 s to 10 s triples the scheduled check
+rate while the group is in use.
+
+In another case, two silent ingress addresses left WSS on the same
+host via a third IP after 2.77 s. With all three silent, new TCP and
+UDP requests reached the secondary in 12.63 s. A held TCP connection
+there survived primary recovery. With neither exit running, neither
+TCP nor UDP reached the destination.
+
+The optional local DNS forwarder reached an isolated Quad9 fixture
+through the secondary when both the primary DNS endpoint and all
+primary ingress IPs stopped answering. The first fresh name took
+4.05 s. A different name took 2 ms. With working primary DNS, no
+backup query was observed. NXDOMAIN and REFUSED stayed local to the
+chosen resolver, and a private suffix never left the forwarder.
+No system resolver requests were observed. This used synthetic addresses
+and a private test CA, with no route to the public Internet.

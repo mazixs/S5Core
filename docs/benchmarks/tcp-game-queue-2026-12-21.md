@@ -66,3 +66,36 @@ missing application messages are different counters. These short runs
 do not establish the cause of lag on any particular home network.
 Repeat with the actual uplink, application and traffic mix before
 changing router settings.
+
+## Does marking UDP help TCP game updates?
+
+The automatic client at `ab85f1f` sent simultaneous 200-byte TCP and UDP
+ticks at 64 Hz through obfs in the same four isolated networks. Its SDK
+`TunnelControl` hook set IPv4 DSCP CS4 only on upstream UDP sockets in the
+two marked runs. No router or production default changed. A receiver on
+the ingress counted the DSCP bits before decapsulation. The priority
+queue put marked UDP into a 12,000-byte FIFO ahead of an ordinary
+258,000-byte FIFO. The other two queues used the limits above.
+
+The upload ran from second 4 to 15. The table covers ticks scheduled
+from second 5 up to second 15. Each row represents one run. The origin
+measured upload throughput over the middle nine seconds and confirmed
+the final byte count. Both tick streams had idle p99 below 52 ms.
+
+| Queue | Marked UDP at ingress | TCP p99 | UDP p99 | TCP / UDP received of 640 | Upload, Mbit/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| FIFO | 0/1,275 | 1,425.35 ms | 769.64 ms | 640 / 638 | 2.452 |
+| FIFO with CS4 | 1,276/1,276 | 1,429.76 ms | 769.85 ms | 640 / 639 | 2.455 |
+| Priority for CS4 | 1,276/1,276 | 1,471.85 ms | 54.46 ms | 640 / 640 | 2.317 |
+| FQ-CoDel | 0/1,275 | 54.62 ms | 55.30 ms | 640 / 640 | 2.450 |
+
+The DSCP count covers all received outer UDP packets, including probes,
+for the whole session. No TCP packet carried CS4. With priority for CS4,
+every loaded TCP tick exceeded 100 ms. With FQ-CoDel, neither stream
+had a loaded tick over 100 ms. A marked packet still waited in line
+when the bottleneck ignored the mark.
+
+These results favor per-flow queue management at the bottleneck. They
+give no reason to mark every UDP flow globally. A physical Wi-Fi test
+still needs to check WMM mapping, contention and the effect on other
+traffic. The virtual link has no radio or access point.

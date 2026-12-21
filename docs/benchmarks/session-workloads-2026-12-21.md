@@ -73,3 +73,29 @@ repeatable failure of the first request, game, idle or reconnect checks.
 No detector, website challenge, exit reputation, mobile radio, physical
 MIPS or ARM behavior was measured. These data describe local performance
 and connection lifecycle only.
+
+## Per-connection early frame counts
+
+The follow-up at `ab85f1f` repeated the WSS sequence on the same isolated
+40 ms topology with [early frame diagnostics](../guides/operations.md#early-websocket-writes).
+Every run closed 25 TCP and one UDP tunnel, verified the transfers,
+received 1,024/1,024 game replies, resumed after 42 seconds and finished
+five reconnects. No setup failure was recorded.
+
+| Server | Prewarm | Spares used | Early connections | Frames | Payload bytes | WS bytes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Auto | On | 20 | 5 | 10 | 1873 | 1953 |
+| Auto | Off | 0 | 25 | 50 | 9266 | 9648 |
+| Off | Off | 0 | 0 | 0 | 0 | 0 |
+
+All 30 early connections completed the upgrade and read peer data. Each
+sent two complete frames before observing the upgrade result. The first
+connection must learn the server capability. Spares finish the upgrade
+before use. The count excludes TLS and TCP headers. A regression test
+also forces an incomplete write and checks that it cannot advance the
+upgrade or add to the frame totals.
+
+These are aggregates for three synthetic sequences. Background build
+load was uncontrolled. The comparison measures frame accounting and
+correct delivery. It supplies no basis for a site-specific service
+profile or for predicting performance on a physical path.
