@@ -181,6 +181,9 @@ type ServerOptions struct {
 	WSEarlyData string
 	// UDPDiagnosticsInterval enables per-association UDP reports when nonzero.
 	UDPDiagnosticsInterval time.Duration
+	// UDPFastEgressRetry gives short single-target probes one earlier
+	// source port change. Use only on a dedicated game server.
+	UDPFastEgressRetry bool
 }
 
 // DefaultConfig returns a configuration with sensible defaults.
