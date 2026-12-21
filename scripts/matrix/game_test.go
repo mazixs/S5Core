@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -8,6 +9,49 @@ import (
 	"testing"
 	"time"
 )
+
+type tickReply struct {
+	from *net.UDPAddr
+	wire []byte
+}
+
+type tickReplies struct {
+	tickConn
+	packets []tickReply
+}
+
+func (r *tickReplies) ReadFrom(buf []byte) (int, net.Addr, error) {
+	if len(r.packets) == 0 {
+		return 0, nil, io.EOF
+	}
+	first := r.packets[0]
+	r.packets = r.packets[1:]
+	return copy(buf, first.wire), first.from, nil
+}
+
+func TestGameCountsOnlyEchoesOfItsOwnTicks(t *testing.T) {
+	g := newGameStream(&prober{}, "", 4, 64, 200, gameShape{})
+	g.dest = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 7777}
+	wrong := &net.UDPAddr{IP: g.dest.IP, Port: 8888}
+	r := new(tickReplies)
+	for seq, from := range []*net.UDPAddr{wrong, g.dest, g.dest, g.dest} {
+		at := g.epoch.UnixNano()
+		if seq != 2 {
+			g.sentAt[seq].Store(at)
+		}
+		if seq == 1 {
+			at--
+		}
+		buf := make([]byte, g.size)
+		binary.BigEndian.PutUint64(buf, uint64(seq))
+		binary.BigEndian.PutUint64(buf[8:], uint64(at))
+		r.packets = append(r.packets, tickReply{from, buf})
+	}
+	g.receive(r)
+	if g.rtt[0] != -1 || g.rtt[1] != -1 || g.rtt[2] != -1 || g.rtt[3] < 0 {
+		t.Fatalf("unexpected ticks %v", g.rtt)
+	}
+}
 
 func TestGameFailuresBeforeFirstReply(t *testing.T) {
 	g := newGameStream(&prober{}, "", 2, 64, 200, gameShape{})

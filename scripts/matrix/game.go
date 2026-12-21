@@ -92,7 +92,10 @@ type gameStream struct {
 	n, size  int
 	gap      time.Duration
 	shape    gameShape
-	rtt      []int32 // microseconds by sequence number, -1 until the echo arrives, tickPaused if not sent
+	dest     *net.UDPAddr
+	epoch    time.Time
+	sentAt   []atomic.Int64 // monotonic offset plus epoch, echoed with the sequence number
+	rtt      []int32        // microseconds by sequence number, -1 until the echo arrives, tickPaused if not sent
 	offered  int
 	paused   int
 	skipped  int
@@ -119,7 +122,7 @@ type gameStream struct {
 
 func newGameStream(p *prober, socks string, n, hz, size int, shape gameShape) *gameStream {
 	g := &gameStream{p: p, socks: socks, n: n, size: size, gap: time.Second / time.Duration(hz), shape: shape, rtt: make([]int32, n),
-		gaps: make([]time.Duration, 0, n), began: make(chan time.Time, 1)}
+		epoch: time.Now(), sentAt: make([]atomic.Int64, n), gaps: make([]time.Duration, 0, n), began: make(chan time.Time, 1)}
 	for i := range g.rtt {
 		g.rtt[i] = -1
 	}
@@ -225,20 +228,27 @@ func (g *gameStream) open(ctx context.Context) (tickConn, <-chan struct{}) {
 func (g *gameStream) receive(pc tickConn) {
 	buf := make([]byte, 65535)
 	for {
-		m, _, err := pc.ReadFrom(buf)
+		m, from, err := pc.ReadFrom(buf)
 		if err != nil {
 			return
 		}
-		if m != g.size {
+		if m != g.size || m < 16 {
 			continue
 		}
-		seq := int(binary.BigEndian.Uint64(buf))
-		if seq < 0 || seq >= g.n {
+		if g.dest != nil {
+			peer, ok := from.(*net.UDPAddr)
+			if !ok || peer.Port != g.dest.Port || !peer.IP.Equal(g.dest.IP) || peer.Zone != g.dest.Zone {
+				continue
+			}
+		}
+		seq := binary.BigEndian.Uint64(buf)
+		sent := int64(binary.BigEndian.Uint64(buf[8:]))
+		if seq >= uint64(g.n) || sent == 0 || sent != g.sentAt[seq].Load() {
 			continue
 		}
 		now := time.Now()
-		rtt := now.Sub(time.Unix(0, int64(binary.BigEndian.Uint64(buf[8:]))))
-		g.recordEcho(seq, now, rtt)
+		rtt := now.Sub(g.epoch) - time.Duration(sent-g.epoch.UnixNano())
+		g.recordEcho(int(seq), now, rtt)
 	}
 }
 
@@ -299,6 +309,18 @@ func (g *gameStream) last() time.Time {
 }
 
 func (g *gameStream) run(ctx context.Context) {
+	if !g.shape.tcp && !g.shape.quic {
+		addr, err := net.ResolveUDPAddr("udp", g.p.o.UDPEcho)
+		if err != nil {
+			g.fail(err)
+			return
+		}
+		if addr.Port == 0 || addr.IP.IsUnspecified() || len(addr.IP) == 0 {
+			g.fail(errors.New("game requires a concrete UDP echo address and port"))
+			return
+		}
+		g.dest = addr
+	}
 	// Account for any last packet already read when the socket closes.
 	defer g.receivers.Wait()
 	pc, dead := g.open(ctx)
@@ -306,10 +328,6 @@ func (g *gameStream) run(ctx context.Context) {
 		return
 	}
 	opened := time.Now()
-	var dst net.Addr
-	if !g.shape.tcp && !g.shape.quic {
-		dst, _ = net.ResolveUDPAddr("udp", g.p.o.UDPEcho)
-	}
 	msg := make([]byte, g.size)
 	start := time.Now()
 	g.began <- start
@@ -373,8 +391,10 @@ func (g *gameStream) run(ctx context.Context) {
 			opened = time.Now()
 		}
 		binary.BigEndian.PutUint64(msg, uint64(i))
-		binary.BigEndian.PutUint64(msg[8:], uint64(time.Now().UnixNano()))
-		if _, err := pc.WriteTo(msg, dst); err != nil {
+		sent := g.epoch.UnixNano() + time.Since(g.epoch).Nanoseconds()
+		g.sentAt[i].Store(sent)
+		binary.BigEndian.PutUint64(msg[8:], uint64(sent))
+		if _, err := pc.WriteTo(msg, g.dest); err != nil {
 			g.fail(err)
 			if g.shape.tcp {
 				// A partial tick can never be followed by a fresh one.
@@ -776,7 +796,10 @@ func (p *prober) game(n, hz, size int, shape gameShape) stats {
 	}
 	if ctl != nil {
 		c, cw := ctl.summary()
-		st.Extra["ctl_p50_ms"], st.Extra["ctl_p99_ms"], st.Extra["ctl_max_ms"] = c.P50, c.P99, c.Max
+		st.Extra["ctl_received_ticks"], st.Extra["ctl_errors"] = float64(c.N), float64(c.Errors)
+		if c.N != 0 {
+			st.Extra["ctl_p50_ms"], st.Extra["ctl_p99_ms"], st.Extra["ctl_max_ms"] = c.P50, c.P99, c.Max
+		}
 		for _, k := range []string{"loss_pct", "p999_ms", "jitter_ms", "spike_pct", "spikes_per_hour", "freezes", "longest_gap_ms", "breaks",
 			"gap_p95_ms", "gap_p99_ms", "late_tick_pct", "reordered_pct", "over_100ms_pct", "skipped_ticks"} {
 			if v, ok := c.Extra[k]; ok {
