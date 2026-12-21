@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -11,6 +12,19 @@ import (
 	"testing"
 	"time"
 )
+
+func TestPrinterReportsClosedOutput(t *testing.T) {
+	r, w := io.Pipe()
+	r.Close()
+	defer w.Close()
+	for _, asJSON := range []bool{false, true} {
+		out := newPrinter(w, asJSON)
+		out.matrix([]row{{}})
+		if !errors.Is(out.err, io.ErrClosedPipe) {
+			t.Errorf("json=%v: %v", asJSON, out.err)
+		}
+	}
+}
 
 // loopbackServer runs the server on an ephemeral port and returns the port.
 func loopbackServer(t *testing.T) int {

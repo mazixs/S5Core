@@ -405,6 +405,9 @@ func openSessionJournal(cfg Config, boot string) (*sessionJournal, error) {
 		opts.MaxAge = DefaultSessionLogMaxAge
 	}
 	prev := logging.LastEvent(cfg.SessionLogFile)
+	// Preserve the fragment using the normal retention policy. Otherwise
+	// process_start would be appended inside the interrupted JSON line.
+	opts.RotateOnOpen = prev == logging.IncompleteEvent
 	file, err := logging.OpenRotating(opts)
 	if err != nil {
 		return nil, fmt.Errorf("SESSION_LOG_FILE is not usable: %w", err)

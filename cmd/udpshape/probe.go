@@ -61,9 +61,17 @@ func probeMain(args []string) error {
 		fmt.Fprintf(os.Stderr, "udpshape: sustain %s@%d to %s, %g pps for %s\n",
 			c.form.name, c.size, netip.AddrPortFrom(cfg.host, uint16(c.port)), cfg.rate,
 			time.Duration(float64(cfg.count)/cfg.rate*float64(time.Second)).Round(time.Second))
-		total, err := runSustain(ctx, cfg, out.window)
+		total, err := runSustain(ctx, cfg, func(r row) {
+			out.window(r)
+			if out.err != nil {
+				stop()
+			}
+		})
+		if out.err != nil {
+			return out.err
+		}
 		out.total(total)
-		return interrupted(err)
+		return errors.Join(interrupted(err), out.err)
 	}
 
 	n := len(cfg.cells)
@@ -72,7 +80,7 @@ func probeMain(args []string) error {
 		(time.Duration(float64(cfg.count)/cfg.rate*float64(time.Second)) + cfg.drain).Round(100*time.Millisecond))
 	rows, err := runMatrix(ctx, cfg)
 	out.matrix(rows)
-	return interrupted(err)
+	return errors.Join(interrupted(err), out.err)
 }
 
 func interrupted(err error) error {
@@ -636,6 +644,7 @@ type printer struct {
 	w      io.Writer
 	json   *json.Encoder
 	header bool
+	err    error
 }
 
 func newPrinter(w io.Writer, asJSON bool) *printer {
@@ -652,7 +661,9 @@ const (
 )
 
 func (p *printer) printf(format string, a ...any) {
-	_, _ = fmt.Fprintf(p.w, format, a...)
+	if p.err == nil {
+		_, p.err = fmt.Fprintf(p.w, format, a...)
+	}
 }
 
 func (p *printer) matrix(rows []row) {
@@ -660,8 +671,11 @@ func (p *printer) matrix(rows []row) {
 		p.printf(matrixFmt, "port", "form", "size", "sent", "srv_recv", "replies", "up%", "down%", "rtt_p50", "rtt_p95", "")
 	}
 	for _, r := range rows {
+		if p.err != nil {
+			return
+		}
 		if p.json != nil {
-			_ = p.json.Encode(r)
+			p.err = p.json.Encode(r)
 			continue
 		}
 		p.printf(matrixFmt, r.Port, r.Form, r.Size, r.Sent, orQ(r.ServerReceived), r.Replies,
@@ -670,8 +684,11 @@ func (p *printer) matrix(rows []row) {
 }
 
 func (p *printer) window(r row) {
+	if p.err != nil {
+		return
+	}
 	if p.json != nil {
-		_ = p.json.Encode(r)
+		p.err = p.json.Encode(r)
 		return
 	}
 	if !p.header {

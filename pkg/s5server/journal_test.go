@@ -241,6 +241,25 @@ func TestTheJournalWritesOneLinePerConnectionAndNoSecrets(t *testing.T) {
 	}
 }
 
+func TestRestartAfterPartialStopPreservesTheNewRecord(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sessions.jsonl")
+	if err := os.WriteFile(path, []byte(`{"event":"process_stop","seq":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	j, err := openSessionJournal(Config{SessionLog: SessionLogAll, SessionLogFile: path}, "fresh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	j.Write("INFO", "process_start", func(l *logging.Line) { l.Str("boot", "fresh") })
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	lines := readJournal(t, path)
+	if j.prev != logging.IncompleteEvent || len(lines) != 1 || lines[0]["event"] != "process_start" {
+		t.Fatalf("previous event %q, restart records %v", j.prev, lines)
+	}
+}
+
 func TestTheJournalIsOffByDefaultAndNeedsAFile(t *testing.T) {
 	if DefaultConfig().SessionLog != "" {
 		t.Fatal("the journal is on by default")

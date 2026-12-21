@@ -31,6 +31,19 @@ counts and volume can still correlate activity.
 | Account database | Persistent user records, credentials, quotas and traffic totals. Reload and validation errors use zero-based record positions where available. | Restrict permissions and backups. Never attach the account file to an incident. |
 | Other services | Router, reverse proxy, DNS service, crash dumps, SDK loggers and capture tools have independent outputs. | Check their own policies. Service log settings do not sanitize them. |
 
+## Interrupted writes
+
+The server checks the final JSON record before reopening its session
+journal. If the record is invalid or has no terminating newline, the server
+archives the damaged file under the normal retention policy, starts a new
+file and sets `prev_unclean`. A partial `process_stop` cannot mark a clean
+shutdown. Existing complete journals still support appending.
+
+The UDP measurement tool reports output errors to the caller. A full
+disk ends the run so missing measurements cannot pass as a complete
+report. Its optional log contains test identifiers and addresses. Keep
+the file private and set a retention period before recording.
+
 ## Local verification
 
 A two-host Linux fixture exercised TCP and UDP, a rejected password, a full
