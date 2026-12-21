@@ -46,6 +46,14 @@ const (
 // Config describes the local SOCKS5 listener and the upstream tunnel.
 // Start uses only the settings supplied by the caller.
 type Config struct {
+	// TunnelControl runs before connect on each upstream TCP and native
+	// UDP socket, including replacements. It follows net.Dialer.Control
+	// semantics. An error aborts that socket. Use literal ingress IPs so
+	// dialing cannot trigger resolver sockets outside this callback.
+	// The SDK caller must handle concurrent invocations. Local SOCKS
+	// listeners and application sockets are outside its scope.
+	TunnelControl func(network, address string, c syscall.RawConn) error `env:"-" json:"-"`
+
 	MaxConnections   int    `env:"CLIENT_MAX_CONNECTIONS" envDefault:"1024"`
 	ListenAddr       string `env:"CLIENT_LISTEN_ADDR" envDefault:"127.0.0.1:1080"`
 	ServerAddr       string `env:"SERVER_ADDR" envDefault:""`
@@ -303,6 +311,11 @@ func prepareConfig(cfg *clientParams) error {
 	}
 	if cfg.ServerAddr == "" {
 		return errors.New("SERVER_ADDR is required")
+	}
+	if cfg.TunnelControl != nil {
+		if err := checkControlledIngress(*cfg); err != nil {
+			return err
+		}
 	}
 	if len(cfg.PSK) != 32 {
 		return errors.New("OBFS_PSK must be exactly 32 bytes")

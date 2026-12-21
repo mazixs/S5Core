@@ -49,6 +49,26 @@ type ingressEndpoint struct {
 	wsDialer   *ws.Dialer
 }
 
+// A Dialer.Control callback only runs after address resolution.
+func checkControlledIngress(cfg clientParams) error {
+	addr, err := netip.ParseAddrPort(cfg.ServerAddr)
+	if err != nil || addr.Port() == 0 || !validIngressIP(addr.Addr()) {
+		return errors.New("TunnelControl requires a literal IP and port in ServerAddr")
+	}
+	if cfg.WSUrl == "" || cfg.Transport == string(transportObfs) {
+		return nil
+	}
+	u, err := redactedurl.Parse(cfg.WSUrl)
+	if err != nil {
+		return fmt.Errorf("invalid WSUrl with TunnelControl: %w", err)
+	}
+	ip, err := netip.ParseAddr(u.Hostname())
+	if err != nil || !validIngressIP(ip) {
+		return errors.New("TunnelControl requires a literal IP in WSUrl, set ServerName for TLS")
+	}
+	return nil
+}
+
 func ingressEndpoints(cfg clientParams) ([]ingressEndpoint, error) {
 	option, list, limit := "INGRESS_FALLBACKS", strings.TrimSpace(cfg.IngressFallbacks), maxIngressFallbacks
 	if cfg.IngressRotation {

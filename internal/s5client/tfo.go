@@ -70,12 +70,27 @@ func dialTCP(ctx context.Context, cfg clientParams) (net.Conn, error) {
 		defer cancel()
 	}
 	key := nativeKey(cfg)
-	if !cfg.fastOpen() || cfg.state().fastOpenRested(key) {
-		return dialOutbound(ctx, "tcp", cfg.ServerAddr)
+	fast := cfg.fastOpen() && !cfg.state().fastOpenRested(key)
+	dial := dialOutbound
+	if fast {
+		dial = dialFastOpen
 	}
-	c, err := dialFastOpen(ctx, "tcp", cfg.ServerAddr)
-	if err != nil {
-		return nil, err
+	if control := cfg.TunnelControl; control != nil {
+		d := net.Dialer{Control: control}
+		if fast {
+			enable := tcptune.DialFastOpen(fastOpenRefused)
+			d.Control = func(network, address string, raw syscall.RawConn) error {
+				if err := control(network, address, raw); err != nil {
+					return err
+				}
+				return enable(network, address, raw)
+			}
+		}
+		dial = d.DialContext
+	}
+	c, err := dial(ctx, "tcp", cfg.ServerAddr)
+	if err != nil || !fast {
+		return c, err
 	}
 	deadline, bounded := ctx.Deadline()
 	return newFastOpenConn(c, cfg.state(), key, deadline, bounded), nil

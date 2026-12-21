@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -23,6 +24,8 @@ type DialOpts struct {
 	// ConnectTimeout limits the underlying dial, including name resolution.
 	// Zero uses the caller's deadline. TLS and HTTP retain their own budget.
 	ConnectTimeout time.Duration
+	// Control is passed to the underlying TCP net.Dialer on all TLS paths.
+	Control func(network, address string, c syscall.RawConn) error
 	// Host overrides the Host header (optional, for domain fronting).
 	Host string
 	// ServerName is the name sent in SNI and verified against the
@@ -205,7 +208,7 @@ func newGorillaDialer(opts DialOpts, ownTLS bool) (*websocket.Dialer, string, ht
 		Subprotocols:     namedSubprotocols(opts.Subprotocols),
 		HandshakeTimeout: wsHandshakeTimeout,
 		WriteBufferSize:  writeBufferSize(opts.WriteBufferSize),
-		NetDialContext:   (&net.Dialer{Timeout: opts.ConnectTimeout}).DialContext,
+		NetDialContext:   (&net.Dialer{Timeout: opts.ConnectTimeout, Control: opts.Control}).DialContext,
 	}
 
 	headers := make(http.Header)
@@ -255,6 +258,7 @@ func newGorillaDialer(opts DialOpts, ownTLS bool) (*websocket.Dialer, string, ht
 				PinSHA256:      opts.PinSHA256,
 				SessionCache:   opts.utlsSessionCache,
 				ConnectTimeout: opts.ConnectTimeout,
+				Control:        opts.Control,
 			})
 		}
 	} else {
@@ -296,7 +300,7 @@ func newGorillaDialer(opts DialOpts, ownTLS bool) (*websocket.Dialer, string, ht
 			tlsCfg.VerifyConnection = pinCheck
 		}
 		if ownTLS && u.Scheme == "wss" {
-			dialer.NetDialTLSContext = dialTLS(tlsCfg, opts.ConnectTimeout)
+			dialer.NetDialTLSContext = dialTLS(tlsCfg, dialer.NetDialContext)
 		} else {
 			dialer.TLSClientConfig = tlsCfg
 		}
@@ -307,9 +311,9 @@ func newGorillaDialer(opts DialOpts, ownTLS bool) (*websocket.Dialer, string, ht
 // dialTLS is the handshake gorilla performs itself (client.go,
 // tls_handshake.go): same configuration, same session cache, same
 // ClientHello.
-func dialTLS(cfg *tls.Config, connectTimeout time.Duration) func(context.Context, string, string) (net.Conn, error) {
+func dialTLS(cfg *tls.Config, dial func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		raw, err := (&net.Dialer{Timeout: connectTimeout}).DialContext(ctx, network, addr)
+		raw, err := dial(ctx, network, addr)
 		if err != nil {
 			return nil, err
 		}

@@ -134,6 +134,39 @@ The SDK uses caller-supplied settings. Its defaults contain no upstream,
 credentials, or profile. Keep the listener on loopback for local applications,
 as it accepts SOCKS5 connections without local authentication.
 
+### Choose the uplink for tunnel sockets
+
+The optional Go-only `Config.TunnelControl` hook runs after creating each
+upstream socket and before connecting it. Its signature matches
+`net.Dialer.Control`. It covers TCP, Fast Open, WS, WSS, ingress retries,
+prewarmed connections and native UDP route changes. A failure prevents
+that socket from connecting. Another candidate may be tried under the
+same policy. If native UDP is unavailable, the association can still use
+the controlled TCP tunnel.
+
+Use numeric IPs in `ServerAddr` and the active `WSUrl`. Use `ServerName`
+and `WSHost` for their normal TLS and HTTP identities. DNS resolution by
+a dialer would occur before control of its descriptor. The hook does not
+apply to local listeners, OS resolvers or a separately launched DNS proxy.
+
+```go
+// protect is supplied by the embedding application.
+func controlUplink(protect func(uintptr) error) func(string, string, syscall.RawConn) error {
+    return func(_, _ string, raw syscall.RawConn) error {
+        var protectErr error
+        if err := raw.Control(func(fd uintptr) { protectErr = protect(fd) }); err != nil {
+            return err
+        }
+        return protectErr
+    }
+}
+```
+
+Set `cfg.TunnelControl = controlUplink(protect)` before `Start`. The
+callback may run concurrently. Return promptly, propagate a failed OS
+operation and never retain or close the descriptor. See the [Android
+integration scope](../design/android-client.md) for VPN-specific limits.
+
 ## Embed the server in a Go application
 
 The module requires Go 1.27.0 or newer, and its `go.mod` sets `toolchain go1.27.5`.
