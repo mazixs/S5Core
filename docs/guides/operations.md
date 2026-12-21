@@ -230,6 +230,22 @@ For the direct TCP transport the client can also identify an explicit socket dia
 
 A timeout can result from packet loss in either direction, a slow or unavailable peer, or filtering. To narrow it down, compare the client event with observations at the VPS at the same time. A successful WSS upgrade still leaves application data delivery and the separate native UDP path to verify.
 
+### Early WebSocket writes
+
+With debug logging enabled, each connection opened through the early
+WebSocket dialer emits one `WebSocket early data summary` on close.
+`frames` counts complete frames whose writes started while the client
+was still waiting for the upgrade. `payload_bytes` sums their contents
+and `frame_bytes` includes the WebSocket headers and masks. These counts
+exclude the HTTP request, TLS and network transport. They measure local
+writes. Delivery requires a separate application check.
+
+`upgraded` reports a completed upgrade and `answered` records a successful
+read of peer data. An early dial can have zero early frames when the
+upgrade finishes before the first write. An ordinary dial, including
+a prewarmed connection, does not emit this summary. The record contains
+no URL, destination, credentials, payload or persistent connection ID.
+
 ## Latency diagnostics
 
 The latency recorder is a black box for latency that comes and goes. While it is on, it keeps the last two minutes of measurements in memory: of the outer sockets, of the other side of their CONNECT relays, of the queue in front of the socket of a native UDP association and, on the client, of the setup of each CONNECT and of the native UDP path beside an association. When a spike starts, a native UDP path is lost or the operator asks, it saves those two minutes and the 90 seconds after to disk as an incident. It is off unless `S5_DIAGNOSTICS_DIR` is set, and it works the same in `s5core` and `s5client`. Off, each place that could record costs one atomic load: an accepted connection of the server, a tunnel of the client, a CONNECT relay and a native UDP association on both ends, and on the client also an accepted CONNECT and the native path of an association; an answered probe of a native path costs one check of a pointer. On, it also reads the clock twice on every read and write of a recorded socket, and the writer of a recorded queue updates three atomics per frame without reading the clock again.

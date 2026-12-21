@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -155,6 +156,13 @@ func DialEarly(ctx context.Context, opts DialOpts, shape Shape) (*EarlyConn, err
 	}
 }
 
+// EarlyStats covers complete client frames whose writes began before
+// the upgrade result was available. FrameBytes includes WS headers and
+// masks. Neither count includes HTTP, TLS or transport overhead.
+type EarlyStats struct {
+	Frames, PayloadBytes, FrameBytes uint64
+}
+
 // EarlyConn is a client WebSocket connection that accepts writes before the
 // server has answered the upgrade.
 type EarlyConn struct {
@@ -162,6 +170,7 @@ type EarlyConn struct {
 	shaper *ShapedConn
 
 	writeMu sync.Mutex
+	early   EarlyStats
 
 	mu       sync.Mutex
 	ready    chan struct{}
@@ -235,6 +244,14 @@ func (e *EarlyConn) Upgraded() bool {
 	return ok && err == nil && c != nil
 }
 
+// EarlyStats returns a per-connection snapshot after any in-flight write.
+// A successful socket write does not confirm delivery at the server.
+func (e *EarlyConn) EarlyStats() EarlyStats {
+	e.writeMu.Lock()
+	defer e.writeMu.Unlock()
+	return e.early
+}
+
 func (e *EarlyConn) Write(b []byte) (int, error) {
 	e.writeMu.Lock()
 	defer e.writeMu.Unlock()
@@ -263,7 +280,16 @@ func (e *EarlyConn) Write(b []byte) (int, error) {
 	for _, size := range sizes {
 		// One frame, one write: under TLS one write is one record, as with
 		// ShapedConn.Write. No jitter here: the frames ride with the request.
-		if _, err := e.raw.Conn.Write(maskedFrame(b[total : total+size])); err != nil {
+		frame := maskedFrame(b[total : total+size])
+		_, upgradeErr, settled := e.settled()
+		if upgradeErr != nil {
+			return total, upgradeErr
+		}
+		n, err := e.raw.Conn.Write(frame)
+		if err == nil && n != len(frame) {
+			return total, errors.Join(io.ErrShortWrite, e.Close())
+		}
+		if err != nil {
 			// A server that refused the upgrade may have closed the socket
 			// first; the refusal is the cause worth reporting. The upgrade
 			// read ends quickly on a broken socket, not on a timed-out write.
@@ -275,6 +301,11 @@ func (e *EarlyConn) Write(b []byte) (int, error) {
 				return total, e.err
 			}
 			return total, err
+		}
+		if !settled {
+			e.early.Frames++
+			e.early.PayloadBytes += uint64(size)
+			e.early.FrameBytes += uint64(n)
 		}
 		total += size
 	}
@@ -452,6 +483,9 @@ type upgradeConn struct {
 
 func (u *upgradeConn) Write(b []byte) (int, error) {
 	n, err := u.Conn.Write(b)
+	if err == nil && n != len(b) {
+		err = io.ErrShortWrite
+	}
 	if !u.done && err == nil {
 		u.tail = append(u.tail, b...)
 		if len(u.tail) > 4 {

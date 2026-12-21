@@ -206,6 +206,22 @@ func TestEarlyDataLogDoesNotRevealTheEndpoint(t *testing.T) {
 	}
 }
 
+func TestEarlySummaryOnceWithoutEndpoint(t *testing.T) {
+	cp, _ := earlyNode(t, "")
+	conn, err := dialWSEarly(t.Context(), cp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs := captureLogs(t)
+	_ = conn.Close()
+	_ = conn.Close()
+	out := logs.String()
+	if strings.Count(out, "WebSocket early data summary") != 1 || !strings.Contains(out, "frames=0") ||
+		!strings.Contains(out, "frame_bytes=0") || strings.Contains(out, "127.0.0.1") || strings.Contains(out, cp.WSUrl) {
+		t.Fatalf("unexpected summary: %s", out)
+	}
+}
+
 func TestTheCapabilityIsKeptOutOfTheAdvicePolicy(t *testing.T) {
 	cp := clientParams{Transport: "ws", WSUrl: "wss://node.invalid/ws"}
 	freshEarlyData(t, cp)
