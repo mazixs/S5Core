@@ -41,23 +41,18 @@ func Generate(dir string) (certFile, keyFile string, err error) {
 	certFile = filepath.Join(dir, "test.crt")
 	keyFile = filepath.Join(dir, "test.key")
 
-	certOut, err := os.Create(certFile)
-	if err != nil {
-		return "", "", err
-	}
-	_ = pem.Encode(certOut, &pem.Block{Type: "CERTIFICATE", Bytes: certDER})
-	certOut.Close()
-
-	keyOut, err := os.Create(keyFile)
-	if err != nil {
-		return "", "", err
-	}
 	privBytes, err := x509.MarshalECPrivateKey(priv)
 	if err != nil {
 		return "", "", err
 	}
-	_ = pem.Encode(keyOut, &pem.Block{Type: "EC PRIVATE KEY", Bytes: privBytes})
-	keyOut.Close()
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
+	if err := os.WriteFile(certFile, certPEM, 0o600); err != nil {
+		return "", "", err
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: privBytes})
+	if err := os.WriteFile(keyFile, keyPEM, 0o600); err != nil {
+		return "", "", err
+	}
 
 	return certFile, keyFile, nil
 }
