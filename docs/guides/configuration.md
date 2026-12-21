@@ -234,7 +234,8 @@ behaviour: `Config.DenyPrivateDest` is false unless the application sets it.
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| `CLIENT_LISTEN_ADDR` | String | `127.0.0.1:1080` | Local SOCKS5 address. The CLI has no local authentication. Keep the listener on loopback unless access is restricted externally. Embedded clients can enable [SDK local authentication](sdk.md#isolate-local-applications). |
+| `CLIENT_LISTEN_ADDR` | String | `127.0.0.1:1080` | Local SOCKS5 address. Access is anonymous by default. Keep the listener on loopback unless access is restricted externally. |
+| `CLIENT_AUTH_USER`, `CLIENT_AUTH_PASS` | String pair | unset | Optional local SOCKS5 credentials, independent of the upstream account. Set both to 1-255 bytes each and use an explicit loopback IP. Empty or partial settings fail startup. Authenticated UDP requires the application to bind and announce its nonzero UDP source port. See [local access constraints](sdk.md#isolate-local-applications) before enabling this on a game listener. |
 | `CLIENT_MAX_CONNECTIONS` | Integer | `1024` | Maximum active local connections, including incomplete handshakes. Excess connections are closed. Non-positive values use the default. |
 | `SERVER_ADDR` | Host and port | *Required* | Reachable obfs endpoint, for example `192.0.2.10:28479`. Required even with `TRANSPORT=ws`. A pinned WSS client uses `WS_URL` for its tunnel. |
 | `INGRESS_FALLBACKS` | String | *Empty* | Up to eight comma-separated backup IP addresses for the same S5Core server. Use an IP and port in `SERVER_ADDR`. For WebSocket, use that primary IP in `WS_URL`. Each backup uses the original transport port, URL path and query, HTTP Host and TLS certificate identity. The same CA, pins and credentials apply. |

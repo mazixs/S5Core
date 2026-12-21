@@ -2,6 +2,8 @@ package s5client
 
 import (
 	"context"
+	"crypto/subtle"
+	"errors"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -37,6 +39,12 @@ func Main(checkTimezone func(string)) int {
 		return 0
 	}
 
+	auth, err := localAuthFromEnv()
+	if err != nil {
+		slog.Error("Invalid client configuration", "error", err)
+		return 1
+	}
+	cfg.LocalAuth = auth
 	if !prepare(&cfg) {
 		return 1
 	}
@@ -51,4 +59,23 @@ func Main(checkTimezone func(string)) int {
 		return 1
 	}
 	return 0
+}
+
+// Keep local credentials separate from the server account. Only the CLI
+// reads these variables. A partially supplied pair must never enable
+// anonymous access by accident.
+func localAuthFromEnv() (localAuth, error) {
+	user, haveUser := os.LookupEnv("CLIENT_AUTH_USER")
+	pass, havePass := os.LookupEnv("CLIENT_AUTH_PASS")
+	if !haveUser && !havePass {
+		return nil, nil
+	}
+	if len(user) == 0 || len(user) > 255 || len(pass) == 0 || len(pass) > 255 {
+		return nil, errors.New("set both CLIENT_AUTH_USER and CLIENT_AUTH_PASS to 1-255 bytes or unset both")
+	}
+	return func(u, p string) bool {
+		validUser := subtle.ConstantTimeCompare([]byte(user), []byte(u))
+		validPass := subtle.ConstantTimeCompare([]byte(pass), []byte(p))
+		return validUser&validPass == 1
+	}, nil
 }

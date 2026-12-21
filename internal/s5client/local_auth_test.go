@@ -7,11 +7,42 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/mazixs/S5Core/internal/socks5"
 )
+
+func TestLocalCLIAuthFailsClosed(t *testing.T) {
+	t.Setenv("CLIENT_AUTH_USER", "fixture")
+	t.Setenv("CLIENT_AUTH_PASS", "local-test-secret")
+	allow, err := localAuthFromEnv()
+	if err != nil || allow == nil || !allow("fixture", "local-test-secret") ||
+		allow("other", "local-test-secret") || allow("fixture", "wrong") {
+		t.Fatal("local credentials do not select exactly one pair")
+	}
+	t.Setenv("CLIENT_AUTH_PASS", strings.Repeat("x", 256))
+	if _, err := localAuthFromEnv(); err == nil || strings.Contains(err.Error(), "fixture") {
+		t.Fatal("invalid credentials must fail without logging values")
+	}
+	t.Setenv("CLIENT_AUTH_PASS", "")
+	if _, err := localAuthFromEnv(); err == nil {
+		t.Fatal("empty password enabled anonymous access")
+	}
+	if err := os.Unsetenv("CLIENT_AUTH_PASS"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := localAuthFromEnv(); err == nil {
+		t.Fatal("missing password enabled anonymous access")
+	}
+	if err := os.Unsetenv("CLIENT_AUTH_USER"); err != nil {
+		t.Fatal(err)
+	}
+	if allow, err := localAuthFromEnv(); err != nil || allow != nil {
+		t.Fatal("a listener without local settings must preserve anonymous access")
+	}
+}
 
 func TestLocalMethodSelection(t *testing.T) {
 	allow := func(user, password string) bool { return user == "a" && password == "b" }

@@ -151,6 +151,10 @@ its numeric IP or an unspecified IP, and its actual nonzero port, in
 Only datagrams from the TCP peer IP and that UDP port are accepted.
 The local address and port are removed from the upstream request.
 Clients that always request port zero cannot use this option for UDP.
+In an isolated test Mihomo v1.19.35 authenticated TCP successfully
+but requested `0.0.0.0:0` for UDP. Keep such a game listener separate,
+restrict access at the host and leave local authentication unset on it.
+Do not silently rebind a protected association to the first sender.
 Keep the socket bound for the lifetime of the control connection. Close
 the association before releasing the port and authenticate again after
 a change. The default unprotected listener still permits a port change.
@@ -159,6 +163,12 @@ This authenticates credentials at connection setup. It cannot identify
 an operating-system process, prevent privileged local access or revoke an
 existing stream by changing the callback. Stop the client and wait for
 shutdown to finish before reusing a listener for a different account.
+
+The standalone command supports one credential pair per process with
+`CLIENT_AUTH_USER` and `CLIENT_AUTH_PASS`. Supply both through a private
+environment or unset both. Never reuse the server's credentials here.
+Either variable on its own or an empty value prevents startup. The SDK
+reads neither variable and uses only the supplied callback.
 
 ### Choose the uplink for tunnel sockets
 
