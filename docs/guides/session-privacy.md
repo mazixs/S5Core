@@ -7,11 +7,14 @@ does not split that trust. There is no independent relay in this mode.
 Double-hop, multi-hop and reverse streams have no acceptance evidence
 here. Do not promise unlinkability or anonymity.
 
+The [controlled session checks](../benchmarks/session-workloads-2026-12-21.md)
+record workload costs, idle bytes and unused spare connections.
+
 ## Who can observe what
 
 | Observer | Visible information in the tested setup |
 | --- | --- |
-| Application or local proxy | The target the application supplied, local peers, times and traffic volumes. A policy engine can also know the process and DNS answers. The local SOCKS entry does not separate applications by user. |
+| Application or local proxy | The target the application supplied, local peers, times and traffic volumes. A policy engine can also know the process and DNS answers. Applications sharing the same local authorization still share the listener and upstream identity. |
 | Access network | Client address, transport endpoint IPs, ports, timing and sizes. TLS metadata can include the server name and a resumption identity. Native UDP uses its own socket and can take another network path. |
 | Optional TLS frontend | Client address and TLS session state, HTTP authority, path, headers and upgrade result. The frontend terminates outer TLS. The inner tunnel continues to the S5Core listener. A separate UDP frontend needs its own policy and logs. |
 | S5Core server | The transport peer, client build when supplied, authenticated account where configured, destination address or requested hostname, DNS answers it obtains, data volumes and timing. After a reverse proxy the WebSocket peer can be the proxy. The server sees the source of native datagrams separately. |
