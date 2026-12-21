@@ -1,5 +1,8 @@
 # Service logs and retention
 
+See [session boundaries and visibility](session-privacy.md) for what
+the client, network, frontend, server and destination can observe.
+
 Set `LOG_PRIVACY=minimal` on each standalone s5client and s5core process
 whose service logs you plan to collect. Restart that process to apply the
 setting. `LOG_LEVEL` can still be changed independently. A nonempty
