@@ -17,6 +17,9 @@ uses `-only =game/quic-64hz-200b`. When running a separate origin,
 give its `-serve` command the same filter to enable that UDP socket.
 The [stable-route handoff check](../../docs/benchmarks/game-switch-2026-12-21.md)
 covers two selector changes with and without a change of exit IP.
+The [paired UDP measurements](../../docs/benchmarks/game-port-pairs-2026-12-21.md)
+compare each run with a simultaneous direct stream on fresh ports. Verify
+`ctl_received_ticks` and `ctl_errors` before using the control latency.
 
 See [the complete command reference and measurement methodology](details.md)
 (in Russian) and the example plans in [plans](plans).

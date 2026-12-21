@@ -1218,11 +1218,12 @@ native-ассоциации больше нет: сессия закрыта и�
 маршрута кандидата. Хватает одного замера: шум только удлиняет RTT, поэтому
 быстрым маршрут кандидата из-за шума не окажется.
 
-**Критерий.** Кандидат выигрывает, если его RTT короче наименьшего из
-последних 8 замеров RTT текущего маршрута хотя бы на 10 мс и хотя бы на 15 %
-этого замера. Замеры кандидата в RTT текущего маршрута не входят. Кандидат, чей
-challenge не пришел к сроку выигрыша, закрывается: echo он не шлет, и
-маршрут ответов не меняется.
+**Selection.** A candidate must beat the best of the last eight RTT samples
+on the active route by both 10 ms and 15%. Candidate RTTs do not enter that
+history. After the winning deadline a challenge can only complete receive
+accounting. The client closes the losing socket on that reply or after the
+longer of one second and the winning deadline, measured from the probe.
+It sends no echo and the server keeps the current reply address.
 
 **Переход.** С выигрыша датаграммы приложения идут по `0x83`, а старый сокет
 больше ничего не шлет, ни данных, ни проб, и только читается. Сервер

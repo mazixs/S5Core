@@ -593,7 +593,10 @@ cumulative. Additional cumulative fields are:
   out those that may still come, and `UDP Tunnel closed` adds the ones still
   missing below the newest. Answers to size probes that the path could not
   carry and datagrams the server's socket refused count as lost too: the
-  receiver cannot tell them from a loss on the way. Rejected packets
+  receiver cannot tell them from a loss on the way. Losing route candidates
+  remain readable for their reply during a bounded wait. A challenge beyond
+  the selection cutoff can fill a counter gap without moving the path.
+  A reply after the socket has closed can still count as lost. Rejected packets
   (`native_rejected_packets`) are not counted here.
 
 During a prolonged initial native UDP block, the existing retry probes also

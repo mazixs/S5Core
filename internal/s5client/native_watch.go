@@ -455,7 +455,12 @@ func (w *nativeWatch) routeAt(now time.Time) (time.Time, bool) {
 	case !w.drainAt.IsZero():
 		return w.drainAt, true
 	case w.candidate != nil:
-		return n.epoch.Add(time.Duration(w.candidateAt-1) + w.need), true
+		// onChallenge applies the winning RTT cutoff. Closing at that
+		// cutoff also discards normal replies from slower routes and
+		// leaves a false gap in the shared receive window. Allow the
+		// same drain time as a replaced socket, within the probe cadence.
+		wait := max(w.need, nativeRouteDrain)
+		return n.epoch.Add(time.Duration(w.candidateAt-1) + wait), true
 	case !w.seeking(now):
 		return time.Time{}, false
 	}
