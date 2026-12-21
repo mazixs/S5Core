@@ -64,6 +64,36 @@ listeners already avoided these drops and delivered all 1,600 uploads
 and replies per profile. That policy alone did not repair the filtered
 cases.
 
+## TCP transfers and HTTP/3 controls
+
+The same topology also carried one 512 KiB download and one 512 KiB
+upload per path using the integrated client at `519ea09`. The time limit
+was six seconds per transfer with kernel TCP MTU probing disabled.
+The stand now requires an HTTP 200 response and the exact byte count
+from the receiver. An incomplete transfer has no reported speed.
+
+| TCP path | MTU 1400 without feedback, IPv4 and IPv6 | MTU 1500 with feedback, IPv4 |
+|---|---:|---:|
+| Direct, repeated for each profile | 0/12 | 6/6 |
+| Default obfs | 0/4 | 2/2 |
+| Low latency | 4/4 | 2/2 |
+| Stable route | 4/4 | 2/2 |
+
+The incomplete transfers reached the time limit. Separately, both gaming
+profiles and their direct controls completed 24/24 HTTP/3 transfers of
+128 KiB at MTU 1500 over IPv4 and IPv6. These were two downloads and one
+upload per path. This tests QUIC application traffic over UDP.
+
+```sh
+python3 scripts/matrix/mtu_stand.py tcp --bin bench/mtu/candidate \
+  --game-profile low-latency --small 524288 --large 524288 --timeout 6 --repeats 1 \
+  --cells v4-1400-filter-probing0,v6-1400-filter-probing0,v4-1500-pass-probing0 \
+  --out bench/mtu/low-latency
+python3 scripts/matrix/mtu_stand.py quic --bin bench/mtu/candidate \
+  --game-profile low-latency --down 131072 --up 131072 --timeout 5 \
+  --cells v4-1500-pass,v6-1500-pass --out bench/mtu/low-latency
+```
+
 ## Scope and costs
 
 Both game profiles request the limit on the outer TCP socket, including

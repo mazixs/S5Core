@@ -95,7 +95,9 @@ func associate(socks string) (*socksUDP, error) {
 		return nil, err
 	}
 	fail := func(err error) (*socksUDP, error) { _ = ctl.Close(); _ = udp.Close(); return nil, err }
-	_ = ctl.SetDeadline(time.Now().Add(10 * time.Second))
+	if err := ctl.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		return fail(err)
+	}
 	if _, err := ctl.Write([]byte{5, 1, 0}); err != nil {
 		return fail(err)
 	}
@@ -127,10 +129,16 @@ func associate(socks string) (*socksUDP, error) {
 	if _, err := io.ReadFull(ctl, p[:]); err != nil {
 		return fail(err)
 	}
-	_ = ctl.SetDeadline(time.Time{})
+	if err := ctl.SetDeadline(time.Time{}); err != nil {
+		return fail(err)
+	}
 	relay := &net.UDPAddr{IP: ip, Port: int(binary.BigEndian.Uint16(p[:]))}
 	if ip.IsUnspecified() {
 		relay.IP = net.IPv4(127, 0, 0, 1)
+	}
+	// This fixture always opens an IPv4 loopback UDP socket.
+	if relay.Port == 0 || relay.IP.To4() == nil || !relay.IP.IsLoopback() {
+		return fail(fmt.Errorf("expected a local IPv4 SOCKS relay and a nonzero port"))
 	}
 	return &socksUDP{ctl: ctl, udp: udp, relay: relay}, nil
 }
@@ -290,11 +298,15 @@ func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastRe
 // Neither a redirect nor an error page measures delivery on the selected path.
 // The client's timeout includes reading the entire response body.
 func probeBody(client *http.Client, url string, upload io.Reader) (io.ReadCloser, error) {
+	return probeBodyContext(context.Background(), client, url, upload)
+}
+
+func probeBodyContext(ctx context.Context, client *http.Client, url string, upload io.Reader) (io.ReadCloser, error) {
 	method := http.MethodGet
 	if upload != nil {
 		method = http.MethodPost
 	}
-	req, err := http.NewRequestWithContext(context.Background(), method, url, upload)
+	req, err := http.NewRequestWithContext(ctx, method, url, upload)
 	if err != nil {
 		return nil, err
 	}
@@ -396,7 +408,8 @@ func writeJSON(path string, v any) {
 	b, err := json.MarshalIndent(v, "", " ")
 	must(err)
 	if path == "" || path == "-" {
-		_, _ = os.Stdout.Write(append(b, '\n'))
+		_, err := os.Stdout.Write(append(b, '\n'))
+		must(err)
 		return
 	}
 	must(os.WriteFile(path, append(b, '\n'), 0o644))

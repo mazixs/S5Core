@@ -19,10 +19,12 @@ narrow link does not take the measurement with it.
     mtu_stand.py tcp   --out DIR                   bulk TCP, tcp_mtu_probing 0/1/2
     mtu_stand.py summary DIR [--json FILE]         thresholds of the plan and tables
 
-Every run stops before a cell that would not fit --budget (280 s) and the
-next run resumes: cells whose JSON exists are skipped. Results: docs/benchmarks/mtu-native-2026-09-26.md.
+Rerun the same arguments to resume with compatible measurements. Use a
+fresh --out directory when changing builds, sizes, timeouts or profiles.
+Results: docs/benchmarks/mtu-native-2026-09-26.md.
 """
 import argparse
+from contextlib import ExitStack
 import json
 import os
 import signal
@@ -280,6 +282,33 @@ def cell_name(fam, mtu, ptb, extra=""):
     return f"v{fam}-{mtu}-{ptb}{extra}"
 
 
+def selected_cells(spec, names):
+    want = set(spec.split(",")) if spec else set(names)
+    if unknown := want.difference(names):
+        sys.exit(f"unknown cells: {sorted(unknown)}")
+    return want
+
+
+def recorded(path, settings):
+    if not os.path.exists(path):
+        return False
+    with open(path) as f:
+        old = json.load(f)
+    if any(old["cell"].get(key) != value for key, value in settings.items()):
+        sys.exit(f"{path} has different parameters. Choose another --out directory.")
+    for mode in ("tunnel", "direct"):
+        result = old.get(mode)
+        if "repeats" in settings:
+            complete = isinstance(result, list) and [r.get("kind") for r in result] == ["download", "upload"] * settings["repeats"]
+        else:
+            phases = (result.get("phases") or []) if isinstance(result, dict) else []
+            complete = [p.get("name") for p in phases] == ["download", "upload", "download_after"]
+        # A completed measurement can legitimately record a network timeout.
+        if not complete:
+            sys.exit(f"{path} has an incomplete run. Inspect it and choose another --out directory.")
+    return True
+
+
 class Budget:
     def __init__(self, seconds):
         self.end = time.monotonic() + seconds
@@ -326,7 +355,7 @@ def run_udp_cell(args, bins, fam, mtu, ptb, sizes, n, name=None):
 
 def delivery_complete(row):
     return (row["sent"] > 0 and row["sent"] == row["up"] == row["asked"] == row["down"]
-            and not any(row.get(k) for k in ("send_errors", "up_bad", "down_bad")))
+            and not any(row.get(k) for k in ("send_errors", "reply_errors", "up_bad", "down_bad")))
 
 
 def smoke_delivery(doc):
@@ -388,13 +417,8 @@ def udp_sizes(spec, mtu):
 def cmd_udp(args):
     bins = binaries(args)
     budget = Budget(args.budget)
-    cells = UDP_CELLS
-    if args.cells:
-        want = set(args.cells.split(","))
-        missing = want - {cell_name(*c) for c in cells}
-        if missing:
-            sys.exit(f"unknown UDP cells: {sorted(missing)}")
-        cells = [c for c in cells if cell_name(*c) in want]
+    want = selected_cells(args.cells, [cell_name(*c) for c in UDP_CELLS])
+    cells = [c for c in UDP_CELLS if cell_name(*c) in want]
     todo = []
     for c in cells:
         path = os.path.join(args.out, cell_name(*c) + ".json")
@@ -421,10 +445,18 @@ def cmd_udp(args):
 def cmd_quic(args):
     bins = binaries(args)
     budget = Budget(args.budget)
+    cells = {}
     for fam, mtu, ptb, initial, pmtud in QUIC_CELLS:
-        name = cell_name(fam, mtu, ptb, (f"-i{initial}" if initial else "") + ("" if pmtud else "-fixed"))
+        suffix = (f"-i{initial}" if initial else "") + ("" if pmtud else "-fixed")
+        cells[cell_name(fam, mtu, ptb, suffix)] = (fam, mtu, ptb, initial, pmtud)
+    want = selected_cells(args.cells, cells)
+    for name, (fam, mtu, ptb, initial, pmtud) in cells.items():
+        if name not in want:
+            continue
         path = os.path.join(args.out, "quic-" + name + ".json")
-        if os.path.exists(path):
+        settings = dict(family=fam, mtu=mtu, ptb=ptb, delay_ms=DELAY_MS, initial_packet_size=initial or 1280,
+                        pmtud=pmtud, down=args.down, up=args.up, timeout_s=args.timeout, game_profile=args.game_profile)
+        if recorded(path, settings):
             continue
         if not budget.fits(2 * 3 * args.timeout + 20):
             print("budget: run again to resume")
@@ -435,9 +467,9 @@ def cmd_quic(args):
         t = time.monotonic()
         try:
             quic = ["-initial", str(initial), f"-pmtud={str(pmtud).lower()}"]
-            st.start(bins, echo=quic)
+            st.start(bins, echo=quic, game_profile=args.game_profile)
             a = st.a
-            doc = {"cell": dict(family=fam, mtu=mtu, ptb=ptb, delay_ms=DELAY_MS, initial_packet_size=initial or 1280, pmtud=pmtud)}
+            doc = {"cell": settings}
             common = ["-target", hostport(a["b2"], PORT["h3"]), "-mgmt", f"http://{MGMT_B}:{PORT['mgmt']}",
                       "-down", str(args.down), "-up", str(args.up), "-timeout", f"{args.timeout}s", *quic]
             for mode in ("tunnel", "direct"):
@@ -449,11 +481,14 @@ def cmd_quic(args):
                 r = nsx("A", bins["mtuprobe"], "quic", *common, *extra, "-out", f, check=False)
                 k1 = {h: read_kernel(p) for h, p in st.pids().items()}
                 k1["A"] = read_kernel(st.procs["client"].pid)
-                d = json.load(open(f)) if r.returncode == 0 else {"error": r.stdout[-2000:]}
+                if r.returncode:
+                    raise RuntimeError(f"QUIC {mode} exited {r.returncode}: {r.stdout[-2000:]}")
+                with open(f) as result:
+                    d = json.load(result)
                 d["kernel"] = {h: kernel_delta(k0[h], k1[h]) for h in k1}
                 doc[mode] = d
             time.sleep(0.5)
-            doc["client_closed"] = client_stats(os.path.join(out, "client.log"))
+            doc["client_closed"] = client_stats(os.path.join(out, "client.log"), args.game_profile)
             json.dump(doc, open(path, "w"), indent=1)
             print(f"quic-{name}: {time.monotonic() - t:.0f} s", flush=True)
         finally:
@@ -462,69 +497,80 @@ def cmd_quic(args):
     return 0
 
 
-def curl(ns, url, socks, timeout, upload=None):
-    cmd = ["curl", "-g", "-s", "-o", "/dev/null", "--max-time", str(timeout),
-           "-w", "%{http_code} %{size_download} %{size_upload} %{time_total} %{time_starttransfer}"]
+def curl(ns, url, socks, timeout, expected, upload=None):
+    cmd = ["curl", "--disable", "-g", "-s", "--max-time", str(timeout),
+           "-w", "\n%{http_code} %{size_download} %{size_upload} %{time_total} %{time_starttransfer}"]
     if socks:
         cmd += ["--socks5", socks]
     if upload:
-        cmd += ["-H", "Content-Type: application/octet-stream", "--data-binary", "@" + upload]
+        cmd += ["-H", "Content-Type: application/octet-stream", "-H", "Expect:", "--max-filesize", "64",
+                "--request", "POST", "--upload-file", upload]
+    else:
+        cmd += ["-o", "/dev/null"]
     r = nsx(ns, *cmd, url, check=False)
-    parts = r.stdout.split()
+    body, _, report = r.stdout.rpartition("\n")
+    parts = report.split()
     try:
         code, down, up, total, first = int(parts[0]), int(parts[1]), int(parts[2]), float(parts[3]), float(parts[4])
     except (IndexError, ValueError):
         code, down, up, total, first = 0, 0, 0, float(timeout), 0.0
-    # For an upload curl counts what it handed to the socket, not what reached the origin.
-    moved = up if upload else down
-    return dict(exit=r.returncode, http=code, bytes=moved, seconds=total, first_byte=first,
-                mb_per_s=round(moved / total / 1e6, 2) if total else 0)
+    # Only the origin can confirm how many bytes reached /sink.
+    moved = down
+    if upload:
+        ack = body.strip()
+        moved = int(ack) if code == 200 and len(body) <= 64 and ack.isascii() and ack.isdecimal() else None
+    complete = r.returncode == 0 and code == 200 and moved == expected and (not upload or up == expected)
+    return dict(exit=r.returncode, http=code, bytes=moved, sent_bytes=up, complete=complete, seconds=total, first_byte=first,
+                mb_per_s=round(moved / total / 1e6, 2) if complete and total > 0 else None)
 
 
 def cmd_tcp(args):
     bins = binaries(args)
     budget = Budget(args.budget)
+    want = selected_cells(args.cells, [cell_name(f, m, p, f"-probing{i}") for f, m, p, i in TCP_CELLS])
     for fam, mtu, ptb, probing in TCP_CELLS:
         name = cell_name(fam, mtu, ptb, f"-probing{probing}")
-        if args.cells and name not in args.cells.split(","):
+        if name not in want:
             continue
         path = os.path.join(args.out, "tcp-" + name + ".json")
-        if os.path.exists(path):
-            continue
         narrow = mtu < 1500
-        if not budget.fits(4 * args.narrow_repeats * args.timeout + 20 if narrow else 60):
+        size = args.small if narrow else args.large
+        repeats = args.narrow_repeats if narrow else args.repeats
+        settings = dict(family=fam, mtu=mtu, ptb=ptb, tcp_mtu_probing=probing, delay_ms=DELAY_MS, bytes=size,
+                        repeats=repeats, timeout_s=args.timeout, game_profile=args.game_profile)
+        if recorded(path, settings):
+            continue
+        if not budget.fits(4 * repeats * args.timeout + 20 if narrow else 60):
             print("budget: run again to resume")
             return 0
         out = os.path.join(args.out, "tcp-" + name)
         os.makedirs(out, exist_ok=True)
         st = Stand(fam, mtu, ptb, probing=probing, out=out).up()
         t = time.monotonic()
-        try:
-            st.start(bins, native=False)
+        with ExitStack() as cleanup:
+            cleanup.callback(st.down)
+            st.start(bins, native=False, game_profile=args.game_profile)
+            if args.game_profile:
+                client_stats(os.path.join(out, "client.log"), args.game_profile)
             a = st.a
-            size = args.small if narrow else args.large
-            blob = os.path.join(out, "upload.bin")
-            with open(blob, "wb") as f:
-                f.truncate(size)
+            blob = cleanup.enter_context(tempfile.NamedTemporaryFile(dir=out))
+            blob.truncate(size)
             base = f"http://{hostport(a['b2'], PORT['http'])}"
-            doc = {"cell": dict(family=fam, mtu=mtu, ptb=ptb, tcp_mtu_probing=probing, delay_ms=DELAY_MS, bytes=size)}
+            doc = {"cell": settings}
             pids = {"A": str(st.procs["client"].pid), "B": str(st.procs["echo"].pid)}
             for mode, socks in (("tunnel", f"127.0.0.1:{PORT['client']}"), ("direct", None)):
                 runs = []
-                for i in range(args.narrow_repeats if narrow else args.repeats):
+                for i in range(repeats):
                     for kind in ("download", "upload"):
                         k0 = {h: read_kernel(p) for h, p in pids.items()}
                         r = curl("A", base + (f"/bytes?n={size}" if kind == "download" else "/sink"), socks,
-                                 args.timeout, upload=blob if kind == "upload" else None)
+                                 args.timeout, size, upload=blob.name if kind == "upload" else None)
                         r.update(kind=kind, kernel={h: kernel_delta(k0[h], read_kernel(p)) for h, p in pids.items()})
                         runs.append(r)
                 doc[mode] = runs
             doc["ss"] = nsx("A", "ss", "-tin", check=False).stdout[-4000:]
             json.dump(doc, open(path, "w"), indent=1)
             print(f"tcp-{name}: {time.monotonic() - t:.0f} s", flush=True)
-        finally:
-            os.remove(blob) if os.path.exists(blob) else None
-            st.down()
     print("tcp: all cells done")
     return 0
 
@@ -555,6 +601,8 @@ def udp_summary(doc):
         m, k = t.get("metrics") or {}, t.get("kernel") or {}
         rows.append(dict(
             size=size, native=size <= limit,
+            t_send_errors=t.get("send_errors", 0), t_reply_errors=t.get("reply_errors", 0),
+            d_send_errors=d.get("send_errors", 0), d_reply_errors=d.get("reply_errors", 0),
             t_up=frac(t.get("up", 0), t.get("sent")), t_down=frac(t.get("down", 0), t.get("asked")),
             d_up=frac(d.get("up", 0), d.get("sent")), d_down=frac(d.get("down", 0), d.get("asked")),
             up_native=metric(m, "from_client", "native"), up_oversize=metric(m, "from_client", "tcp_oversize"),
@@ -658,7 +706,8 @@ def tcp_summary(doc):
         for r in doc.get(mode) or []:
             k = r.get("kernel") or {}
             rows.append(dict(kind=r["kind"], exit=r["exit"], bytes=r["bytes"], seconds=round(r["seconds"], 3), mb_per_s=r["mb_per_s"],
-                             first_byte=r.get("first_byte"),
+                             first_byte=r.get("first_byte"), http=r.get("http"), complete=r.get("complete"),
+                             sent_bytes=r.get("sent_bytes"),
                              mtup_success=kernel_sum(k, "A", "TcpExtTCPMTUPSuccess") + kernel_sum(k, "B", "TcpExtTCPMTUPSuccess"),
                              mtup_fail=kernel_sum(k, "A", "TcpExtTCPMTUPFail") + kernel_sum(k, "B", "TcpExtTCPMTUPFail"),
                              timeouts=kernel_sum(k, "A", "TcpExtTCPTimeouts") + kernel_sum(k, "B", "TcpExtTCPTimeouts")))
@@ -694,7 +743,8 @@ def cmd_summary(args):
     for t in res["tcp"]:
         print("tcp", t["cell"], json.dumps({m: t[m] for m in ("tunnel", "direct")}))
     if args.json:
-        cols = ("size", "t_up", "t_down", "d_up", "d_down", "frag_a", "frag_b", "reasm_a", "reasm_b")
+        cols = ("size", "t_up", "t_down", "d_up", "d_down", "frag_a", "frag_b", "reasm_a", "reasm_b",
+                "t_send_errors", "t_reply_errors", "d_send_errors", "d_reply_errors")
         udp = []
         for c in res["udp"]:
             c = dict(c)
@@ -740,10 +790,10 @@ def main():
         s.add_argument("--bin", default=BIN)
         s.add_argument("--out", required=True)
         s.add_argument("--budget", type=float, default=280)
-        if name in ("smoke", "udp"):
-            s.add_argument("--game-profile", choices=("low-latency", "stable-route"), default="")
-        if name == "udp":
+        s.add_argument("--game-profile", choices=("low-latency", "stable-route"), default="")
+        if name != "smoke":
             s.add_argument("--cells", default="")
+        if name == "udp":
             s.add_argument("--sizes", default="auto", help="auto, first:last:step, or a list such as 1001,1300,1364,1400")
             s.add_argument("--n", type=int, default=200)
         if name == "quic":
@@ -755,7 +805,6 @@ def main():
             s.add_argument("--large", type=int, default=200 << 20)
             s.add_argument("--repeats", type=int, default=3)
             s.add_argument("--narrow-repeats", type=int, default=1)
-            s.add_argument("--cells", default="")
             s.add_argument("--timeout", type=int, default=30)
     s = sub.add_parser("summary")
     s.add_argument("dir")
@@ -765,6 +814,11 @@ def main():
         return cmd_build(args)
     if args.cmd == "summary":
         return cmd_summary(args)
+    for key in ("n", "timeout", "small", "large", "repeats", "narrow_repeats"):
+        if getattr(args, key, 1) <= 0:
+            p.error(f"--{key.replace('_', '-')} must be positive")
+    if args.cmd == "quic" and min(args.down, args.up) < 0:
+        p.error("transfer sizes cannot be negative")
     inner()
     # A private /run: the namespaces of this stand live and die with the process.
     sh("mount", "-t", "tmpfs", "none", "/run")

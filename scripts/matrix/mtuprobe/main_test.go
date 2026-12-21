@@ -19,8 +19,8 @@ func TestSweepCountsUniqueRepliesByRunAndSize(t *testing.T) {
 	putHeader(b, kindBack, 6, 64, 1)
 	r.add(b)
 	result := sweepResult{Size: 64}
-	r.collect(&result, 5, map[string]count{"64": {Up: 3, Asked: 3, UpDup: 1}})
-	if result.Down != 3 || result.DownDup != 2 || result.DownBad != 1 || result.Up != 3 || result.UpDup != 1 || result.Asked != 3 {
+	r.collect(&result, 5, map[string]count{"64": {Up: 3, Asked: 3, UpDup: 1, ReplyErr: 1}})
+	if result.Down != 3 || result.DownDup != 2 || result.DownBad != 1 || result.Up != 3 || result.UpDup != 1 || result.Asked != 3 || result.ReplyErr != 1 {
 		t.Fatal(result)
 	}
 }

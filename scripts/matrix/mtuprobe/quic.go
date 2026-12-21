@@ -137,6 +137,8 @@ func runQUIC(args []string) {
 	ta, err := probeTarget(*target)
 	must(err)
 	res := quicOut{Mode: "direct", Target: *target}
+	ctx, fail := context.WithCancelCause(context.Background())
+	defer fail(nil)
 	originBefore := len(fetchMTU(*mgmt))
 	var log mtuLog
 	var fw *forwarded
@@ -152,7 +154,14 @@ func runQUIC(args []string) {
 		assoc, err := associate(*socks)
 		must(err)
 		defer assoc.Close()
-		res.WarmupMs = warmNative(assoc, *echo, *metrics)
+		go func() {
+			_, err := io.Copy(io.Discard, assoc.ctl)
+			if err == nil {
+				err = io.EOF
+			}
+			fail(fmt.Errorf("SOCKS control connection closed: %w", err))
+		}()
+		res.WarmupMs = warmNative(ctx, assoc, *echo, *metrics)
 		fwd, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 		must(err)
 		defer func() { must(fwd.Close()) }()
@@ -168,13 +177,17 @@ func runQUIC(args []string) {
 			for {
 				n, a, err := fwd.ReadFromUDP(b)
 				if err != nil {
+					fail(fmt.Errorf("read QUIC forwarder: %w", err))
 					return
 				}
 				if a.Port != client.Port || !a.IP.Equal(client.IP) {
 					continue
 				}
+				if err := assoc.send(w, head, b[:n]); err != nil {
+					fail(fmt.Errorf("forward QUIC to relay: %w", err))
+					return
+				}
 				fw.add(true, n)
-				_ = assoc.send(w, head, b[:n])
 			}
 		}()
 		go func() {
@@ -182,10 +195,14 @@ func runQUIC(args []string) {
 			for {
 				d, err := assoc.recv(b, head)
 				if err != nil {
+					fail(fmt.Errorf("read QUIC from relay: %w", err))
+					return
+				}
+				if _, err := fwd.WriteToUDP(d, client); err != nil {
+					fail(fmt.Errorf("return QUIC to client: %w", err))
 					return
 				}
 				fw.add(false, len(d))
-				_, _ = fwd.WriteToUDP(d, client)
 			}
 		}()
 		dialTo = fwd.LocalAddr().(*net.UDPAddr)
@@ -218,7 +235,9 @@ func runQUIC(args []string) {
 		p.Seconds = time.Since(t0).Seconds()
 		p.Bytes = n
 		p.MBps = float64(n) / p.Seconds / 1e6
-		if err != nil {
+		if cause := context.Cause(ctx); cause != nil {
+			p.Error = cause.Error()
+		} else if err != nil {
 			p.Error = err.Error()
 		}
 		time.Sleep(300 * time.Millisecond)
@@ -233,7 +252,7 @@ func runQUIC(args []string) {
 		res.Phases = append(res.Phases, p)
 	}
 	download := func() (int64, error) {
-		body, err := probeBody(client, base+"/bytes?n="+strconv.FormatInt(*down, 10), nil)
+		body, err := probeBodyContext(ctx, client, base+"/bytes?n="+strconv.FormatInt(*down, 10), nil)
 		if err != nil {
 			return 0, err
 		}
@@ -246,7 +265,7 @@ func runQUIC(args []string) {
 	}
 	run("download", download)
 	run("upload", func() (int64, error) {
-		body, err := probeBody(client, base+"/sink", io.LimitReader(zeros{}, *up))
+		body, err := probeBodyContext(ctx, client, base+"/sink", io.LimitReader(zeros{}, *up))
 		if err != nil {
 			return 0, err
 		}
@@ -283,8 +302,8 @@ func (zeros) Read(b []byte) (int, error) {
 
 // warmNative sends small datagrams to the echo until the server counts
 // native both ways, and reports how long it took (-1 if it never did).
-func warmNative(assoc *socksUDP, echo, metrics string) int64 {
-	if echo == "" || metrics == "" {
+func warmNative(ctx context.Context, assoc *socksUDP, echo, metrics string) int64 {
+	if echo == "" || metrics == "" || ctx.Err() != nil {
 		return -1
 	}
 	ea, err := probeTarget(echo)
@@ -294,7 +313,7 @@ func warmNative(assoc *socksUDP, echo, metrics string) int64 {
 	m0 := scrape(metrics)
 	ask := make([]byte, 32)
 	w := make([]byte, 0, 128)
-	for i := 0; time.Since(start) < 15*time.Second; i++ {
+	for i := 0; ctx.Err() == nil && time.Since(start) < 15*time.Second; i++ {
 		putHeader(ask, kindAsk, 7, 64, uint32(i))
 		if err := assoc.send(w, head, ask); err != nil {
 			return -1

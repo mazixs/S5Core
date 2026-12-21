@@ -1,12 +1,26 @@
 import os
 import sys
 import unittest
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 import mtu_stand  # noqa: E402
 
 TUNNEL = 's5core_native_udp_datagrams_total{direction="from_client",path="native"}'
+
+
+class TCPDelivery(unittest.TestCase):
+    def test_require_the_origin_acknowledgement_before_reporting_upload_speed(self):
+        for body, code, status, moved in (("100", 200, 0, 100), ("99", 200, 0, 99),
+                                           ("invalid", 200, 0, None), ("100", 503, 0, None), ("100", 200, 28, 100)):
+            reply = Mock(stdout=f"{body}\n{code} {len(body)} 100 0.1 0.05", returncode=status)
+            with patch.object(mtu_stand, "nsx", return_value=reply):
+                row = mtu_stand.curl("A", "http://origin/sink", None, 1, 100, upload="file")
+            self.assertEqual(row["bytes"], moved)
+            self.assertEqual(row["sent_bytes"], 100)
+            self.assertEqual(row["complete"], moved == 100 and not status)
+            self.assertEqual(row["mb_per_s"] is not None, row["complete"])
 
 
 def result(size, mode, up, down, n=200, kernel=None):

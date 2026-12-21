@@ -14,20 +14,21 @@ import (
 )
 
 type sweepResult struct {
-	Size    int                         `json:"size"`
-	Mode    string                      `json:"mode"`
-	Sent    int                         `json:"sent"`
-	SendErr int                         `json:"send_errors,omitempty"`
-	Up      int                         `json:"up"`
-	UpBad   int                         `json:"up_bad,omitempty"`
-	Asked   int                         `json:"asked"`
-	Down    int                         `json:"down"`
-	DownBad int                         `json:"down_bad,omitempty"`
-	UpDup   int                         `json:"up_duplicates,omitempty"`
-	AskDup  int                         `json:"ask_duplicates,omitempty"`
-	DownDup int                         `json:"down_duplicates,omitempty"`
-	Kernel  map[string]map[string]int64 `json:"kernel,omitempty"`
-	Metrics map[string]float64          `json:"metrics,omitempty"`
+	Size     int                         `json:"size"`
+	Mode     string                      `json:"mode"`
+	Sent     int                         `json:"sent"`
+	SendErr  int                         `json:"send_errors,omitempty"`
+	ReplyErr int                         `json:"reply_errors,omitempty"`
+	Up       int                         `json:"up"`
+	UpBad    int                         `json:"up_bad,omitempty"`
+	Asked    int                         `json:"asked"`
+	Down     int                         `json:"down"`
+	DownBad  int                         `json:"down_bad,omitempty"`
+	UpDup    int                         `json:"up_duplicates,omitempty"`
+	AskDup   int                         `json:"ask_duplicates,omitempty"`
+	DownDup  int                         `json:"down_duplicates,omitempty"`
+	Kernel   map[string]map[string]int64 `json:"kernel,omitempty"`
+	Metrics  map[string]float64          `json:"metrics,omitempty"`
 }
 
 type sweepOut struct {
@@ -78,6 +79,7 @@ func (r *replies) collect(result *sweepResult, run uint32, counts map[string]cou
 	sent := counts[strconv.Itoa(result.Size)]
 	result.Up, result.UpBad, result.Asked = sent.Up, sent.UpBad, sent.Asked
 	result.UpDup, result.AskDup = sent.UpDup, sent.AskDup
+	result.ReplyErr = sent.ReplyErr
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if c := r.got[countKey{run, result.Size}]; c != nil {
