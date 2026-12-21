@@ -10,6 +10,37 @@ import (
 	"time"
 )
 
+func TestIngressConnectBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		old := dialOutbound
+		t.Cleanup(func() { dialOutbound = old })
+		var budget time.Duration
+		dialOutbound = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			deadline, _ := ctx.Deadline()
+			budget = time.Until(deadline)
+			return nil, context.DeadlineExceeded
+		}
+		for _, tc := range []struct {
+			cfg            clientParams
+			outer, tcp, ws time.Duration
+		}{
+			{clientParams{}, 10000, 10000, 0},
+			{clientParams{IngressRotation: true, IngressIPs: "192.0.2.2"}, 10000, 10000, 0},
+			{clientParams{IngressFallbacks: "192.0.2.2"}, 10000, 1500, 1500},
+			{clientParams{IngressFallbacks: "192.0.2.2"}, 1000, 1000, 1500},
+			{clientParams{ingressProbe: true}, 1500, 500, 500},
+		} {
+			ctx, cancel := context.WithTimeout(t.Context(), tc.outer*time.Millisecond)
+			_, err := dialTCP(ctx, tc.cfg)
+			cancel()
+			ws := tc.cfg.wsOptions().ConnectTimeout
+			if err == nil || budget != tc.tcp*time.Millisecond || ws != tc.ws*time.Millisecond {
+				t.Fatalf("TCP budget %v, WS connect limit %v, err %v", budget, ws, err)
+			}
+		}
+	})
+}
+
 func TestIngressSilentPrimaryLeavesTimeForSecondBackup(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pool := newIngressPool(t.Context(), []ingressEndpoint{{}, {}, {}})

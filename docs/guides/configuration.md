@@ -340,11 +340,20 @@ INGRESS_IPS=192.0.2.10,192.0.2.11
 
 For example, set `SERVER_ADDR=192.0.2.10:28479` and `INGRESS_FALLBACKS=192.0.2.11,192.0.2.12` when all three addresses lead to the same server. In full-tunnel mode each address needs a route through the physical uplink. The bundled Windows launcher installs these routes for IPv4 addresses.
 
-With the default timeouts and failover enabled, the active IP gets up to
-7.5 seconds for the initial dial. This leaves time within the original
-15 seconds for checks and a safe retry. Shorter dial limits still apply.
-If the request runs out of time, a shared check can still select a working
-IP for later requests. A canceled dial does not trigger a check.
+With ordered IP failover, the TCP connection has up to 1.5 seconds to
+open. With the default timeouts the initial dial including TLS and HTTP
+upgrade still has up to 7.5 seconds. Shorter dial limits still apply.
+Each follow-up check gives TCP up to 500 ms within its 1.5 second
+authentication budget. A high-latency path can miss these limits. Single
+endpoints and the carousel keep their configured dial limits.
+
+After two failed checks of the active IP the client tests alternates in
+order. Only the request that initiated the check can take the authenticated
+alternate connection. Its request must still be unsent, and the original
+setup deadline still applies. Other callers share the route decision and
+open separate connections. A shared check can finish after the caller
+leaves. A canceled dial does not trigger a check.
+See the [full-tunnel observations](../benchmarks/dns-ingress-2026-12-21.md#full-tunnel-follow-up).
 
 Literal ingress IPs let the tunnel start without DNS. Applications that
 resolve locally still need a working resolver. Use SOCKS5 remote name
@@ -355,7 +364,12 @@ For applications using system DNS, see the optional loopback
 `s5dns` command shares resolver health across queries and switches back
 after two successful probes. Neither forwarder is started by the client.
 
-With failover enabled, a failed tunnel dial, greeting or authentication exchange can start a check of the selected transport. Concurrent failures on that transport share the check. A probe has 1.5 seconds to open a fresh session and complete the encrypted SOCKS greeting and any password check. It then closes without requesting a destination. Two failed probes on the active address start a search through the backups. The first one to pass becomes active for that transport. An explicit SOCKS credential refusal pauses automatic probes on both transports for ten minutes. Applications can still connect during that pause.
+A failed tunnel dial, greeting or authentication exchange can start a
+check of the selected transport. A probe verifies the SOCKS greeting and
+any password without requesting a destination. Unclaimed probes close.
+The first alternate to pass becomes active for that transport. An explicit
+SOCKS credential refusal pauses automatic probes on both transports for
+ten minutes. Applications can still connect during that pause.
 
 Existing TCP streams and UDP associations keep their original connection. A new request can retry once on a confirmed backup if its initial dial failed before sending the request. The client stays on a working backup until that address fails.
 

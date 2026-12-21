@@ -78,6 +78,66 @@ name. EDNS client subnet data was absent from both upstreams.
 * Stopping the SOCKS client produced SERVFAIL for two fresh names.
   The backup received no direct connection.
 
-These tests cover explicit SOCKS callers and a local DNS forwarder.
-A real TUN adapter, operating system firewall, router split DNS and
-existing applications with their own resolvers require separate checks.
+## Full-tunnel follow-up
+
+A second setup replaced the dummy interface with a Linux TUN device
+owned by Mihomo v1.19.35, using gVisor. The default IPv4 and IPv6 routes
+went to TUN and a single SOCKS5 outbound with UDP support. Ordinary
+application sockets used the system resolver, with two five-second
+attempts on loopback. The primary DoH endpoint and all ingress IPs had
+physical host routes. The backup DoH fixture was reachable only through
+S5Core. Packet counters guarded the physical interface.
+
+With the earlier client and the default dial limit, a stalled primary
+resolver plus a silent primary ingress exhausted both system resolver
+attempts. Reducing the initial TCP wait to two seconds let DNS succeed.
+With two silent IPs the first IP-only request still hit Mihomo's observed
+five-second setup deadline. A second WSS dial after a successful health
+check cost another handshake on the long path.
+
+The revised client used the default dial and setup settings, prewarming
+off and authenticated obfs or WSS. TCP could take 1.5 seconds to open,
+or 500 ms per health check. The initiating request could claim its own
+verified alternate once. All cases started cold. With both the active
+and first alternate ingress silently dropping traffic and 120 ms added
+in each direction, the second alternate carried the first echo.
+
+| Transport, 240 ms RTT | TCP first | UDP first |
+| --- | ---: | ---: |
+| obfs | 4.415 s | 4.387 s |
+| WSS | 4.888 s | 4.911 s |
+
+Each run also exchanged TCP and UDP payloads over both IP families.
+The client and exit resolvers and DoH fixtures saw zero queries on
+these IP-only runs. The echo service saw only exit addresses. A separate
+WSS fixture waited 2.3 seconds after accepting TCP before forwarding
+TLS and succeeded. An incorrect certificate name failed. Optimistic
+setup also passed for TCP over obfs and UDP over WSS without the TLS
+session cache.
+
+For the following system DNS runs there was no added link delay.
+The time to both echoes includes resolving a fresh public name, opening
+an application TCP connection and sending a UDP datagram. The test
+models a login without contacting a game server.
+
+| Failure | Transport | System lookup | Both echoes |
+| --- | --- | ---: | ---: |
+| None | obfs | 0.053 s | 0.233 s |
+| Stalled primary DNS | WSS | 1.716 s | 1.728 s |
+| Silent ingress, first alternate refused | WSS | 0.056 s | 2.754 s |
+| Stalled DNS, silent ingress, first alternate refused | WSS | 4.256 s | 4.267 s |
+| Same, first alternate also silent | WSS | 4.780 s | 4.793 s |
+| Same, both ingress IPs silent | obfs | 4.772 s | 4.781 s |
+
+Healthy DNS produced no backup calls. A DNS-only outage kept the same
+ingress. On the combined failures the first backup DNS request came
+from the exit. The next fresh name took 43-47 ms. After two positive
+checks the primary served a new name in 5.4-9.9 seconds from restoration.
+Existing TCP and UDP sockets exchanged messages throughout, with gaps
+under 20 ms between completed pairs including a 15.625 ms sleep.
+The physical bypass counters remained zero.
+
+These are individual local samples. With a longer route, additional
+unreachable IPs, a stalled TLS handshake or tighter caller deadlines
+the first application request can still expire. Site-specific split DNS,
+the target router, Windows filtering and a live match remain field checks.

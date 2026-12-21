@@ -29,11 +29,25 @@ func TestIngressRetriesWSSConnectOnTheHealthyAddress(t *testing.T) {
 	}
 	cfg.ingress = newIngressPool(t.Context(), points)
 
+	// Only the primary gets an application dial. After probing the
+	// alternate, the initiating request must use that verified connection.
+	oldDial := dialServer
+	t.Cleanup(func() { dialServer = oldDial })
+	dialServer = func(c clientParams) (net.Conn, error) {
+		if c.ingressIndex != 0 {
+			return nil, errors.New("redialed a verified alternate")
+		}
+		return oldDial(c)
+	}
+	cfg.deferGreeting = true
 	tunnel, used, err := dialAttempt(cfg.attempt(), connectTo(t, echo))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tunnel.Close()
+	if used.greetingDeferred() {
+		t.Fatal("the verified alternate has already read its greeting")
+	}
 	_ = tunnel.SetDeadline(time.Now().Add(5 * time.Second))
 	if reply := readReply(t, tunnel); reply[1] != 0 {
 		t.Fatalf("CONNECT reply %x", reply)
@@ -81,6 +95,12 @@ func TestIngressRetriesWSSConnectOnTheHealthyAddress(t *testing.T) {
 }
 
 func TestIngressProbeAuthenticatesWithoutSendingConnect(t *testing.T) {
+	t.Run("background", func(t *testing.T) { checkUnusedIngress(t, false) })
+	t.Run("caller left", func(t *testing.T) { checkUnusedIngress(t, true) })
+}
+
+func checkUnusedIngress(t *testing.T, pending bool) {
+	t.Helper()
 	cfg := clientParams{PSK: testPSK32, MTU: 1400, ProxyUser: "alice", ProxyPass: "secret"}
 	addr, done := startTestObfsServer(t, cfg.PSK, func(t *testing.T, conn net.Conn) {
 		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
@@ -109,6 +129,10 @@ func TestIngressProbeAuthenticatesWithoutSendingConnect(t *testing.T) {
 	requestCtx, leave := context.WithCancel(t.Context())
 	leave()
 	cfg.sessionCtx = requestCtx
+	if pending {
+		cfg.probeOffer = &checkedIngress{ctx: requestCtx}
+		cfg.ingressIndex = 1
+	}
 	if err := probeIngress(t.Context(), cfg); err != nil {
 		t.Fatal(err)
 	}

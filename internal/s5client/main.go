@@ -228,6 +228,10 @@ type clientParams struct {
 	// noFastOpen keeps this attempt off TCP Fast Open whatever FastOpen
 	// says (tfo.go).
 	noFastOpen bool
+	// ingressProbe limits the TCP connect separately from authentication.
+	ingressProbe bool
+	// Only the request starting a shared check can claim its alternate.
+	probeOffer *checkedIngress
 	// deferGreeting leaves the server's reply to a pipelined greeting unread
 	// at dial, for the reader of the CONNECT reply to take.
 	deferGreeting bool
