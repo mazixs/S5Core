@@ -8,6 +8,10 @@ Run `python3 scripts/matrix/game_recovery.py` for the
 [offline UDP loss and deadline comparison](../../docs/benchmarks/game-loss-recovery-2026-12-21.md).
 It prints CSV and uses no live endpoints.
 
+The [TCP gaming comparison](../../docs/benchmarks/tcp-game-queue-2026-12-21.md)
+uses `game/tcp-64hz-200b` and `game/tcp-64hz-200b-upload` for continuous
+ticks on one connection, with an optional concurrent bulk upload.
+
 See [the complete command reference and measurement methodology](details.md)
 (in Russian) and the example plans in [plans](plans).
 

@@ -188,6 +188,10 @@ func (p *prober) suite(scale float64) []scenario {
 		{"udp/sweep-40mbit", func() stats { return p.udpStream(sweepN(40), 1200, 40) }},
 		// An hour at scale 1 of 64 ticks a second, 200 bytes each way (game.go).
 		{"game/64hz-200b", func() stats { return p.game(n(64*3600), 64, 200, gameShape{}) }},
+		{"game/tcp-64hz-200b", func() stats { return p.game(n(64*3600), 64, 200, gameShape{tcp: true}) }},
+		{"game/tcp-64hz-200b-upload", func() stats {
+			return p.game(n(64*3600), 64, 200, gameShape{tcp: true, bulkOff: 20 * time.Second, bulkOn: 40 * time.Second})
+		}},
 		{"game/128hz-200b", func() stats { return p.game(n(128*3600), 128, 200, gameShape{}) }},
 		// The same stream beside a bulk upload through the same proxy, and
 		// with pauses longer than the tail of an LTE radio (docs/research/path-degradation.md).

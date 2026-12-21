@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-// A game session: small datagrams both ways at a fixed tick rate for a long
+// A game session: small updates both ways at a fixed tick rate for a long
 // time, the way a fast-paced multiplayer game sends them, and beside them a
 // TCP channel that stays silent longer than the server's idle timeout. Behind
 // a proxy the same stream also runs directly at the same time, so its control
@@ -51,6 +51,7 @@ const (
 // radio of a mobile path fall asleep, and a bulk upload beside the stream.
 // Both are laid out in time from the start of the stream.
 type gameShape struct {
+	tcp             bool          // fixed-size ticks on one dedicated stream
 	on, pause       time.Duration // the stream stops for pause after every on
 	bulkOff, bulkOn time.Duration // an upload runs for bulkOn after every bulkOff
 }
@@ -92,6 +93,7 @@ type gameStream struct {
 	rtt      []int32 // microseconds by sequence number, -1 until the echo arrives, tickPaused if not sent
 	offered  int
 	paused   int
+	skipped  int
 	breaks   int
 	closed   int
 	downtime time.Duration
@@ -127,19 +129,62 @@ func (g *gameStream) fail(err error) {
 	}
 }
 
+// TCP has no packet boundaries. Keep the same tick size and echo endpoint
+// on both paths so a split or coalesced read never becomes a lost tick.
+type tcpTicks struct {
+	net.Conn
+	size int
+}
+
+func (c *tcpTicks) ReadFrom(buf []byte) (int, net.Addr, error) {
+	if len(buf) < c.size {
+		return 0, nil, io.ErrShortBuffer
+	}
+	n, err := io.ReadFull(c.Conn, buf[:c.size])
+	return n, c.RemoteAddr(), err
+}
+
+func (c *tcpTicks) WriteTo(buf []byte, _ net.Addr) (int, error) {
+	if err := c.SetWriteDeadline(time.Now().Add(gameStall)); err != nil {
+		return 0, err
+	}
+	n, err := c.Write(buf)
+	if n != len(buf) && err == nil {
+		err = io.ErrShortWrite
+	}
+	return n, err
+}
+
+func (g *gameStream) connect(ctx context.Context) (net.PacketConn, error) {
+	if !g.shape.tcp {
+		return listenPacket(ctx, g.socks)
+	}
+	c, err := dialer(g.socks)(ctx, "tcp", g.p.o.TCPEcho)
+	if err != nil {
+		return nil, err
+	}
+	return &tcpTicks{Conn: c, size: g.size}, nil
+}
+
 // open returns the association and a channel closed when it dies: for a
 // SOCKS5 association that is its control connection closing.
 func (g *gameStream) open(ctx context.Context) (net.PacketConn, <-chan struct{}) {
 	for ctx.Err() == nil {
 		octx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		pc, err := listenPacket(octx, g.socks)
+		pc, err := g.connect(octx)
 		cancel()
 		if err == nil {
 			dead := make(chan struct{})
 			if sc, ok := pc.(*socksPacketConn); ok {
 				go func() { _, _ = io.Copy(io.Discard, sc.ctl); close(dead) }()
 			}
-			g.receivers.Go(func() { g.receive(pc) })
+			g.receivers.Go(func() {
+				if g.shape.tcp {
+					defer close(dead)
+					defer context.AfterFunc(ctx, func() { _ = pc.Close() })()
+				}
+				g.receive(pc)
+			})
 			return pc, dead
 		}
 		g.fail(err)
@@ -235,7 +280,10 @@ func (g *gameStream) run(ctx context.Context) {
 		return
 	}
 	opened := time.Now()
-	dst, _ := net.ResolveUDPAddr("udp", g.p.o.UDPEcho)
+	var dst net.Addr
+	if !g.shape.tcp {
+		dst, _ = net.ResolveUDPAddr("udp", g.p.o.UDPEcho)
+	}
 	msg := make([]byte, g.size)
 	start := time.Now()
 	g.began <- start
@@ -253,8 +301,9 @@ func (g *gameStream) run(ctx context.Context) {
 		}
 		// Ticks that fell due while the association was being reopened are
 		// lost, as they are to a game; sending them now would be a burst.
-		if at.Before(opened) {
+		if at.Before(opened) || (g.shape.tcp && time.Since(at) >= g.gap) {
 			g.offered++
+			g.skipped++
 			continue
 		}
 		t := time.NewTimer(time.Until(at))
@@ -301,6 +350,10 @@ func (g *gameStream) run(ctx context.Context) {
 		binary.BigEndian.PutUint64(msg[8:], uint64(time.Now().UnixNano()))
 		if _, err := pc.WriteTo(msg, dst); err != nil {
 			g.fail(err)
+			if g.shape.tcp {
+				// A partial tick can never be followed by a fresh one.
+				_ = pc.Close()
+			}
 		}
 		g.offered++
 		if first && wake {
@@ -384,8 +437,11 @@ func (g *gameStream) summary() (stats, []gameWindow) {
 	if g.p.slow > 0 {
 		margin = g.p.slow
 	}
-	slow, late := 0, 0
+	slow, late, over100 := 0, 0, 0
 	for _, d := range got {
+		if d > 100*time.Millisecond {
+			over100++
+		}
 		if d > median+g.gap {
 			late++
 		}
@@ -405,6 +461,8 @@ func (g *gameStream) summary() (stats, []gameWindow) {
 		"p999_ms":         q(0.999),
 		"jitter_ms":       ms(jitter / time.Duration(max(len(got)-1, 1))),
 		"late_tick_pct":   100 * float64(late) / float64(len(got)),
+		"over_100ms_pct":  100 * float64(over100) / float64(len(got)),
+		"skipped_ticks":   float64(g.skipped),
 		"reordered_pct":   100 * float64(g.reordered) / float64(len(got)),
 		"spike_pct":       100 * float64(slow) / float64(len(got)),
 		"spikes_per_hour": float64(spikes) / hours,
@@ -667,7 +725,7 @@ func (p *prober) game(n, hz, size int, shape gameShape) stats {
 		c, cw := ctl.summary()
 		st.Extra["ctl_p50_ms"], st.Extra["ctl_p99_ms"], st.Extra["ctl_max_ms"] = c.P50, c.P99, c.Max
 		for _, k := range []string{"loss_pct", "p999_ms", "jitter_ms", "spike_pct", "spikes_per_hour", "freezes", "longest_gap_ms", "breaks",
-			"gap_p95_ms", "gap_p99_ms", "late_tick_pct", "reordered_pct"} {
+			"gap_p95_ms", "gap_p99_ms", "late_tick_pct", "reordered_pct", "over_100ms_pct", "skipped_ticks"} {
 			if v, ok := c.Extra[k]; ok {
 				st.Extra["ctl_"+k] = v
 			}

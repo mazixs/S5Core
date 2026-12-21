@@ -19,7 +19,7 @@ TCP_KEYS = ("native_udp_from_client_tcp_route", "native_udp_to_client_tcp_route"
             "native_udp_route_stale_loss", "native_udp_route_stale_heard", "native_udp_to_client_tcp_failed",
             "native_udp_stream_drop_queue", "native_udp_stream_drop_age")
 STREAM = ("n", "errors", "p50_ms", "p99_ms", "max_ms")
-TIMING = ("gap_p95_ms", "gap_p99_ms", "late_tick_pct", "reordered_pct")
+TIMING = ("gap_p95_ms", "gap_p99_ms", "late_tick_pct", "reordered_pct", "over_100ms_pct", "skipped_ticks")
 EXTRA = TIMING + ("loss_pct", "p999_ms", "freezes", "longest_gap_ms", "breaks", "load_loss_pct", "load_p50_ms", "load_p99_ms",
          "load_max_ms", "clean_loss_pct", "clean_p50_ms", "clean_p99_ms", "clean_max_ms", "bulk_MBps", "bulk_errors", "wake_errors")
 
