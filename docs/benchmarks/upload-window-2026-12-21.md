@@ -67,3 +67,37 @@ Windows using the Go diagnostics reader. Neither sender reported
 retransmitted bytes. Retain the application offset and both socket
 directions to distinguish a hard stop from slow progress. Keep traces
 and endpoint details private.
+
+## Rechecking the 261,120-byte offset
+
+A separate Linux test used OpenSSH 10.2p1 `scp`, a pinned fixture SSH
+host key, a test-only identity and the OpenSSH SFTP subsystem. A local
+SSH handler allowed that subsystem only. The receiver checked every
+file byte. A 64 Hz UDP echo ran during each transfer. Two destination
+addresses in one isolated namespace received the 4 and 8 MiB uploads
+respectively. The virtual link added 20 ms per direction with an
+80 Mbit/s rate limit. Direct traffic crossed the same link. Mihomo
+v1.19.35 used a gVisor TUN device with MTU 1400 and S5Core at
+`bd5f1ba`. A physical-interface filter admitted only the tunnel ingress
+IPs during the TUN cases. Its rejection counter stayed at zero. The
+SSH peer recorded the expected direct or exit address for each transfer.
+
+| Route | 4 MiB | 8 MiB | First observed size, both files | Longest pause between observed growths |
+| --- | ---: | ---: | ---: | ---: |
+| Direct | 1.454 s | 1.862 s | 261,120 B | 85.3 ms |
+| TUN through obfs | 1.591 s | 1.822 s | 261,120 B | 83.9 ms |
+| TUN through WSS | 1.684 s | 1.833 s | 261,120 B | 87.2 ms |
+
+With the default SFTP transfer size the first three observed offsets
+were 261,120, 522,240 and 783,360 bytes on every route. Changing only
+`scp -X buffer=65536` moved the first offset to 65,536 bytes on direct
+and WSS uploads of 4 MiB. With `-X buffer=131072` both 8 MiB transfers
+first reached 131,072 bytes. File sizes were sampled about every 3 ms.
+All ten transfers completed byte-for-byte, and neither shaped interface
+reported a queue drop.
+
+In this fixture the progress boundary followed the SFTP request size.
+The six-minute stall reported in the field did not occur. The exact
+historical client, path and logs are unavailable. A repeated pause at
+that offset still needs sender and receiver evidence before changing
+tunnel buffers or timeouts.

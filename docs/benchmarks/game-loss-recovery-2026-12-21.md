@@ -49,3 +49,53 @@ These budgets cover equal-size payloads. Headers, feedback traffic,
 encoding and receiver memory still need measurement. A real implementation
 must enforce a wire-byte cap and handle variable sizes and MTU. The model
 assumes no induced congestion and no delay penalty on the independent link.
+
+## Two isolated tunnels with a wire budget
+
+An additional check used two separate S5Core client/server pairs from
+`bd5f1ba`, independent Linux network interfaces and a common test
+receiver. Native UDP was on and ingress rotation and route candidates
+were off. Both tunnel links had MTU 1280. The destination networks
+used MTU 1500. Each update had a sequence, timestamp and known byte
+pattern. The receiver checked the pattern, accepted one copy of each
+sequence and acknowledged only that copy. The sender checked the
+complete set of acknowledgements.
+
+Each row replays 1,280 ticks at 64 Hz with a fixed sequence of 80, 120,
+200, 600, 1,000 and 1,400 byte updates. Every group of 80 ticks loses
+four consecutive primary updates at the receiver's input filter. The
+secondary either shares those losses or loses a different four. Both
+outbound legs add 25 ms except for the last row. The second leg there
+adds 60 ms. These are imposed loss patterns after decapsulation,
+independent of tunnel probes.
+
+The sender considers one tick in four, rotating its position. It sends
+a copy only if secondary transmitted bytes plus a conservative frame
+charge and 2,048 bytes of headroom fit in one quarter of the primary's
+transmitted bytes. For IPv4 the charge includes a 10-byte SOCKS header,
+up to 32 padding bytes and 26 bytes of native overhead per packet,
+28 bytes for IP and UDP, and 14 bytes for Ethernet. For updates above
+1,164 bytes the charge allows two packets and two 12-byte piece headers.
+The interface counters include setup and probes. A final check requires
+total secondary transmit bytes to remain under the cap.
+
+| Second path | Extra TX | Copies sent | Duplicates discarded | Missing | Missed 50 ms | Tunnel CPU, s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| None | 0% | 0 | 0 | 64 | 64 | 0.51 |
+| Same burst | 24.58% | 305 | 290 | 64 | 64 | 0.57 |
+| Separate burst | 24.49% | 304 | 274 | 49 | 49 | 0.61 |
+| Separate burst, late | 24.56% | 305 | 275 | 49 | 64 | 0.57 |
+
+CPU is the sum of process user and system time during each run after
+warmup. The control had one client/server pair, each other run had two.
+There was less than 1 KiB of background traffic on the unused interface
+in the control. Single short runs give no portable CPU estimate.
+Native packet limits settled between 1,241 and 1,252 bytes. Large updates crossed in
+two pieces. No duplicate reached the receiving application.
+
+Independent losses recovered 15 updates in time. Shared failures
+recovered none. The slower independent route recovered the same count
+of 15 but all were late. This fixture has a cooperating receiver with
+two accepted sources. An ordinary game server need not accept either
+a second source address or a duplicate update. No live redundancy mode
+was added.
