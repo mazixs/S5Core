@@ -813,7 +813,11 @@ func (s *Server) Start(ctx context.Context) (err error) {
 		s.wsListen = tdl
 		s.mu.Unlock()
 
-		s.logger.Info("WebSocket stealth transport ENABLED", "ws_addr", wsAddr)
+		if s.cfg.WSCertFile == "" {
+			s.logger.Warn("WebSocket backend expects TLS at a trusted local reverse proxy", "ws_addr", wsAddr)
+		} else {
+			s.logger.Info("WebSocket stealth transport ENABLED", "ws_addr", wsAddr)
+		}
 		serve(wl)
 	}
 

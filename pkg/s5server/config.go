@@ -276,8 +276,8 @@ func ValidateConfigWithOptions(cfg Config, opts ServerOptions) error {
 		}
 	}
 	if cfg.WSEnabled {
-		if cfg.WSCertFile == "" || cfg.WSKeyFile == "" {
-			return fmt.Errorf("WS_CERT_FILE and WS_KEY_FILE are required when WS_ENABLED is true")
+		if err := tlsdecoy.ValidateEndpoint(cfg.WSAddr, cfg.WSCertFile, cfg.WSKeyFile); err != nil {
+			return err
 		}
 		if cfg.WSMinFrame < 0 || cfg.WSMaxFrame < 0 {
 			return fmt.Errorf("WS_MIN_FRAME and WS_MAX_FRAME must be >= 0")
