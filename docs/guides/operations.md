@@ -370,6 +370,21 @@ Every line has these fields:
 | `bytes_acked` | over the life of the connection | - |
 | `bytes_received`, `bytes_sent`, `bytes_retrans` | over the life of the connection | the same; `bytes_retrans` is 32 bits wide |
 | `timeout_episodes` | - | retransmit timeouts of the connection |
+| `busy_us` | time the sender was busy | - |
+| `rwnd_limited_us` | time limited by the peer's advertised window | the same, with TCP_INFO_v1 |
+| `sndbuf_limited_us` | time limited by the local send buffer | - |
+| `cwnd_limited_us` | - | time limited by congestion, including retransmit timeouts |
+| `app_limited_us` | - | time without enough application data, including idle time |
+
+These times are cumulative. Compare two samples on the same socket in the
+same run. On Linux, divide the change in `rwnd_limited_us` by the change
+in `busy_us` only when both counters are available and busy time increased.
+Discard intervals across a reset or counter wrap. Windows
+[TCP_INFO_v1](https://learn.microsoft.com/en-us/windows/win32/api/mstcpip/ns-mstcpip-tcp_info_v1)
+measures its three limits in 32-bit milliseconds, converted here to
+microseconds. Older Windows versions can still return the v0 fields.
+See the [upload measurements](../benchmarks/upload-window-2026-12-21.md)
+for an example of a slow transfer with no retransmissions.
 
 ### Manifest schema
 

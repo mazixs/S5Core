@@ -51,6 +51,20 @@ func TestTCPInfoV0MapsItsFields(t *testing.T) {
 	}
 }
 
+func TestTCPInfoV1AddsSendLimitsToV0(t *testing.T) {
+	var b tcpInfoV1
+	binary.LittleEndian.PutUint32(b[36:], 12345)
+	binary.LittleEndian.PutUint32(b[92:], 1<<31)
+	binary.LittleEndian.PutUint32(b[108:], 2)
+	binary.LittleEndian.PutUint32(b[124:], 13)
+	got := decodeTCPInfoV1(&b)
+	if !got.Known(CounterSendWindow|CounterReceiveWindowLimited|CounterCongestionLimited|CounterApplicationLimited) ||
+		got.Has&(CounterBusyTime|CounterSendBufferLimited) != 0 || got.SendWindow != 12345 ||
+		got.ReceiveWindowLimitedMicros != (1<<31)*1000 || got.CongestionLimitedMicros != 2000 || got.ApplicationLimitedMicros != 13000 {
+		t.Fatalf("decoded %+v", got)
+	}
+}
+
 func TestCountersOfALiveSocketOnWindows(t *testing.T) {
 	c, s := tcpPair(t)
 	exchange(t, c, s, 1000)

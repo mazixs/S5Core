@@ -67,14 +67,17 @@ func mustJSON(t *testing.T, v any) string {
 // and nothing for the rest.
 func TestASocketRecordCarriesOnlyTheKnownCounters(t *testing.T) {
 	s := &tcpSample{available: true, readWait: 2 * time.Second, counters: tcptune.Counters{
-		Has: tcptune.CounterRTT | tcptune.CounterSinceAck | tcptune.CounterBytesAcked | tcptune.CounterTimeoutEpisodes,
+		Has: tcptune.CounterRTT | tcptune.CounterSinceAck | tcptune.CounterBytesAcked | tcptune.CounterTimeoutEpisodes |
+			tcptune.CounterBusyTime | tcptune.CounterReceiveWindowLimited | tcptune.CounterSendBufferLimited,
 		RTT: 25 * time.Millisecond, SinceAck: 1500 * time.Millisecond, BytesAcked: 1 << 40, TimeoutEpisodes: 3,
+		BusyMicros: 1 << 40, ReceiveWindowLimitedMicros: 90000, SendBufferLimitedMicros: 0,
 		MinRTT: time.Second, // not in Has
 	}}
 	d := decode(t, appendRecord(nil, &record{flow: testFlow, kind: kindSocket, what: sampleTick, payload: s}))["data"].(map[string]any)
 	want := map[string]any{
 		"reason": "periodic", "available": true, "read_wait_max_ns": 2e9,
-		"tcp": map[string]any{"rtt_us": 25000.0, "since_ack_ms": 1500.0, "bytes_acked": float64(1 << 40), "timeout_episodes": 3.0},
+		"tcp": map[string]any{"rtt_us": 25000.0, "since_ack_ms": 1500.0, "bytes_acked": float64(1 << 40), "timeout_episodes": 3.0,
+			"busy_us": float64(1 << 40), "rwnd_limited_us": 90000.0, "sndbuf_limited_us": 0.0},
 	}
 	if a, b := mustJSON(t, d), mustJSON(t, want); a != b {
 		t.Fatalf("got %s\nwant %s", a, b)
@@ -95,8 +98,8 @@ func TestEveryCounterHasItsOwnName(t *testing.T) {
 		}
 		seen[f.name], all = true, all|f.f
 	}
-	if all != tcptune.CounterTimeoutEpisodes<<1-1 {
-		t.Errorf("fields %b have no name", tcptune.CounterTimeoutEpisodes<<1-1&^all)
+	if all != tcptune.CounterApplicationLimited<<1-1 {
+		t.Errorf("fields %b have no name", tcptune.CounterApplicationLimited<<1-1&^all)
 	}
 }
 
