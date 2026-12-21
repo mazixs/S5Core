@@ -12,8 +12,21 @@ import (
 	"golang.org/x/net/proxy"
 )
 
+// Use a TCP-shaped transport address so the proxy's success reply can be
+// checked without reserving any external ports.
+type addressedPipe struct{ net.Conn }
+
+func (addressedPipe) LocalAddr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 23456}
+}
+
 func TestReverseListenerAndExitAuthorization(t *testing.T) {
-	c, s, route := pair(t)
+	c, s, _ := pair(t)
+	route := func(context.Context) (net.Conn, error) {
+		client, peer := net.Pipe()
+		go func() { _ = s.Accept(s.ctx, addressedPipe{peer}) }()
+		return client, nil
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 	if _, err := c.Connect(ctx, route); err != nil {
@@ -96,6 +109,9 @@ func TestReverseListenerAndExitAuthorization(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer app.Close()
+	if bound := app.(interface{ BoundAddr() net.Addr }).BoundAddr(); bound.String() != "0.0.0.0:0" {
+		t.Fatalf("unexpected SOCKS bind address: %s", bound)
+	}
 	echo(t, app, []byte("selected exit"))
 	permit()
 	if conn, err := dial("a", "fixture", target.String()); err == nil {

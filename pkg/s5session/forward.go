@@ -197,6 +197,12 @@ func (f exitRule) Allow(ctx context.Context, req *socks5.Request) (context.Conte
 	return context.WithValue(ctx, exitKey{}, exit{chosen, target}), true
 }
 
+// The session socket belongs to the path. The destination socket lives
+// at the peer and its bind address is unavailable to the SOCKS listener.
+type exitStream struct{ *Stream }
+
+func (exitStream) LocalAddr() net.Addr { return &net.TCPAddr{IP: net.IPv4zero} }
+
 // ListenSOCKS serves authenticated CONNECT requests on loopback. Names,
 // BIND, UDP and unregistered exits are refused before any destination dial.
 // Both callbacks must be safe for concurrent calls.
@@ -223,7 +229,7 @@ func ListenSOCKS(ctx context.Context, bind netip.AddrPort, verify func(user, pas
 				st.Reset()
 				return nil, err
 			}
-			return st, nil
+			return exitStream{st}, nil
 		},
 	})
 	if err != nil {

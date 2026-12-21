@@ -298,6 +298,8 @@ the authenticated username and requested endpoint. Return the corresponding
 server session or nil to deny. Both callbacks must return promptly and be
 safe for concurrent requests. The exit enforces its own list. Domain names,
 UDP and BIND are refused. No request can fall back to a direct connection.
+The SOCKS success reply uses `0.0.0.0:0` because the remote bind address
+is unavailable. This keeps the session socket address private.
 Treat ordinary TCP service names under `exit/` as reserved for this API.
 
 ### Stream continuity
