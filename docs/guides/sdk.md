@@ -70,6 +70,7 @@ UDP: App → s5client:1080 → [UDP-over-TCP mux] → s5core:OBFS_PORT → Inter
 |---|---|
 | `pkg/s5server` | The SDK: lifecycle, listeners, configuration, telemetry. What an embedder imports. |
 | `pkg/s5client` | The Go SDK for the local SOCKS5 adapter, with lifecycle control and connection counts. |
+| `pkg/s5session` | [Bidirectional streams](#bidirectional-sessions), private service forwarding and recovery between two SDK peers. |
 | `internal/s5client` | Client protocol, transport selection, ingress carousel, and UDP relay, shared by the SDK and CLI. |
 | `pkg/obfs` | The obfuscation format - frames, keys, keepalive, replay history. |
 | `pkg/veil` | The prologue scheme and key derivation the format is parameterised by. |
@@ -235,6 +236,98 @@ Set `cfg.TunnelControl = controlUplink(protect)` before `Start`. The
 callback may run concurrently. Return promptly, propagate a failed OS
 operation and never retain or close the descriptor. See the [Android
 integration scope](../design/android-client.md) for VPN-specific limits.
+
+## Bidirectional sessions
+
+Use `github.com/mazixs/S5Core/pkg/s5session` when two applications need
+to accept requests from each other or resume a stream across a short
+disconnect. Ordinary SOCKS connections keep their existing transport and
+cost. This SDK extension requires a dedicated endpoint at both ends.
+It adds no listeners to the server or client CLI.
+
+Prepare a fresh session per account, peer and routing policy. Configure
+the initiator's `tls.Config` with its certificate, RootCAs and ServerName.
+Configure the acceptor's with its certificate and ClientCAs. Provision the
+expected peer leaf certificate separately and pass `s5session.Identity(leaf)`.
+Both ends check the chain and the exact leaf on every connection. A new
+identity or a policy change needs a new session. Keep the TLS configurations
+and their callbacks immutable. A parent context ends the session.
+
+On the accepting side, call `s5session.NewServer(ctx, cfg, peer)` once
+and pass each new connection for that peer to `server.Accept(ctx, conn)`.
+The application owns the listener, connection limits and routing to that
+instance. Session state stays in memory. Give a new process or a different
+account a separate instance. Do not mix these connections with the proxy
+ports. On the initiating side, supply a route that returns a fresh byte
+stream and respects cancellation. For example, a SOCKS dialer can use an
+existing S5Core client to reach a private endpoint.
+
+```go
+// Both the target and the route are application policy. The peer can
+// request "status" without choosing an address on the private network.
+func publishStatus(ctx context.Context, cfg *tls.Config, peer s5session.Peer,
+    route s5session.Route, target netip.AddrPort) (*s5session.Session, error) {
+    client, err := s5session.NewClient(ctx, cfg, peer)
+    if err != nil {
+        return nil, err
+    }
+    if _, err = client.PublishTCP("status", target); err == nil {
+        _, err = client.Connect(ctx, route)
+    }
+    if err != nil {
+        return nil, errors.Join(err, client.Close())
+    }
+    return client, nil
+}
+```
+
+On the server, `server.DialTCP(ctx, "status")` connects to that one service.
+To offer a local port, use
+`server.ForwardTCP(ctx, netip.MustParseAddrPort("127.0.0.1:0"), "status")`
+and read the actual bind address from the returned forward. Close it when
+done. Any local user who can reach that port can use the permitted service.
+The function returned by `PublishTCP` revokes the grant and interrupts
+current streams. For application protocols use `Publish` and `Open` on
+either peer. Grant nothing by default. Keep handlers responsive to context
+cancellation.
+
+For per-user reverse SOCKS, call `client.AllowExit(target)` for each
+permitted numeric TCP endpoint. Run `s5session.ListenSOCKS` on loopback
+with a credential verifier and an exit selector. The selector receives
+the authenticated username and requested endpoint. Return the corresponding
+server session or nil to deny. Both callbacks must return promptly and be
+safe for concurrent requests. The exit enforces its own list. Domain names,
+UDP and BIND are refused. No request can fall back to a direct connection.
+Treat ordinary TCP service names under `exit/` as reserved for this API.
+
+### Stream continuity
+
+- `Connect` adds a path, up to four total. Provide independent routes
+  explicitly. There is no automatic interface discovery. A shared stream
+  prefers the lowest measured RTT times one plus the active stream count.
+  Frames are scheduled round robin in pieces of at most 8 KiB. Up to 32
+  streams can originate on each peer.
+- `OpenIsolated` on the initiator dials an extra connection for one stream.
+  It consumes a path slot and stays separate on failure. See the
+  [queue and path measurements](../benchmarks/bidirectional-2026-12-21.md).
+- `path.Migrate(ctx, route)` checks the new connection before replacing
+  the current one. `path.Rotate(ctx)` renews it along the same route.
+  Automatic renewal begins at 30 minutes or 1 GiB of counted payload,
+  checked once a second. A connection expires after 35 minutes or when
+  its verified peer chain expires, whichever comes first.
+- A lost shared path moves its streams to another live shared path.
+  The initiator can retry the last successful route. A path setup has an
+  eight-second budget. A session without paths expires after 20 seconds.
+  Applications may set earlier stream deadlines. Closing a path retires
+  its automatic dialer. Closing the session revokes all services.
+- Delivery state covers only these logical streams. A restarted process,
+  an unrelated peer, a lost destination socket and a change of exit are
+  outside that guarantee. An application that needs confirmation of an
+  operation must obtain a response from its peer. `CloseWrite` ends one
+  direction, `Close` allows buffered output to drain and `Reset` discards it.
+
+See the [capability and record format](../design/capability-negotiation.md#bidirectional-sdk-sessions)
+and the [review of the existing transport](../design/session-compatibility.md).
 
 ## Embed the server in a Go application
 

@@ -71,6 +71,34 @@ write can fall back to the stream without sending an incomplete message
 to the application. Loss of either piece in transit loses that datagram.
 The extra packet and the effect on HTTP/3 are measured [here](../benchmarks/automatic-recovery-2026-12-21.md).
 
+## Bidirectional SDK sessions
+
+Bit 3 (`0x0008`) is required only inside the dedicated
+[`s5session` SDK transport](../guides/sdk.md#bidirectional-sessions).
+Both sides first authenticate a fresh TLS 1.3 connection, check the exact
+peer certificate and ALPN `s5veil-session/1`, then use a one-byte
+S5Veil greeting in each direction to confirm the bit. The ordinary proxy
+listeners never advertise it. No session identifier, route request or
+service name is sent until the check succeeds.
+
+The initiator sends a 16-byte session ID, an increasing 64-bit generation
+for the path, a one-byte path slot and a flags byte. Bit 0 opens a session,
+bit 1 dedicates the path to one stream and bit 2 allocates a fresh path in
+that slot. Replacements retain the slot's isolation. The acceptor checks
+the offer, replies with 2, expects 3 and acknowledges with 4. A rejected
+offer cannot redirect the established path. A lost last acknowledgement
+can require another connection using a newer generation.
+
+Records on the attached path have a type byte, a 64-bit stream ID, a
+64-bit offset and a 16-bit payload length. All integers use network byte
+order. Requests name one service. Only an authorized request can create
+a stream. Stream IDs select one of 64 slots by their low six bits, odd
+for the initiator and even for the acceptor. Reuse advances the ID by
+64. Each direction acknowledges consumed bytes and retains at most
+64 KiB for replay. Reattaching starts at the last acknowledgement,
+discards already received prefixes and rejects gaps. FIN closes one
+direction after the final byte. A reset abandons the stream.
+
 ## Earlier profile checks on 2026-12-21
 
 On both obfs and WSS, the candidate pair in each game profile and both

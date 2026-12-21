@@ -90,6 +90,10 @@ const CapShortUDPQueue uint16 = 1 << 1
 // native packets when it exceeds the verified one-packet path limit.
 const CapUDPPair uint16 = 1 << 2
 
+// CapSession selects the bidirectional SDK session on a dedicated
+// mutually authenticated transport. Ordinary proxy listeners omit it.
+const CapSession uint16 = 1 << 3
+
 // ErrRequiredCapability means the peer lacks a required extension.
 var ErrRequiredCapability = errors.New("obfs: required capability unavailable")
 
