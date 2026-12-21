@@ -12,6 +12,12 @@ The [TCP gaming comparison](../../docs/benchmarks/tcp-game-queue-2026-12-21.md)
 uses `game/tcp-64hz-200b` and `game/tcp-64hz-200b-upload` for continuous
 ticks on one connection, with an optional concurrent bulk upload.
 
+The [QUIC DATAGRAM comparison](../../docs/benchmarks/quic-game-2026-12-21.md)
+uses `-only =game/quic-64hz-200b`. When running a separate origin,
+give its `-serve` command the same filter to enable that UDP socket.
+The [stable-route handoff check](../../docs/benchmarks/game-switch-2026-12-21.md)
+covers two selector changes with and without a change of exit IP.
+
 See [the complete command reference and measurement methodology](details.md)
 (in Russian) and the example plans in [plans](plans).
 

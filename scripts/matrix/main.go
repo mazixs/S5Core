@@ -100,10 +100,16 @@ func main() {
 				prefixes = append(prefixes, netip.MustParsePrefix(a))
 			}
 		}
-		p.o = startOrigin(net.ParseIP(*listen), prefixes)
+		ip := net.ParseIP(*listen)
+		if ip == nil {
+			must(fmt.Errorf("-listen requires a literal IP address"))
+		}
+		quicEcho := slices.ContainsFunc(chosen, func(s scenario) bool { return s.name == quicTicksName })
+		p.o = startOrigin(ip, prefixes, quicEcho)
 	}
 	if *serve != "" {
-		b, _ := json.Marshal(p.o)
+		b, err := json.Marshal(p.o)
+		must(err)
 		must(os.WriteFile(*serve, b, 0o600))
 		fmt.Fprintf(os.Stderr, "origins %s %s %s %s\n", p.o.HTTP, p.o.H3, p.o.TCPEcho, p.o.UDPEcho)
 		select {}
@@ -188,6 +194,7 @@ func (p *prober) suite(scale float64) []scenario {
 		{"udp/sweep-40mbit", func() stats { return p.udpStream(sweepN(40), 1200, 40) }},
 		// An hour at scale 1 of 64 ticks a second, 200 bytes each way (game.go).
 		{"game/64hz-200b", func() stats { return p.game(n(64*3600), 64, 200, gameShape{}) }},
+		{quicTicksName, func() stats { return p.game(n(64*3600), 64, 200, gameShape{quic: true}) }},
 		{"game/tcp-64hz-200b", func() stats { return p.game(n(64*3600), 64, 200, gameShape{tcp: true}) }},
 		{"game/tcp-64hz-200b-upload", func() stats {
 			return p.game(n(64*3600), 64, 200, gameShape{tcp: true, bulkOff: 20 * time.Second, bulkOn: 40 * time.Second})
@@ -266,7 +273,8 @@ func (w *writer) write(doc map[string]any) {
 	if w.path == "" {
 		return
 	}
-	b, _ := json.MarshalIndent(doc, "", "  ")
+	b, err := json.MarshalIndent(doc, "", "  ")
+	must(err)
 	tmp := w.path + ".tmp"
 	must(os.WriteFile(tmp, b, 0o644))
 	must(os.Rename(tmp, w.path))

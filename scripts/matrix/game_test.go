@@ -4,9 +4,41 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
 	"testing"
 	"time"
 )
+
+func TestGameFailuresBeforeFirstReply(t *testing.T) {
+	g := newGameStream(&prober{}, "", 2, 64, 200, gameShape{})
+	var calls sync.WaitGroup
+	for range 2 {
+		calls.Go(func() { g.fail(io.ErrUnexpectedEOF) })
+	}
+	calls.Wait()
+	if st, _ := g.summary(); st.Errors != 2 || st.FirstErr == "" || st.N != 0 {
+		t.Fatalf("failed attempts lost: %+v", st)
+	}
+	g = newGameStream(&prober{}, "", 2, 64, 200, gameShape{})
+	g.offered = 2
+	if st, _ := g.summary(); st.Errors != 1 || st.Extra["loss_pct"] != 100 {
+		t.Fatalf("unanswered ticks: %+v", st)
+	}
+}
+
+func TestWrongIdleEchoIsNotHealthy(t *testing.T) {
+	left, right := net.Pipe()
+	defer left.Close()
+	go func() {
+		defer right.Close()
+		if _, err := io.ReadFull(right, make([]byte, 4)); err == nil {
+			_, _ = right.Write([]byte("prev"))
+		}
+	}()
+	if err := idleEcho(t.Context(), left, []byte("next"), make([]byte, 4)); err == nil {
+		t.Fatal("accepted stale reply")
+	}
+}
 
 func TestTCPTicksSplitAndCombined(t *testing.T) {
 	left, right := net.Pipe()
