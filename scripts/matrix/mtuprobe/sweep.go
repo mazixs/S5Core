@@ -120,41 +120,39 @@ func runSweep(args []string) {
 	var tun *socksUDP
 	var closed <-chan struct{}
 	var direct *net.UDPConn
-	for _, m := range modesToRun {
-		switch m {
-		case "tunnel":
-			tun, err = associate(*socks)
-			must(err)
-			defer tun.Close()
-			closed = tun.closed()
-			res.SocksHeader = len(head)
-			go func() {
-				b := make([]byte, 65535)
-				for {
-					d, err := tun.recv(b)
-					if err != nil {
-						return
-					}
-					rep.add(d)
+	if seen["tunnel"] {
+		tun, err = associate(*socks)
+		must(err)
+		defer tun.Close()
+		closed = tun.closed()
+		res.SocksHeader = len(head)
+		go func() {
+			b := make([]byte, 65535)
+			for {
+				d, err := tun.recv(b)
+				if err != nil {
+					return
 				}
-			}()
-		case "direct":
-			direct, err = net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP(*bind)})
-			must(err)
-			defer func() { must(direct.Close()) }()
-			_ = direct.SetReadBuffer(8 << 20)
-			_ = direct.SetWriteBuffer(8 << 20)
-			go func() {
-				b := make([]byte, 65535)
-				for {
-					n, _, err := direct.ReadFromUDP(b)
-					if err != nil {
-						return
-					}
-					rep.add(b[:n])
+				rep.add(d)
+			}
+		}()
+	}
+	if seen["direct"] {
+		direct, err = net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP(*bind)})
+		must(err)
+		defer func() { must(direct.Close()) }()
+		_ = direct.SetReadBuffer(8 << 20)
+		_ = direct.SetWriteBuffer(8 << 20)
+		go func() {
+			b := make([]byte, 65535)
+			for {
+				n, _, err := direct.ReadFromUDP(b)
+				if err != nil {
+					return
 				}
-			}()
-		}
+				rep.add(b[:n])
+			}
+		}()
 	}
 
 	payload := make([]byte, 65535)
