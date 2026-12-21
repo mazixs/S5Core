@@ -21,8 +21,8 @@ import (
 // use is an empty connection on the wire, so the rules keep them rare and
 // without a rhythm:
 //   - a spare is ordered only by a new tunnel that comes within
-//     prewarmActivity of the one before it, so a lone tunnel after a quiet
-//     spell, and a client that polls once a minute, order nothing;
+//     prewarmActivity of the one before it, capped at prewarmAgeMax for
+//     WSS so periodic polls outside the spare lifetime skip the upgrade;
 //   - a spare that reaches its age is closed and not replaced; the age is
 //     drawn from [prewarmAgeMin, prewarmAgeMax) and stays well inside the
 //     server's 15 s handshake budget, which starts at the server's accept;
@@ -118,7 +118,11 @@ func (p *prewarmPool) take(cfg clientParams) (conn net.Conn, spare bool, err err
 		return conn, false, err
 	}
 	now := p.stamp()
-	busy := !p.lastAt.mono.IsZero() && p.lastAt.since(now) < prewarmActivity
+	window := prewarmActivity
+	if cfg.usesWS() {
+		window = prewarmAgeMax
+	}
+	busy := !p.lastAt.mono.IsZero() && p.lastAt.since(now) < window
 	key := spareKey(cfg)
 	p.lastKey, p.lastAt = key, now
 	s := p.spare

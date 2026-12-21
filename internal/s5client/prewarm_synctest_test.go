@@ -183,6 +183,31 @@ func TestAPollOnceAMinuteOpensNoSpare(t *testing.T) {
 	})
 }
 
+func TestSparseWSSPollsSkipSpareUntilTrafficResumes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server := newCountingServer(t)
+		var p prewarmPool
+		cfg := prewarmParams(true)
+		cfg.WSUrl = "wss://198.51.100.3/ws"
+		startPool(t, &p, cfg)
+		for range 4 {
+			tunnel(t, &p, cfg)
+			time.Sleep(prewarmAgeMax + time.Second)
+		}
+		tunnel(t, &p, cfg)
+		synctest.Wait()
+		if got := server.count(); got != 5 {
+			t.Fatalf("sparse WSS polls cost %d dials, want 5", got)
+		}
+		tunnel(t, &p, cfg)
+		spareOf(t, &p)
+		if _, spare := tunnel(t, &p, cfg); !spare {
+			t.Fatal("resumed traffic missed a ready WSS spare")
+		}
+		spareOf(t, &p) // let the replacement dial finish before pool cleanup
+	})
+}
+
 func TestASpareSavesTheDial(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		server := newCountingServer(t)
