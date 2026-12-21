@@ -32,7 +32,7 @@ func (e *refusedError) Error() string { return fmt.Sprintf("CONNECT refused: 0x%
 // and the minute counters say what they say without this.
 func connectOptimistically(clientConn net.Conn, cfg clientParams, req []byte, dest string) {
 	setupStart := time.Now()
-	if _, err := clientConn.Write(optimisticReply); err != nil {
+	if !writeLocalReply(clientConn, optimisticReply) {
 		return
 	}
 

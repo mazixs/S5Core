@@ -593,7 +593,7 @@ func handleClient(clientConn net.Conn, cfg clientParams, routes *domainMatcher) 
 	if cmd == socks5.AssociateCommand && cfg.LocalAuth != nil {
 		port, ok := localAssociationPort(connectReq, addrOf(clientConn.RemoteAddr()))
 		if !ok {
-			_, _ = clientConn.Write([]byte{socks5Ver, replyNotAllowed, 0, addrIPv4, 0, 0, 0, 0, 0, 0})
+			refuseLocalRequest(clientConn, replyNotAllowed)
 			return
 		}
 		cfg.localUDPPort = port
@@ -640,7 +640,7 @@ func handleClient(clientConn net.Conn, cfg clientParams, routes *domainMatcher) 
 		// went silent, which is the difference between "the server is
 		// unreachable" and "the server accepted us and never replied".
 		logTunnelFailure(err, dest, cfg)
-		clientConn.Write([]byte{socks5Ver, replyForTunnelError(err), 0x00, 0x01, 0, 0, 0, 0, 0, 0}) //nolint:errcheck
+		refuseLocalRequest(clientConn, replyForTunnelError(err))
 		return
 	}
 	defer obfsConn.Close()
@@ -654,7 +654,7 @@ func handleClient(clientConn net.Conn, cfg clientParams, routes *domainMatcher) 
 	if err != nil {
 		wrapped := &tunnelError{phase: phaseConnectReply, err: err}
 		logTunnelFailure(wrapped, dest, cfg)
-		clientConn.Write([]byte{socks5Ver, replyForTunnelError(wrapped), 0x00, 0x01, 0, 0, 0, 0, 0, 0}) //nolint:errcheck
+		refuseLocalRequest(clientConn, replyForTunnelError(wrapped))
 		return
 	}
 	// The tunnel is up: relayed traffic must not inherit the setup deadline.
@@ -665,7 +665,7 @@ func handleClient(clientConn net.Conn, cfg clientParams, routes *domainMatcher) 
 	}
 
 	// Forward CONNECT response to client
-	if _, err := clientConn.Write(connectResp); err != nil {
+	if !writeLocalReply(clientConn, connectResp) {
 		return
 	}
 
@@ -873,7 +873,9 @@ func endWrite(c net.Conn) {
 			return
 		}
 	}
-	c.Close() //nolint:errcheck
+	if err := c.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		slog.Debug("Failed to close stream after half-close failed", "error", err)
+	}
 }
 
 type localAuth func(username, password string) bool
@@ -892,7 +894,9 @@ func socks5Handshake(clientConn net.Conn, verify localAuth) (req []byte, cmd byt
 	// Read SOCKS5 greeting exactly to avoid relying on packet boundaries.
 	if err := readSocks5Greeting(clientConn, auth.GetCode()); err != nil {
 		if errors.Is(err, socks5.ErrNoSupportedAuth) {
-			_, _ = clientConn.Write([]byte{socks5Ver, 0xff})
+			if _, writeErr := clientConn.Write([]byte{socks5Ver, 0xff}); writeErr != nil {
+				err = errors.Join(err, writeErr)
+			}
 		}
 		return nil, 0, "", fmt.Errorf("invalid SOCKS5 greeting: %w", err)
 	}
@@ -908,11 +912,42 @@ func socks5Handshake(clientConn net.Conn, verify localAuth) (req []byte, cmd byt
 	}
 
 	if cmd != socks5.ConnectCommand && cmd != socks5.AssociateCommand {
-		_, _ = clientConn.Write([]byte{socks5Ver, socks5CmdNotSup, 0x00, 0x01, 0, 0, 0, 0, 0, 0}) // Command not supported
+		refuseLocalRequest(clientConn, socks5CmdNotSup)
 		return nil, 0, "", fmt.Errorf("unsupported command: %d", cmd)
 	}
 
 	return req, cmd, destFQDN, nil
+}
+
+// Tunnel setup can outlast the initial SOCKS deadline. Bound the small
+// reply separately and let the established stream run without that limit.
+func writeLocalReply(c net.Conn, reply []byte) bool {
+	if err := c.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		slog.Debug("Failed to bound local SOCKS reply", "error", err)
+		return false
+	}
+	n, err := c.Write(reply)
+	if err == nil && n != len(reply) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		slog.Debug("Failed to send local SOCKS reply", "error", err)
+		return false
+	}
+	if err := c.SetWriteDeadline(time.Time{}); err != nil {
+		// The application can leave immediately after reading the entire
+		// reply. The tunnel was established and still needs its normal FIN.
+		if errors.Is(err, io.ErrClosedPipe) || errors.Is(err, net.ErrClosed) {
+			return true
+		}
+		slog.Debug("Failed to clear local SOCKS reply deadline", "error", err)
+		return false
+	}
+	return true
+}
+
+func refuseLocalRequest(c net.Conn, code byte) {
+	writeLocalReply(c, []byte{socks5Ver, code, 0, addrIPv4, 0, 0, 0, 0, 0, 0})
 }
 
 // checkRouting verifies if the destination domain should be routed through the tunnel.
@@ -927,7 +962,7 @@ func checkRouting(clientConn net.Conn, destFQDN string, routes *domainMatcher) b
 	}
 
 	slog.Info("Domain not in route list, rejecting", "domain", destFQDN)
-	clientConn.Write([]byte{socks5Ver, replyNotAllowed, 0x00, 0x01, 0, 0, 0, 0, 0, 0}) //nolint:errcheck
+	refuseLocalRequest(clientConn, replyNotAllowed)
 	return false
 }
 

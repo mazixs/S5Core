@@ -400,7 +400,7 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 	udpConn, err := udpbuf.ListenUDP("udp", udpAddr)
 	if err != nil {
 		slog.Error("Failed to bind local UDP socket", "error", err)
-		_, _ = clientConn.Write([]byte{socks5Ver, socks5GenFailure, 0x00, 0x01, 0, 0, 0, 0, 0, 0}) // General failure
+		refuseLocalRequest(clientConn, socks5GenFailure)
 		return
 	}
 	defer func() { _ = udpConn.Close() }()
@@ -408,18 +408,12 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 	boundAddr := udpConn.LocalAddr().(*net.UDPAddr)
 	// VER, REP=success, RSV, then BND.ADDR and BND.PORT.
 	tcpReply := socks5.AppendAddr([]byte{socks5Ver, 0x00, 0x00}, &socks5.AddrSpec{IP: boundAddr.IP, Port: boundAddr.Port})
-	answer := func() bool {
-		if _, err := clientConn.Write(tcpReply); err != nil {
-			slog.Error("Failed to send UDP Associate reply", "error", err)
-			return false
-		}
-		return true
-	}
+	answer := func() bool { return writeLocalReply(clientConn, tcpReply) }
 	// An application told success already learns of a failure by the end of
 	// its connection, as RFC 1928 has it; one still waiting gets the code.
 	refuse := func(reply []byte) {
 		if !optimistic {
-			_, _ = clientConn.Write(reply)
+			writeLocalReply(clientConn, reply)
 		}
 	}
 

@@ -39,6 +39,50 @@ func (c *heldConn) release() error {
 
 var successReply = []byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}
 
+func TestLocalRefusalDoesNotWaitForeverForAReader(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		app, client := net.Pipe()
+		defer app.Close()
+		defer client.Close()
+		done := make(chan bool, 1)
+		go func() {
+			done <- checkRouting(client, "outside.example", newDomainMatcher([]string{"allowed.example"}))
+		}()
+		select {
+		case allowed := <-done:
+			if allowed {
+				t.Fatal("blocked destination was accepted")
+			}
+		case <-time.After(6 * time.Second):
+			t.Fatal("a local client that never reads the refusal holds the handler")
+		}
+	})
+}
+
+func TestLocalReplyDeadlineEndsBeforeRelay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		app, client := net.Pipe()
+		defer app.Close()
+		defer client.Close()
+		got := make([]byte, len(successReply)+1)
+		done := make(chan error, 1)
+		go func() {
+			_, err := io.ReadFull(app, got)
+			done <- err
+		}()
+		if !writeLocalReply(client, successReply) {
+			t.Fatal("local success reply failed")
+		}
+		time.Sleep(time.Minute)
+		if _, err := client.Write([]byte{7}); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil || got[len(successReply)] != 7 {
+			t.Fatalf("read after idle time: %x, %v", got, err)
+		}
+	})
+}
+
 // A target that answers and closes at once must reach the application as a
 // success, its bytes and the end of the stream (docs/plan/draft.md, Ч-22): the reply
 // was read with one Read, which returns data together with io.EOF when the FIN

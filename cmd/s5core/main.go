@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"time"
 
 	"github.com/caarlos0/env/v11"
@@ -198,11 +199,13 @@ func main() {
 	// на сервере, который уже запущен.
 	setupLogLevelToggle(ctx)
 
+	var metrics sync.WaitGroup
 	if cfg.MetricsPort != "" {
-		go startMetricsServer(ctx, cfg.MetricsBindAddr, cfg.MetricsPort, registry)
+		metrics.Go(func() { startMetricsServer(ctx, cfg.MetricsBindAddr, cfg.MetricsPort, registry) })
 	}
 
 	startErr := srv.Start(ctx)
+	stop() // Also release the auxiliary services on startup failure.
 
 	// Stop is what flushes the traffic counters to USERS_FILE and waits for
 	// the connection handlers. Without this call the last interval of every
@@ -211,6 +214,7 @@ func main() {
 	if err := srv.Stop(); err != nil {
 		slog.Error("Shutdown reported an error", "error", err)
 	}
+	metrics.Wait()
 
 	if startErr != nil && !errors.Is(startErr, context.Canceled) {
 		slog.Error("Server stopped with error", "error", startErr)
@@ -452,14 +456,27 @@ func startMetricsServer(ctx context.Context, listenIP, metricsPort string, regis
 
 	metricsServer := newMetricsServer(metricsAddr, registry)
 
+	done := make(chan struct{})
 	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = metricsServer.Shutdown(shutdownCtx)
+		defer close(done)
+		if err := metricsServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			slog.Error("Metrics server error", "error", err)
+		}
 	}()
-
-	if err := metricsServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		slog.Error("Metrics server error", "error", err)
+	select {
+	case <-done:
+		return
+	case <-ctx.Done():
 	}
+	// A scrape can finish after cancellation, but a silent peer must
+	// not hold up the whole process through the HTTP read timeout.
+	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancel()
+	if err := metricsServer.Shutdown(shutdownCtx); err != nil {
+		slog.Warn("Metrics shutdown incomplete", "error", err)
+		if err := metricsServer.Close(); err != nil {
+			slog.Warn("Failed to close metrics server", "error", err)
+		}
+	}
+	<-done
 }
