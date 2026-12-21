@@ -14,7 +14,6 @@ import (
 	"sort"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -135,7 +134,7 @@ func runQUIC(args []string) {
 		os.Exit(2)
 	}
 
-	ta, err := net.ResolveUDPAddr("udp", *target)
+	ta, err := probeTarget(*target)
 	must(err)
 	res := quicOut{Mode: "direct", Target: *target}
 	originBefore := len(fetchMTU(*mgmt))
@@ -144,7 +143,7 @@ func runQUIC(args []string) {
 	dialTo := ta
 	var qc *net.UDPConn
 	if *socks == "" {
-		qc, err = net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP(*bind)})
+		qc, err = directSocket(*bind)
 		must(err)
 	} else {
 		res.Mode = "tunnel"
@@ -160,7 +159,9 @@ func runQUIC(args []string) {
 		_ = fwd.SetReadBuffer(8 << 20)
 		_ = fwd.SetWriteBuffer(8 << 20)
 		fw = &forwarded{start: time.Now()}
-		var client atomic.Pointer[net.UDPAddr]
+		qc, err = net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		must(err)
+		client := qc.LocalAddr().(*net.UDPAddr)
 		go func() {
 			b := make([]byte, 65535)
 			w := make([]byte, 0, 65600)
@@ -169,7 +170,9 @@ func runQUIC(args []string) {
 				if err != nil {
 					return
 				}
-				client.Store(a)
+				if a.Port != client.Port || !a.IP.Equal(client.IP) {
+					continue
+				}
 				fw.add(true, n)
 				_ = assoc.send(w, head, b[:n])
 			}
@@ -177,19 +180,15 @@ func runQUIC(args []string) {
 		go func() {
 			b := make([]byte, 65535)
 			for {
-				d, err := assoc.recv(b)
+				d, err := assoc.recv(b, head)
 				if err != nil {
 					return
 				}
-				if a := client.Load(); a != nil {
-					fw.add(false, len(d))
-					_, _ = fwd.WriteToUDP(d, a)
-				}
+				fw.add(false, len(d))
+				_, _ = fwd.WriteToUDP(d, client)
 			}
 		}()
 		dialTo = fwd.LocalAddr().(*net.UDPAddr)
-		qc, err = net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-		must(err)
 	}
 	// A real *net.UDPConn under quic.Transport: quic-go sets DF and searches
 	// the path MTU only on such a socket.
@@ -285,7 +284,10 @@ func (zeros) Read(b []byte) (int, error) {
 // warmNative sends small datagrams to the echo until the server counts
 // native both ways, and reports how long it took (-1 if it never did).
 func warmNative(assoc *socksUDP, echo, metrics string) int64 {
-	ea, err := net.ResolveUDPAddr("udp", echo)
+	if echo == "" || metrics == "" {
+		return -1
+	}
+	ea, err := probeTarget(echo)
 	must(err)
 	head := socksHeader(ea)
 	start := time.Now()
@@ -294,22 +296,14 @@ func warmNative(assoc *socksUDP, echo, metrics string) int64 {
 	w := make([]byte, 0, 128)
 	for i := 0; time.Since(start) < 15*time.Second; i++ {
 		putHeader(ask, kindAsk, 7, 64, uint32(i))
-		_ = assoc.send(w, head, ask)
+		if err := assoc.send(w, head, ask); err != nil {
+			return -1
+		}
 		time.Sleep(20 * time.Millisecond)
 		if i%5 == 4 {
 			d := metricDelta(m0, scrape(metrics))
 			if metric(d, "s5core_native_udp_datagrams_total", `direction="from_client"`, `path="native"`) > 0 &&
 				metric(d, "s5core_native_udp_datagrams_total", `direction="to_client"`, `path="native"`) > 0 {
-				// Late answers of the warmup must not reach QUIC.
-				time.Sleep(300 * time.Millisecond)
-				b := make([]byte, 65535)
-				_ = assoc.udp.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
-				for {
-					if _, _, err := assoc.udp.ReadFromUDP(b); err != nil {
-						break
-					}
-				}
-				_ = assoc.udp.SetReadDeadline(time.Time{})
 				return time.Since(start).Milliseconds()
 			}
 		}

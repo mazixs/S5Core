@@ -11,6 +11,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -134,6 +135,22 @@ func associate(socks string) (*socksUDP, error) {
 	return &socksUDP{ctl: ctl, udp: udp, relay: relay}, nil
 }
 
+func probeTarget(addr string) (*net.UDPAddr, error) {
+	a, err := net.ResolveUDPAddr("udp", addr)
+	if err == nil && (a.Port == 0 || a.IP.IsUnspecified() || len(a.IP) == 0) {
+		return nil, fmt.Errorf("missing UDP peer address or port in %q", addr)
+	}
+	return a, err
+}
+
+func directSocket(bind string) (*net.UDPConn, error) {
+	ip := net.ParseIP(bind)
+	if bind != "" && ip == nil {
+		return nil, fmt.Errorf("invalid local IP %q", bind)
+	}
+	return net.ListenUDP("udp", &net.UDPAddr{IP: ip})
+}
+
 // socksHeader is the SOCKS5 UDP header the tunnel carries with each datagram
 // to target: 10 bytes for IPv4, 22 for IPv6.
 func socksHeader(target *net.UDPAddr) []byte {
@@ -152,22 +169,19 @@ func (s *socksUDP) send(buf, head, payload []byte) error {
 	return err
 }
 
-// recv returns the payload of the next datagram from the relay.
-func (s *socksUDP) recv(b []byte) ([]byte, error) {
+// recv accepts only the expected origin through this relay. A late echo
+// from warm-up can arrive on the association during the QUIC transfer.
+func (s *socksUDP) recv(b, head []byte) ([]byte, error) {
 	for {
 		n, from, err := s.udp.ReadFromUDP(b)
 		if err != nil {
 			return nil, err
 		}
 		d := b[:n]
-		if !from.IP.Equal(s.relay.IP) || from.Port != s.relay.Port || len(d) < 4 || d[0] != 0 || d[1] != 0 || d[2] != 0 {
+		if !from.IP.Equal(s.relay.IP) || from.Port != s.relay.Port || !bytes.HasPrefix(d, head) {
 			continue
 		}
-		skip := map[byte]int{1: 10, 4: 22}[d[3]]
-		if skip == 0 || len(d) < skip {
-			continue
-		}
-		return d[skip:], nil
+		return d[len(head):], nil
 	}
 }
 

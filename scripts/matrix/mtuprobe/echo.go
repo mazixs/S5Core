@@ -24,10 +24,29 @@ type countKey struct {
 	size int
 }
 
+// Keep one bit per sequence number. Gaps and reordering are normal when
+// the probe crosses a path MTU boundary.
+type sequences map[uint32]uint64
+
+func (s *sequences) first(seq uint32) bool {
+	if *s == nil {
+		*s = make(sequences)
+	}
+	word, bit := seq/64, uint64(1)<<(seq%64)
+	if (*s)[word]&bit != 0 {
+		return false
+	}
+	(*s)[word] |= bit
+	return true
+}
+
 type count struct {
-	Up    int `json:"up"`
-	UpBad int `json:"up_bad,omitempty"`
-	Asked int `json:"asked"`
+	Up              int `json:"up"`
+	UpBad           int `json:"up_bad,omitempty"`
+	Asked           int `json:"asked"`
+	UpDup           int `json:"up_duplicates,omitempty"`
+	AskDup          int `json:"ask_duplicates,omitempty"`
+	upSeen, askSeen sequences
 }
 
 type echoState struct {
@@ -115,13 +134,21 @@ func (e *echoState) serveUDP(c *net.UDPConn) {
 		e.mu.Lock()
 		switch kind {
 		case kindUp:
-			if n == size {
-				e.at(run, size).Up++
+			v := e.at(run, size)
+			if n != size {
+				v.UpBad++
+			} else if v.upSeen.first(seq) {
+				v.Up++
 			} else {
-				e.at(run, size).UpBad++
+				v.UpDup++
 			}
 		case kindAsk:
-			e.at(run, size).Asked++
+			v := e.at(run, size)
+			if v.askSeen.first(seq) {
+				v.Asked++
+			} else {
+				v.AskDup++
+			}
 		}
 		e.mu.Unlock()
 		if kind == kindAsk && size >= hdrLen && size <= len(back) {
