@@ -617,6 +617,7 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 			slog.Warn("Native UDP unavailable; association using 0x83", "error", err)
 		} else {
 			native = n
+			native.applyGameProfile(cfg.GameProfile)
 			defer native.close()
 		}
 	}

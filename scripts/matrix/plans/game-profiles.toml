@@ -1,0 +1,77 @@
+# Hold the build and TCP path constant while changing the listener profile.
+name = "game-profiles"
+description = "Game profiles on a clean link, during a UDP outage and under delay or load"
+base = "native"
+candidate = "low"
+
+[defaults]
+auth = "none"
+scale = 0.01666667
+scenario_timeout = "95s"
+hang_grace = "15s"
+settle = "2s"
+retries = 0
+sample_s = 5
+
+[variants.native]
+ref = "worktree"
+title = "Normal native UDP"
+env = { server = { UDP_PORT = "41443" }, client = { UDP_NATIVE = "true", LOG_LEVEL = "info" } }
+
+[variants.low]
+ref = "worktree"
+title = "Low latency"
+env = { server = { UDP_PORT = "41443" }, client = { UDP_NATIVE = "true", GAME_PROFILE = "low-latency", LOG_LEVEL = "info" } }
+
+[variants.stable]
+ref = "worktree"
+title = "Stable route"
+env = { server = { UDP_PORT = "41443" }, client = { UDP_NATIVE = "true", GAME_PROFILE = "stable-route", LOG_LEVEL = "info" } }
+
+[[series]]
+name = "steady"
+network = { rtt_ms = 50, loss_pct = 0 }
+transports = ["obfs"]
+compare = []
+group = "ticks"
+only = ["=game/64hz-200b"]
+
+[[series]]
+name = "blackout"
+network = { rtt_ms = 50, udp_blackout_after_s = 10, udp_blackout_for_s = 12 }
+transports = ["obfs"]
+compare = []
+group = "outage"
+only = ["=game/64hz-200b"]
+
+[[series]]
+name = "jitter"
+network = { rtt_ms = 50, loss_pct = 0, delay_jitter_ms = 8 }
+transports = ["obfs"]
+compare = []
+group = "ticks"
+only = ["=game/64hz-200b"]
+
+[[series]]
+name = "spikes"
+network = { rtt_ms = 50, loss_pct = 0, delay_spike_ms = 100, delay_spike_len_ms = 500, delay_spike_pct = 3 }
+transports = ["obfs"]
+compare = []
+group = "ticks"
+only = ["=game/64hz-200b"]
+
+[[series]]
+name = "fifo256"
+network = { rtt_ms = 50, uplink_mbit = 3, queue_kb = 256, queue = "fifo" }
+transports = ["obfs"]
+compare = []
+group = "load"
+only = ["=game/64hz-200b-upload"]
+
+[[series]]
+name = "wake"
+network = { rtt_ms = 50, wake_delay_ms = 260 }
+transports = ["obfs"]
+compare = []
+group = "load"
+only = ["=game/64hz-200b-wake"]

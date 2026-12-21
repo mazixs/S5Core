@@ -69,9 +69,10 @@ type TunnelWriter struct {
 	pending atomic.Bool
 	wake    chan struct{}
 	stop    chan struct{}
-	stopped sync.Once
+	stopped atomic.Bool
 	drops   TunnelDrops
 	shared  *TunnelDrops
+	maxAge  time.Duration
 
 	// What the latency recorder samples of a writer it watches (QueueState).
 	// waitMax is the longest wait of a frame written since the last sample,
@@ -87,14 +88,30 @@ type TunnelWriter struct {
 // frame written with the payload the caller gave it, and its error stops the
 // writer.
 func NewTunnelWriter(w io.Writer, control func() []byte, written func(payload int) error) *TunnelWriter {
-	return &TunnelWriter{w: w, control: control, written: written,
+	return &TunnelWriter{w: w, control: control, written: written, maxAge: tunnelFrameAge,
 		frames: make(chan *tunnelFrame, tunnelQueueFrames), wake: make(chan struct{}, 1), stop: make(chan struct{})}
+}
+
+// LimitAge shortens the maximum queue wait before Run and Submit. It
+// never interrupts an in-progress frame or expires a control message.
+func (t *TunnelWriter) LimitAge(age time.Duration) {
+	if age > 0 && age < t.maxAge {
+		t.maxAge = age
+	}
 }
 
 // Submit queues the frame head||body and reports whether it did. Neither is
 // kept: both are copied.
 func (t *TunnelWriter) Submit(head, body []byte, payload int) bool {
+	if t.stopped.Load() {
+		return false
+	}
 	n := len(head) + len(body)
+	if n > 2+65535 {
+		// A larger append would grow a pooled buffer past its reservation.
+		t.drop(&t.drops.Queue)
+		return false
+	}
 	pool := &bigTunnelFrames
 	if n <= tunnelSmallFrame {
 		pool = &smallTunnelFrames
@@ -110,6 +127,11 @@ func (t *TunnelWriter) Submit(head, body []byte, payload int) bool {
 	f.payload, f.at = payload, time.Now()
 	select {
 	case t.frames <- f:
+		// Stop may have raced the copy and the writer's final drain
+		// may already have finished. Each receive owns exactly one frame.
+		if t.stopped.Load() {
+			t.drain()
+		}
 		return true
 	default:
 		t.queued.Add(-int64(cap(f.buf)))
@@ -149,7 +171,11 @@ func (t *TunnelWriter) Control() {
 func (t *TunnelWriter) Dropped() uint64 { return t.drops.Queue.Load() + t.drops.Age.Load() }
 
 // Stop ends Run, which returns nil. Frames still queued are not written.
-func (t *TunnelWriter) Stop() { t.stopped.Do(func() { close(t.stop) }) }
+func (t *TunnelWriter) Stop() {
+	if !t.stopped.Swap(true) {
+		close(t.stop)
+	}
+}
 
 // Run writes until Stop, a failed write or an error of written. While it
 // runs, the latency recorder samples the queue of a socket it selected.
@@ -167,18 +193,19 @@ func (t *TunnelWriter) Run() error {
 // run is Run; watched says the recorder samples the queue.
 func (t *TunnelWriter) run(watched bool) error {
 	defer t.drain()
+	defer t.Stop()
 	if watched {
 		// QueueState reads it only once writing, stored after it, says a
 		// write began.
 		t.epoch = time.Now()
 	}
-	for {
+	for !t.stopped.Load() {
 		if t.pending.Swap(false) {
 			var err error
 			if watched {
 				err = t.writeWatched(t.control(), time.Since(t.epoch))
 			} else {
-				_, err = t.w.Write(t.control())
+				err = t.write(t.control())
 			}
 			if err != nil {
 				return fmt.Errorf("tunnel write: %w", err)
@@ -191,8 +218,12 @@ func (t *TunnelWriter) run(watched bool) error {
 		case <-t.wake:
 		case f := <-t.frames:
 			t.queued.Add(-int64(cap(f.buf)))
+			if t.stopped.Load() {
+				releaseTunnelFrame(f)
+				return nil
+			}
 			waited := time.Since(f.at)
-			if waited > tunnelFrameAge {
+			if waited > t.maxAge {
 				t.drop(&t.drops.Age)
 				releaseTunnelFrame(f)
 				continue
@@ -202,7 +233,7 @@ func (t *TunnelWriter) run(watched bool) error {
 				t.noteWait(waited)
 				err = t.writeWatched(f.buf, f.at.Sub(t.epoch)+waited)
 			} else {
-				_, err = t.w.Write(f.buf)
+				err = t.write(f.buf)
 			}
 			payload := f.payload
 			releaseTunnelFrame(f)
@@ -216,13 +247,22 @@ func (t *TunnelWriter) run(watched bool) error {
 			}
 		}
 	}
+	return nil
+}
+
+func (t *TunnelWriter) write(p []byte) error {
+	n, err := t.w.Write(p)
+	if err == nil && n != len(p) {
+		return io.ErrShortWrite
+	}
+	return err
 }
 
 // writeWatched writes p with the write marked in progress from start, after
 // epoch, so that a sample sees a write the socket holds before it returns.
 func (t *TunnelWriter) writeWatched(p []byte, start time.Duration) error {
 	t.writing.Store(int64(start) + 1)
-	_, err := t.w.Write(p)
+	err := t.write(p)
 	t.writing.Store(0)
 	return err
 }

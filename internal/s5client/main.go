@@ -109,8 +109,11 @@ type Config struct {
 	// sooner than the kernel's default (internal/tcptune): every datagram
 	// behind a lost segment waits for the retransmission timer. Off keeps the
 	// kernel's timer, for a path where that turns out better.
-	UDPTunnelTCPTuning     bool          `env:"UDP_TUNNEL_TCP_TUNING" envDefault:"true"`
-	UDPNative              bool          `env:"UDP_NATIVE" envDefault:"false"`
+	UDPTunnelTCPTuning bool `env:"UDP_TUNNEL_TCP_TUNING" envDefault:"true"`
+	UDPNative          bool `env:"UDP_NATIVE" envDefault:"false"`
+	// GameProfile applies to all traffic on this listener. Empty keeps the
+	// configured transport settings. Use a separate listener for games.
+	GameProfile            string        `env:"GAME_PROFILE"`
 	UDPDiagnosticsInterval time.Duration `env:"UDP_DIAGNOSTICS_INTERVAL" envDefault:"0"`
 	// UDPRouteCandidates is how many sockets with new source ports an active
 	// native association tries once for a faster route (docs/veil-spec.md,
@@ -228,6 +231,10 @@ type clientParams struct {
 	// noFastOpen keeps this attempt off TCP Fast Open whatever FastOpen
 	// says (tfo.go).
 	noFastOpen bool
+	// ingressProbe limits the TCP connect separately from authentication.
+	ingressProbe bool
+	// Only the request starting a shared check can claim its alternate.
+	probeOffer *checkedIngress
 	// deferGreeting leaves the server's reply to a pipelined greeting unread
 	// at dial, for the reader of the CONNECT reply to take.
 	deferGreeting bool
@@ -292,6 +299,9 @@ func prepare(cfg *clientParams) bool {
 
 func prepareConfig(cfg *clientParams) error {
 	if err := validateClientWireConfig(*cfg); err != nil {
+		return err
+	}
+	if err := cfg.prepareGameProfile(); err != nil {
 		return err
 	}
 	if err := socks5.ValidateUDPDiagnosticsInterval(cfg.UDPDiagnosticsInterval); err != nil {
@@ -410,6 +420,7 @@ func serve(ctx context.Context, listener net.Listener, cfg clientParams, standal
 				"mtu", cfg.MTU,
 				"max_padding", cfg.MaxPadding,
 				"route_domains", len(routePatterns),
+				"game_profile", cfg.GameProfile,
 			}, cfg.policy.describe()...)...,
 		)
 
@@ -1131,6 +1142,13 @@ func dialTransport(ctx context.Context, cfg clientParams) (net.Conn, error) {
 // that waits for the 101; with a deferred greeting the tunnel is a
 // replayConn, which does the same where the greeting is read.
 func dialObfsTunnel(cfg clientParams, connectReq []byte) (net.Conn, error) {
+	// Reserve time for checking backup IPs and retrying a silent dial.
+	// Only the first attempt uses this local limit.
+	if cfg.ingress != nil && !cfg.ingress.rotate {
+		if half := cfg.HandshakeTimeout / 2; half > 0 && (cfg.DialTimeout <= 0 || cfg.DialTimeout > half) {
+			cfg.DialTimeout = half
+		}
+	}
 	var spare *takenSpare
 	conn, again, err := handshakeTunnel(cfg, connectReq, func(cfg clientParams) (net.Conn, bool, error) {
 		c, onSpare, err := cfg.state().spares.take(cfg)

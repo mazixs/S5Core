@@ -193,7 +193,7 @@ func (p *clientPolicy) apply(cfg clientParams) clientParams {
 		if a.WSMinFrame > 0 && a.WSMaxFrame > 0 {
 			cfg.WSMinFrame, cfg.WSMaxFrame = a.WSMinFrame, a.WSMaxFrame
 		}
-		if a.WSMaxJitterMs > 0 {
+		if a.WSMaxJitterMs > 0 && cfg.GameProfile == "" {
 			cfg.WSMaxJitterMs = a.WSMaxJitterMs
 		}
 		if a.MaxPadding > 0 {
@@ -359,6 +359,9 @@ func (cfg clientParams) attempt() clientParams {
 	}
 	if cfg.ingress != nil {
 		cfg = cfg.ingress.apply(cfg)
+		if cfg.fastGameDial() && (cfg.DialTimeout <= 0 || cfg.DialTimeout > gameDialTimeout) {
+			cfg.DialTimeout = gameDialTimeout
+		}
 	}
 	return cfg
 }
@@ -393,8 +396,7 @@ func dialAttempt(attempt clientParams, connectReq []byte) (net.Conn, clientParam
 }
 
 func (cfg clientParams) notePathFailure(err error) {
-	if cfg.policy == nil || !ingressPathFailure(err) || !countsAgainstThePath(err) ||
-		errors.Is(err, context.Canceled) || (cfg.setup != nil && cfg.setup.abandoned()) {
+	if cfg.policy == nil || !ingressPathFailure(err) || (cfg.setup != nil && cfg.setup.abandoned()) {
 		return
 	}
 	if cfg.ingress != nil && cfg.ingress.rotate {
@@ -411,13 +413,10 @@ func (cfg clientParams) notePathFailure(err error) {
 // the alternate and completing its setup share the original setup deadline.
 func (p *ingressPool) retryDial(cfg clientParams, req []byte, original error, started time.Time) (net.Conn, clientParams, error) {
 	failure, ok := errors.AsType[*tunnelError](original)
-	if !ok || !failure.beforeRequest || (cfg.setup != nil && cfg.setup.hasLeft()) {
+	if !ok || !failure.beforeRequest || !ingressPathFailure(original) || (cfg.setup != nil && cfg.setup.hasLeft()) {
 		return nil, cfg, original
 	}
 	if p.rotate {
-		if !ingressPathFailure(original) || !countsAgainstThePath(original) || errors.Is(original, context.Canceled) {
-			return nil, cfg, original
-		}
 		p.notify(cfg, original)
 	}
 	deadline := started.Add(cfg.HandshakeTimeout)
@@ -428,15 +427,42 @@ func (p *ingressPool) retryDial(cfg clientParams, req []byte, original error, st
 	ctx, cancel := context.WithDeadline(p.ctx, deadline)
 	defer cancel()
 	var next clientParams
+	var offer checkedIngress
 	if p.rotate {
 		next = p.rotationRetry(cfg)
 	} else {
-		p.refreshContext(ctx, cfg)
+		check := cfg
+		offer.ctx, offer.index = ctx, cfg.ingressIndex
+		check.probeOffer = &offer
+		p.refreshContext(ctx, check)
 		next = p.apply(cfg)
 	}
 	remaining := time.Until(deadline)
-	if next.ingressIndex == cfg.ingressIndex || remaining <= 0 || ctx.Err() != nil || (cfg.setup != nil && cfg.setup.hasLeft()) {
+	if next.ingressIndex == cfg.ingressIndex || remaining <= 0 || ctx.Err() != nil ||
+		(cfg.sessionCtx != nil && cfg.sessionCtx.Err() != nil) || (cfg.setup != nil && cfg.setup.hasLeft()) {
 		return nil, cfg, original
+	}
+	if offer.conn != nil && offer.index == next.ingressIndex {
+		if !offer.stop() {
+			return nil, cfg, original
+		}
+		// The check already consumed the greeting and auth response. Send
+		// the request once, under the remainder of the original deadline.
+		next.deferGreeting = false
+		c := offer.conn
+		if next.sessionCtx != nil {
+			context.AfterFunc(next.sessionCtx, func() { _ = c.Close() })
+		}
+		if err := c.SetDeadline(deadline); err != nil {
+			_ = c.Close()
+			return nil, next, &tunnelError{phase: phaseDial, err: err}
+		}
+		if _, err := c.Write(req); err != nil {
+			_ = c.Close()
+			return nil, next, tunnelFail(phaseConnect, "failed to send request: %w", err)
+		}
+		next.sentRequest(c)
+		return c, next, nil
 	}
 	// A fresh transport that waits for the upgrade cannot trigger another
 	// speculative spare/early replay. Keep the peer's CONNECT reply under
