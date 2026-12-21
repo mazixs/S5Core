@@ -30,26 +30,33 @@ capabilities, как в контейнере: источник и приложе
 """
 
 import argparse
+import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import socket
 import subprocess
 import sys
-import threading
 import time
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def free_port(kind=socket.SOCK_STREAM):
-    s = socket.socket(socket.AF_INET, kind)
-    s.bind(("127.0.0.1", 0))
-    p = s.getsockname()[1]
-    s.close()
-    return p
+def stand_ports():
+    # Reserve the complete set at once. The native port is shared by
+    # TCP and UDP and must be distinct from the UDP echo origin.
+    with contextlib.ExitStack() as stack:
+        def reserve(kind, port=0):
+            sock = stack.enter_context(socket.socket(socket.AF_INET, kind))
+            sock.bind(("127.0.0.1", port))
+            return sock.getsockname()[1]
+
+        ports = [reserve(socket.SOCK_STREAM) for _ in range(4)]
+        reserve(socket.SOCK_DGRAM, ports[0])
+        return (*ports, reserve(socket.SOCK_DGRAM))
 
 
 def wait_tcp(port, t=10):
@@ -124,30 +131,62 @@ def stop(*procs):
                 p.wait(5)
             except subprocess.TimeoutExpired:
                 p.kill()
+                p.wait()
 
 
-def cut_native(port):
+def cut_native(port, direction):
     # На входе, а не на выходе: отброс на выходе вернул бы серверу EPERM, и
     # ответ ушел бы по TCP раньше, чем клиент заметит потерю, как в сети.
     for cmd in (["add", "table", "inet", "stand"],
                 ["add", "chain", "inet", "stand", "in", "{ type filter hook input priority 0; }"],
-                ["add", "rule", "inet", "stand", "in", "udp", "sport", str(port), "drop"]):
+                ["add", "rule", "inet", "stand", "in", "udp",
+                 "sport" if direction == "down" else "dport", str(port), "counter", "drop"]):
         subprocess.run(["nft"] + cmd, check=True)
 
 
+def measure(cmd, a, port):
+    # A failed or late rule must not turn a clean run into outage evidence.
+    drops = 0
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as probe:
+        try:
+            if a.cut_native is not None:
+                try:
+                    _, err = probe.communicate(timeout=a.cut_native)
+                except subprocess.TimeoutExpired:
+                    cut_native(port, a.cut_direction)
+                else:
+                    raise RuntimeError(f"probe exited before --cut-native: {err.strip()}")
+            stdout, stderr = probe.communicate(timeout=a.bursts * 10 + 60)
+        finally:
+            stop(probe)
+        sys.stdout.write(stdout)
+        if probe.returncode:
+            raise RuntimeError(f"probe failed: {stderr.strip()}")
+    if a.cut_native is not None:
+        rules = json.loads(subprocess.check_output(["nft", "-j", "list", "chain", "inet", "stand", "in"]))
+        drops = sum(e["counter"]["packets"] for entry in rules["nftables"]
+                    for e in entry.get("rule", {}).get("expr", []) if "counter" in e)
+        if not drops:
+            raise RuntimeError("the cut did not intercept any native datagrams")
+    return drops
+
+
 def run(a):
+    if {name for _, name in socket.if_nameindex()} != {"lo"}:
+        raise RuntimeError("the burst stand requires an isolated loopback namespace")
     out = os.path.abspath(a.out)
     os.makedirs(out, exist_ok=True)
     subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
     psk = os.urandom(16).hex()
-    obfs, plain, mport, cport = free_port(), free_port(), free_port(), free_port()
-    origin = free_port(socket.SOCK_DGRAM)
+    obfs, plain, mport, cport, origin = stand_ports()
     senv = dict(PROXY_LISTEN_IP="127.0.0.1", PROXY_PORT=str(plain), OBFS_ENABLED="true",
                 OBFS_PORT=str(obfs), OBFS_PSK=psk, UDP_PORT=str(obfs), METRICS_PORT=str(mport),
                 METRICS_BIND_ADDR="127.0.0.1", REQUIRE_AUTH="false", ALLOW_PRIVATE_DEST="true", LOG_LEVEL="info")
     cenv = dict(CLIENT_LISTEN_ADDR=f"127.0.0.1:{cport}", SERVER_ADDR=f"127.0.0.1:{obfs}",
                 OBFS_PSK=psk, TRANSPORT="obfs", UDP_NATIVE="true" if a.path == "native" else "false",
-                LOG_LEVEL="info")
+                GAME_PROFILE=a.game_profile or "", OPTIMISTIC_CONNECT=str(a.optimistic).lower(), LOG_LEVEL="info")
+    if a.no_native_port:
+        senv.pop("UDP_PORT")
     logs = {k: open(os.path.join(out, f"{a.label}-{k}.log"), "w") for k in ("server", "client", "origin")}
     procs = []
     hog = None
@@ -168,30 +207,27 @@ def run(a):
             hog = subprocess.Popen(["taskset", "-c", str(a.pin), sys.executable, "-c", "while True: pass"])
         time.sleep(0.5)
         before, backlog_before = rcvbuf_errors(), backlog_drops()
-        cut = threading.Timer(a.cut_native, cut_native, (obfs,)) if a.cut_native is not None else None
-        if cut:
-            cut.start()
         report = os.path.join(out, f"{a.label}.probe.json")
-        probe = subprocess.run([a.probe, "-target", f"127.0.0.1:{origin}"] + (["-socks", socks] if socks else []) +
-                               ["-bursts", str(a.bursts), "-burst-size", str(a.size), "-wave", str(a.wave),
-                                "-wave-for", a.wave_for, "-tail", str(a.tail), "-tail-every", a.tail_every,
-                                "-gap", a.gap, "-label", a.label, "-json", report],
-                               capture_output=True, text=True, timeout=a.bursts * 10 + 60)
+        drops = measure([a.probe, "-target", f"127.0.0.1:{origin}"] + (["-socks", socks] if socks else []) +
+                        ["-bursts", str(a.bursts), "-burst-size", str(a.size), "-wave", str(a.wave),
+                         "-wave-for", a.wave_for, "-tail", str(a.tail), "-tail-every", a.tail_every,
+                         "-gap", a.gap, "-label", a.label, "-json", report], a, obfs)
         after, backlog_after = rcvbuf_errors(), backlog_drops()
-        if cut:
-            cut.cancel()
-        sys.stdout.write(probe.stdout)
-        if probe.returncode != 0:
-            raise RuntimeError(f"probe failed: {probe.stderr.strip()}")
         m = metrics(mport) if socks else {}
     finally:
         stop(hog, *reversed(procs))
         for f in logs.values():
             f.close()
     rep = json.load(open(report))
+    if a.game_profile:
+        with open(os.path.join(out, f"{a.label}-client.log")) as log:
+            if not any(json.loads(line).get("game_profile") == a.game_profile for line in log if line.startswith("{")):
+                raise RuntimeError("client did not confirm the requested game profile")
     server_log = open(os.path.join(out, f"{a.label}-server.log")).read().splitlines()
     result = {
         "label": a.label, "path": a.path, "pin": a.pin, "hog": a.hog, "cut_native": a.cut_native,
+        "game_profile": a.game_profile, "optimistic": a.optimistic, "no_native_port": a.no_native_port,
+        "cut_direction": a.cut_direction if a.cut_native is not None else None, "cut_drops": drops,
         "root": os.geteuid() == 0 and os.environ.get("UDP_BURST_STAND_NS") == "root", "server_user": a.server_user,
         "server_sha256": sha256(a.server), "client_sha256": sha256(a.client),
         "rmem_max": int(open("/proc/sys/net/core/rmem_max").read()),
@@ -199,6 +235,7 @@ def run(a):
         "sent": rep["sent"], "lost": rep["lost"],
         "loss_pct": round(100 * rep["lost"] / max(1, rep["sent"]), 3),
         "per_burst_lost": [b["lost"] for b in rep["bursts"]],
+        "per_burst_first_ms": [b.get("first_ms") if b["received"] else None for b in rep["bursts"]],
         "rcvbuf_errors": after - before,
         "backlog_drops": None if backlog_before is None or backlog_after is None else backlog_after - backlog_before,
         "socket_drops": [s for s in rep.get("sockets", []) if s["drops"]],
@@ -233,14 +270,27 @@ def main():
     p.add_argument("--hog", action="store_true", help="занять тот же CPU циклом, нужен --pin")
     p.add_argument("--server-user", type=int, help="uid, под которым идет s5core без capabilities, только под root")
     p.add_argument("--cut-native", type=float, metavar="N",
-                   help="через N с отбросить native-датаграммы сервера к клиенту, только для --path native")
+                   help="drop one direction of native UDP after N seconds")
+    p.add_argument("--cut-direction", choices=("up", "down"), help="client to server (up) or server to client (down)")
+    p.add_argument("--game-profile", choices=("low-latency", "stable-route"))
+    p.add_argument("--optimistic", action="store_true", help="reply to the client before the tunnel is ready")
+    p.add_argument("--no-native-port", action="store_true", help="request native UDP from a TCP-only server")
     a = p.parse_args()
     if a.hog and a.pin is None:
         p.error("--hog needs --pin")
     if a.path != "direct" and not a.server or a.path in ("native", "tcp") and not a.client:
         p.error(f"--path {a.path} needs --server" + (" and --client" if a.path in ("native", "tcp") else ""))
-    if a.cut_native is not None and a.path != "native":
-        p.error("--cut-native needs --path native")
+    if (a.cut_native is not None or a.game_profile or a.no_native_port) and a.path != "native":
+        p.error("cut, game profile and no-native-port options need --path native")
+    if a.cut_native is not None and (a.no_native_port or not math.isfinite(a.cut_native) or a.cut_native < 0):
+        p.error("--cut-native needs an enabled native port and a finite nonnegative delay")
+    if a.cut_direction and a.cut_native is None:
+        p.error("--cut-direction needs --cut-native")
+    a.cut_direction = a.cut_direction or "down"
+    if a.optimistic and a.path not in ("native", "tcp"):
+        p.error("--optimistic needs an s5client path")
+    if a.bursts <= 0 or not a.label or os.path.basename(a.label) != a.label:
+        p.error("use a positive burst count and a single filename component as label")
     if a.path == "direct":
         a.server = a.client = None
     root = os.geteuid() == 0
