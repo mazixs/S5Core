@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
-ARG GOLANG_VERSION="1.27.4"
-ARG GOLANG_DIGEST="sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2ce0b907879932aebf"
+ARG GOLANG_VERSION="1.27.5"
+ARG GOLANG_DIGEST="sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa"
 
 FROM --platform=$BUILDPLATFORM golang:${GOLANG_VERSION}-alpine@${GOLANG_DIGEST} AS builder
 # Release version for startup logs and s5core_build_info.

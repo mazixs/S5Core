@@ -26,7 +26,7 @@ diagnostic output that will be shared.
 | Setup | Server | Client |
 |---|---|---|
 | obfs | `OBFS_ENABLED=true`. Allow TCP to the obfs port, normally 28479 in Compose. | Set `SERVER_ADDR` to the reachable host and obfs port. Use `TRANSPORT=obfs` to pin this transport. |
-| WSS | `WS_ENABLED=true`, certificate and key, and the tunnel path (default `/ws`). See [WSS with Compose](docker.md#wss-on-port-443). | Set `WS_URL` to the public WSS URL and keep `SERVER_ADDR` set. Use `TRANSPORT=ws` for WSS-only deployments or `auto` when both transports are available. |
+| WSS | `WS_ENABLED=true`, tunnel path (default `/ws`), and either a certificate and key or [local TLS termination](#local-tls-termination). See [WSS with Compose](docker.md#wss-on-port-443). | Set `WS_URL` to the public WSS URL and keep `SERVER_ADDR` set. Use `TRANSPORT=ws` for WSS-only deployments or `auto` when both transports are available. |
 | Encrypted TCP and UDP | Supply the deployment's 32-byte literal `OBFS_PSK`. Match `OBFS_NODE_ID` if configured. | Supply the same PSK and node ID. An application uses the client's local SOCKS5 address, typically `127.0.0.1:1080`. |
 | Password authentication | Keep `REQUIRE_AUTH=true`. Set `PROXY_USER` and `PROXY_PASSWORD`, or configure [accounts](accounts.md). | Supply the username in `PROXY_USER` and password in `PROXY_PASS`. |
 | Member-key authentication | Give the account a `tunnel_key` in `USERS_FILE`. `OBFS_REQUIRE_MEMBER_KEY=true` requires member keys for encrypted connections. | Set `OBFS_MEMBER_ID` and `OBFS_MEMBER_KEY`. With `PROXY_AUTH_MODE=member-only`, leave the password fields empty. The deployment PSK is still required. |
@@ -92,9 +92,9 @@ It is a key-derivation context, not a registration or provisioning step.
 | `OBFS_REQUIRE_MEMBER_KEY` | Boolean | `false` | Whether a client must hold a `tunnel_key` of an account. `false` is the migration setting: clients without one still connect with the deployment PSK and a password. Set it to `true` once every client has a key - after that the PSK alone no longer reaches the tunnel, and a leaked PSK costs a decoy page instead of an account. |
 | `OBFS_TFO` | Boolean | `false` | Lets the obfs listener accept data in a SYN (TCP Fast Open, `TCP_FASTOPEN`, Linux only). A client with the same setting then sends the opening, the greeting and the request in the SYN from its second connection to the node on, and setup loses a round trip. The kernel needs `net.ipv4.tcp_fastopen` with the server bit (`3` = client and server): the default `1` takes the option and does nothing, which the server says at startup in a WARN line; in Docker the value belongs to the container ([Docker guide](docker.md#tcp-fast-open)). Off by default and meant for a field measurement. Limitations, written up in [stealth](../field/stealth.md#tcp-fast-open-obfs_tfo-ограничения): the listener answers a SYN that asks for a cookie with one, so an active probe tells this port from one without Fast Open; the cookie travels in the clear SYN and links a client's connections; the field numbers of the filter were taken without data in a SYN; a SYN with data can be replayed from a spoofed address, and the prologue history catches it only while it holds the prologue (not after a restart, not with `OBFS_REPLAY_WINDOW=0`). Some paths drop SYNs with data, and the kernel does not stop sending them by itself; the client does (see its `OBFS_TFO`). Elsewhere than Linux, or on a kernel that refuses the option, the listener works without it and the server writes one DEBUG line. Accepted connections are counted in `s5core_tcp_fastopen_passive_total`, the kernel's `TCPFastOpenPassive` of the server's network namespace. The WebSocket listener is not affected. |
 | `WS_ENABLED` | Boolean | `false` | Enable the WebSocket-over-TLS stealth transport (TLS → WebSocket → obfs → SOCKS5). |
-| `WS_ADDR` | String | `<PROXY_LISTEN_IP>:443` | Address for the TLS listener. |
-| `WS_CERT_FILE` | String | *Required if `WS_ENABLED`* | PEM certificate for the TLS listener. |
-| `WS_KEY_FILE` | String | *Required if `WS_ENABLED`* | PEM private key for the TLS listener. |
+| `WS_ADDR` | String | `<PROXY_LISTEN_IP>:443` | WebSocket listener. A certificate-free backend requires an explicit loopback IP and port. |
+| `WS_CERT_FILE` | String | *Required for direct WSS* | PEM certificate. Omit only with the key for [local TLS termination](#local-tls-termination). |
+| `WS_KEY_FILE` | String | *Required for direct WSS* | Matching PEM private key. A partial pair is invalid. |
 | `WS_PATH` | String | `/ws` | Path of the WebSocket endpoint. Every other path serves the decoy site. It must be one exact, literal, already-canonical path: starting with `/`, not `/` or `/favicon.ico`, no trailing slash, no whitespace or control characters, no `?`/`#`, no percent-encoding, no `.`/`..`/`//` segments and none of the router's wildcard syntax (`{}`). Anything else is refused at startup, with a message about `WS_PATH`, before the socket is opened. The endpoint is compared literally against the request path, so a wildcard would be matched by the router and then refused by the upgrade - a tunnel that starts and never answers. |
 | `WS_SUBPROTOCOL` | String | *Empty* | Required WebSocket subprotocol. Leave empty for the bundled `s5client`, which has no setting to send a custom subprotocol. |
 | `WS_EARLY_DATA` | String | `auto` | `auto` takes tunnel frames a client sends behind its upgrade request, before the `101`, and announces that inside the tunnel, so a 2.4 client stops waiting a round trip for the `101` from its next connection on. `off` refuses such frames and does not announce. Behind a front (nginx, CDN) set `off` until the front itself has been checked to pass early frames (R4-7): a front that answers `101` and drops what came before it costs each client one connection that waits out the client's `HANDSHAKE_TIMEOUT`, after which the client distrusts the node for 10 minutes, doubling with every repeat up to a day. A front that answers the early upgrade with another HTTP status costs nothing: the client sets the connection up once more with an ordinary upgrade, together with what an `OPTIMISTIC_CONNECT` application or a UDP association already sent, and distrusts the node the same way. Any other value is refused at startup. See section 8.5 of [docs/veil-spec.md](../veil-spec.md). |
@@ -105,6 +105,61 @@ It is a key-derivation context, not a registration or provisioning step.
 | `WS_MAX_FRAME` | Integer | `4096` | Upper edge of the server WebSocket shaping band. Empty or `0` uses the server default of 4096. Sending-side only. |
 | `TLS_FINGERPRINT` | String | *Empty* | Client-only behavior. The server recognizes this variable to warn that it has no effect on a listener. |
 | `WS_MAX_JITTER_MS` | Integer | `0` | Maximum random delay before a frame this side sends, in milliseconds. Sending-side only. |
+
+### Local TLS termination
+
+For direct WSS, supply both files. The TLS listener selects HTTP/1.1
+when offered, accepts clients without ALPN and rejects an incompatible
+offer such as h2 alone. WebSocket upgrades and ordinary HTTP responses
+use HTTP/1.1. An optional HTTPS upstream also uses HTTP/1.1.
+
+If a trusted local proxy already owns the certificate, leave **both**
+file settings empty. Set the following on the server in addition to
+normal tunnel credentials and access controls.
+
+```dotenv
+WS_ENABLED=true
+WS_ADDR=127.0.0.1:18080
+WS_PATH=/ws
+```
+
+This opens a plaintext WebSocket backend. Explicit loopback addresses
+such as `[::1]:18080` work too. Wildcards, hostnames, LAN addresses,
+scoped IPv6 and an empty address are refused even if the SOCKS listener
+uses loopback. Keep the two processes in the same network namespace.
+Separate containers normally have separate loopback interfaces.
+Do not publish the backend port or forward it without TLS.
+
+Keep the public client URL on `wss://` and verify the proxy's certificate.
+Example location inside an existing nginx TLS server with HTTP/1.1 enabled.
+
+```nginx
+location = /ws {
+    proxy_pass http://127.0.0.1:18080;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_read_timeout 1h;
+    proxy_send_timeout 1h;
+}
+```
+
+The proxy sees HTTP headers, timing and WebSocket frames. Keep the
+S5Core tunnel keys on the endpoints. Source-based access controls and
+failure counters at the backend see the proxy address. Enforce client IP
+restrictions and connection limits at the proxy too. Forwarded headers
+do not establish a trusted client address.
+
+In isolated runs with nginx 1.28.3 and HAProxy 3.2.25, each proxy
+forwarded six 16 KiB exchanges exactly once with prewarming disabled.
+The backend advertised early frames and then restarted with
+`WS_EARLY_DATA=off`. A separate run per proxy injected a 503 before
+the second upgrade. Both clients retried before delivery, and the
+receivers got the same 98,304 bytes. Both proxies also logged a 400 for
+buffered bytes on the rejected connection. Keep early data off if the
+front end drops those bytes after an upgrade. An ambiguous post-upgrade
+failure is unsafe to replay.
 
 ### Selecting ingress and egress addresses
 

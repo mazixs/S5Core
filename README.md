@@ -19,7 +19,7 @@ applications that need a local SOCKS5 endpoint.
 
 | Capability | What you get |
 | --- | --- |
-| Encrypted transports | AES-256-GCM or ChaCha20-Poly1305, padding, optional WebSocket over TLS |
+| Encrypted transports | AES-256-GCM or ChaCha20-Poly1305, padding, optional WebSocket over TLS [directly or behind a local proxy](docs/guides/configuration.md#local-tls-termination) |
 | TCP and UDP | SOCKS5 CONNECT and UDP Associate; opt-in native encrypted UDP with automatic TCP fallback |
 | Access control | Passwords or individual tunnel keys, account quotas, expiry and source restrictions |
 | Operations | Prometheus metrics, structured logs, configuration reload and persistent account usage |
