@@ -325,6 +325,10 @@ Both modes require a literal IPv4 or IPv6 address and a nonzero port in
 `WS_HOST` separately if the front requires a specific HTTP Host header.
 Alternate IPs keep the original ports, path and TLS/HTTP identity.
 
+For a whole-host outage, use [two independent clients behind a Mihomo
+fallback group](../../examples/mihomo/README.md). Each server retains
+its own credentials. Only new connections can choose a different exit.
+
 Example client profile additions for a WSS carousel. Both IPs must reach the
 same deployment and use the same WSS port, path and TLS identity.
 
