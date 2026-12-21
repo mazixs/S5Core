@@ -131,6 +131,16 @@ class NetwatchTest(unittest.TestCase):
         self.assertIn("error", result)
         self.assertNotIn("s5-netwatch-nonexistent-container", json.dumps(result))
 
+    def test_exit_during_sampling_preserves_the_inspected_state(self):
+        state = json.dumps({"Running": True, "Pid": 123, "StartedAt": "last-start"})
+        with patch.object(netwatch.subprocess, "run", return_value=Mock(stdout=state + " 2")), \
+                patch.object(Path, "read_text", side_effect=FileNotFoundError(2, "gone")):
+            result = netwatch.server_snapshot("instance", 0)
+        self.assertEqual(result["restart_count"], 2)
+        self.assertEqual(result["StartedAt"], "last-start")
+        self.assertEqual(result["error"], "os_error_2")
+        self.assertNotIn("Pid", result)
+
 
 if __name__ == "__main__":
     unittest.main()

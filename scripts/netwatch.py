@@ -150,6 +150,7 @@ def socket_snapshot(pid, native_port):
 
 
 def server_snapshot(container, native_port, timeout=2, resolvers=()):
+    result = {}
     try:
         raw = subprocess.run(["docker", "inspect", "--format",
                               "{{json .State}} {{.RestartCount}}", container],
@@ -178,8 +179,11 @@ def server_snapshot(container, native_port, timeout=2, resolvers=()):
                 except (OSError, ValueError, subprocess.SubprocessError) as err:
                     result["namespace_probe_error"] = error_kind(err)
         return result
-    except (OSError, ValueError, IndexError, subprocess.SubprocessError) as err:
-        return {"error": error_kind(err)}
+    except (OSError, ValueError, IndexError, KeyError, subprocess.SubprocessError) as err:
+        # A process can exit between inspect and the first or last /proc read.
+        # Preserve its last reported start, restart count and state.
+        result["error"] = error_kind(err)
+        return result
 
 
 def host_snapshot():

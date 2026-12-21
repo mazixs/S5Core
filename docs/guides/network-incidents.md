@@ -73,3 +73,43 @@ Use the following triggers to capture the missing controls.
 Share a short UTC timeline, revisions, alias mapping by role, deltas and
 the checks that were unavailable. Exclude credentials, public addresses,
 packet contents, labels identifying accounts and unrelated destinations.
+
+## Recovery reference from 2026-12-21
+
+The local candidate through PR #89 ran in three isolated Linux network
+namespaces on WSL2. Client to server delay was 25 ms each way. A separate
+destination returned known bytes. The local SOCKS caller used numeric
+targets, authenticated upstream sessions and verified WSS certificates.
+Prewarming was off. Read timeout was 30 s, tunnel dead timeout was 45 s.
+
+For each transport, send 524,399 bytes after a one-byte selector, half-close
+the application socket and check the full reversed response after a 150 ms
+delay. Then reverse the shutdown order. Read 123,459 bytes through EOF and
+write 262,213 more. The destination checked the full final write. Both
+cases passed on both transports with zero active connections and no
+half-close errors. A separate target reset after 300 ms raised the
+half-close failure counter by one on each transport.
+
+Select one established TCP flow by its test source port. Drop only that
+flow in the server namespace and send 1,000 more bytes. Keep an independent
+TCP and UDP exchange running to the same target. Time until local EOF or
+reset, restore the route and measure a fresh TCP connect through first echo.
+
+| Transport and direction blocked | Local close | Successful parallel TCP + UDP pairs | New first echo |
+| --- | ---: | ---: | ---: |
+| obfs client to server | 29.744 s | 118 | 203 ms |
+| WSS client to server | 29.744 s | 118 | 256 ms |
+| obfs both ways | 45.781 s | 182 | 203 ms |
+| WSS both ways | 45.431 s | 180 | 255 ms |
+
+With both directions blocked, the two packet counters advanced by 9 and
+2 for obfs, 10 and 3 for WSS. Both clients recorded `closed_by=timeout`.
+All parallel exchanges succeeded. Active connections returned to zero
+after closing the controls. In a separate abrupt server process kill,
+TCP and the UDP control channel closed within 35 ms. After restarting the
+server, new sessions delivered ten TCP and ten UDP echoes per transport.
+Each batch including setup took less than one second.
+
+These are individual local runs. A reset on process death, prolonged
+silence and an application reconnect have different timelines. Time an
+actual WAN incident separately, including the application's own retry delay.
