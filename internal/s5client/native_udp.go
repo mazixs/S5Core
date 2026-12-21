@@ -244,8 +244,9 @@ type nativeClient struct {
 	conn atomic.Pointer[nativeSocket]
 	// dial opens a socket for a candidate route, at most candidates of them
 	// per association (UDP_NATIVE_ROUTE_CANDIDATES).
-	dial       func() (datagramConn, error)
-	candidates int
+	dial        func() (datagramConn, error)
+	candidates  int
+	gameProfile string
 	// moving is set from the win of a candidate until the server answers on
 	// it: the application's datagrams go by 0x83 meanwhile, since the server
 	// takes native ones only from the address it answers. carrying orders it
@@ -492,14 +493,23 @@ func (n *nativeClient) signalFrame() []byte {
 }
 
 // hears reports whether the client hears the server natively: the path is up,
-// and a verified packet came less than nativeFresh ago or no two probes in a
+// and a verified packet came within freshFor or no two probes in a
 // row are overdue. Datagrams, the signal and ProbeHeard all follow it, so one
 // lost answer, a longer RTT or a first datagram after a pause keep the
 // association native (finding F3 of docs/reports/v2.3-rc1-audit-2026-09-26.md).
 func (n *nativeClient) clock(now time.Time) int64 { return int64(now.Sub(n.epoch)) + 1 }
 
 func (n *nativeClient) hears(now int64) bool {
-	return n.up.Load() && (now-n.lastSeen.Load() < int64(nativeFresh) || now < n.deafAt.Load())
+	return n.up.Load() && (now-n.lastSeen.Load() < int64(n.freshFor()) || now < n.deafAt.Load())
+}
+
+// Two probes must still be overdue. With fast probes a full second of
+// silence would otherwise postpone TCP until the path was declared lost.
+func (n *nativeClient) freshFor() time.Duration {
+	if n.gameProfile == gameLowLatency {
+		return 400 * time.Millisecond
+	}
+	return nativeFresh
 }
 
 // deafFrom is when hears turns false with no packet from the server, once two
@@ -509,7 +519,7 @@ func (n *nativeClient) deafFrom() (int64, bool) {
 	if at == math.MaxInt64 {
 		return 0, false
 	}
-	return max(at, n.lastSeen.Load()+int64(nativeFresh)), true
+	return max(at, n.lastSeen.Load()+int64(n.freshFor())), true
 }
 
 func (n *nativeClient) poke() {
@@ -602,11 +612,12 @@ func (n *nativeClient) carry(d []byte) carried {
 // than at the idle keepalive. It reports whether to deliver the datagram: a
 // long one is dropped as carry drops it.
 func (n *nativeClient) tcpAnswer(size int) bool {
-	if size > n.session.MaxPayload() {
-		if n.drop(&n.stats.droppedRecv) {
-			return false
-		}
-	} else if n.up.Load() && !n.told.Load() {
+	long := size > n.session.MaxPayload()
+	if long && n.drop(&n.stats.droppedRecv) {
+		return false
+	}
+	// A game can receive updates without sending input while on TCP.
+	if n.gameProfile != "" || !long && n.up.Load() && !n.told.Load() {
 		n.used(n.clock(time.Now()))
 	}
 	n.stats.receivedTCP.Add(1)
@@ -830,8 +841,14 @@ func (n *nativeClient) watch() {
 		switch {
 		case !n.up.Load():
 			every = retry
+			if n.gameProfile != "" && active(now) {
+				every = min(every, 2*time.Second)
+			}
 		case unanswered > 0 || active(now):
 			every = nativeActiveEvery + time.Duration(draw*float64(nativeActiveJitter))
+			if n.gameProfile == gameLowLatency && active(now) {
+				every = min(every, max(200*time.Millisecond+time.Duration(draw*float64(50*time.Millisecond)), 2*srtt))
+			}
 		default:
 			every = nativeIdleEvery + time.Duration(draw*float64(nativeIdleJitter))
 		}
@@ -1002,6 +1019,9 @@ func (n *nativeClient) watch() {
 		return next.Sub(now)
 	}
 	missed := func(now time.Time) bool {
+		if n.gameProfile == gameLowLatency && active(now) && n.up.Load() {
+			return unanswered >= nativeMisses && now.Sub(firstSent) >= max(600*time.Millisecond, 3*srtt)
+		}
 		return missedProbeWindow(unanswered, firstSent, now)
 	}
 	// lost runs before every probe, not only on the timer: under traffic a

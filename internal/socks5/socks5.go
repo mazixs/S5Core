@@ -105,6 +105,8 @@ type Config struct {
 	// sooner (internal/tcptune). This package does not know what the
 	// connection is made of, so it only says when.
 	OnUDPTunnel func(conn net.Conn)
+	// ShortUDPQueue reports whether both peers selected a short reply queue.
+	ShortUDPQueue func(net.Conn) bool
 	// OnAssociationEnd, when set, hears of every UDP association that
 	// opened, once, when it ends: its kind (AssociationPlain,
 	// AssociationTunnel, AssociationNative) and how it ended (EndedBy...).

@@ -64,7 +64,7 @@ func FuzzControlRoundTrip(f *testing.F) {
 		h := Hello{Version: version, Transport: transport}
 		wantHello := Hello{Version: cutControlString(version), Transport: cutControlString(transport)}
 		encH := encodeHello(h)
-		gotH, err := decodeHello(encH)
+		gotH, _, err := decodeHello(encH)
 		if err != nil || gotH != wantHello {
 			t.Fatalf("hello %+v came back as %+v, err=%v", wantHello, gotH, err)
 		}
@@ -88,9 +88,9 @@ func FuzzControlRoundTrip(f *testing.F) {
 			t.Fatalf("an encoder wrote %d and %d bytes, the format allows %d", len(encH), len(encA), maxControlPayload)
 		}
 
-		if unknown != helloVersion && unknown != helloTransport {
+		if unknown != helloVersion && unknown != helloTransport && unknown != helloCapabilities {
 			p := withUnknownTLV(encH, unknown, value, pick)
-			got, err := decodeHello(p)
+			got, _, err := decodeHello(p)
 			if len(p) <= maxControlPayload && (err != nil || got != wantHello) {
 				t.Fatalf("an unknown field %#x changed the hello: %+v, err=%v", unknown, got, err)
 			}
@@ -107,8 +107,7 @@ func FuzzControlRoundTrip(f *testing.F) {
 
 // FuzzDecodeControl reads arbitrary payloads as a hello and as an advice:
 //   - a payload over 255 bytes is refused by both, and one whose TLV layout is
-//     broken is refused by both (advice refuses more: a known number of the
-//     wrong width);
+//     broken is refused by both. Known fields have role-specific widths;
 //   - an accepted advice holds numbers inside the 16-bit field and durations
 //     in whole seconds;
 //   - decoding is a fixed point: encoding what was decoded and decoding it
@@ -119,22 +118,25 @@ func FuzzDecodeControl(f *testing.F) {
 	f.Add([]byte{adviceWSMinFrame, 1, 0})
 	f.Add([]byte{0x7f, 3, 'a', 'b'})
 	f.Add([]byte{helloVersion})
+	f.Add([]byte{helloCapabilities, 4, 0, 3, 0, 2})
+	f.Add([]byte{helloCapabilities, 4, 0, 1, 0, 2})
 	f.Add(bytes.Repeat([]byte{0}, 256))
 	f.Add([]byte{})
 
 	f.Fuzz(func(t *testing.T, p []byte) {
-		h, herr := decodeHello(p)
+		h, offer, herr := decodeHello(p)
 		a, aerr := decodeAdvice(p)
 		if len(p) > maxControlPayload && (herr == nil || aerr == nil) {
 			t.Fatalf("a %d-byte payload was accepted", len(p))
 		}
-		if herr != nil && aerr == nil {
-			t.Fatalf("the TLV layout was refused as a hello (%v) and accepted as an advice", herr)
+		layout := walkTLV(p, func(byte, []byte) error { return nil })
+		if layout != nil && (herr == nil || aerr == nil) {
+			t.Fatalf("accepted malformed TLV layout: %v", layout)
 		}
 
 		if herr == nil {
 			want := Hello{Version: cutControlString(h.Version), Transport: cutControlString(h.Transport)}
-			if again, err := decodeHello(encodeHello(h)); err != nil || again != want {
+			if again, caps, err := decodeHello(offer.appendTo(encodeHello(h))); err != nil || again != want || caps != offer {
 				t.Fatalf("hello %+v re-decoded as %+v, err=%v", want, again, err)
 			}
 		}

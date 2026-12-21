@@ -204,7 +204,20 @@ func TestFullDNSQueueDoesNotDropIPDatagrams(t *testing.T) {
 				t.Fatal("DNS queue dropped IP packet")
 			}
 		}
-		if sent != 100 {
+		s, err := New(&Config{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := newDatagramQuestion(&Request{Command: UDPTunnelCommand})
+		for _, literal := range []string{"192.0.2.1", "2001:db8::1"} {
+			if _, err := parseUDPHeaderInto(udpHeaderForName(literal, 53), &q.dest); err != nil {
+				t.Fatal(err)
+			}
+			if !s.allowDatagram(t.Context(), q) || !d.submit(&q.dest, []byte("ip")) {
+				t.Fatalf("DNS queue dropped literal %s in a domain header", literal)
+			}
+		}
+		if sent != 102 {
 			t.Fatalf("delivered %d IP packets", sent)
 		}
 	})

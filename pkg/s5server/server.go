@@ -160,13 +160,16 @@ func NewServerWithOptions(cfg Config, opts ServerOptions) (*Server, error) {
 	nativeCounters := new(socks5.NativeCounters)
 	udpCounters := new(socks5.UDPRelayCounters)
 	socks5conf := &socks5.Config{
-		Logger:                 cfg.Logger,
-		Dial:                   cfg.Dial,
-		BindIP:                 net.ParseIP(cfg.ListenIP),
-		EgressIP:               net.ParseIP(opts.EgressIP),
-		DenyPrivateDest:        cfg.DenyPrivateDest,
-		NativeCounters:         nativeCounters,
-		UDPRelayCounters:       udpCounters,
+		Logger:           cfg.Logger,
+		Dial:             cfg.Dial,
+		BindIP:           net.ParseIP(cfg.ListenIP),
+		EgressIP:         net.ParseIP(opts.EgressIP),
+		DenyPrivateDest:  cfg.DenyPrivateDest,
+		NativeCounters:   nativeCounters,
+		UDPRelayCounters: udpCounters,
+		ShortUDPQueue: func(c net.Conn) bool {
+			return obfs.NegotiatedCapabilitiesOf(c)&obfs.CapShortUDPQueue != 0
+		},
 		UDPDiagnosticsInterval: opts.UDPDiagnosticsInterval,
 		OnUDPReport:            udpReportHook(logger, opts.UDPDiagnosticsInterval),
 		// A node without UDP_PORT, or a listener without obfs keys, answers
@@ -742,7 +745,12 @@ func (s *Server) Start(ctx context.Context) (err error) {
 	s.logger.Info("Start listening proxy service (plain SOCKS5)", "address", listenAddr)
 	serve(plain)
 
-	// Start obfuscated listener on a separate port if enabled
+	var udpCapabilities uint16
+	if s.cfg.UDPPort != "" {
+		udpCapabilities = obfs.CapShortUDPQueue
+	}
+
+	// Start obfuscated listener on a separate port if enabled.
 	if s.cfg.ObfsEnabled && s.cfg.ObfsPort != "" {
 		obfsAddr := s.listenAddr(s.cfg.ObfsPort)
 
@@ -755,7 +763,7 @@ func (s *Server) Start(ctx context.Context) (err error) {
 		s.mu.Unlock()
 
 		ol := newListenerPipeline(obfsListen, TransportObfs, s.cfg, s.cfg.Telemetry, limiter, s.sessions).
-			withAdvice(s.currentAdvice, 0).
+			withAdvice(s.currentAdvice, udpCapabilities).
 			withObfs(s.obfsConfig(TransportObfs))
 
 		s.logger.Info("Obfuscation ENABLED on separate port",
@@ -806,7 +814,7 @@ func (s *Server) Start(ctx context.Context) (err error) {
 		}
 		wl := newListenerPipeline(tdl, TransportWS, s.cfg, s.cfg.Telemetry, limiter, s.sessions).
 			withShaper(s.cfg.WSMinFrame, s.cfg.WSMaxFrame, s.cfg.WSMaxJitter).
-			withAdvice(s.currentAdvice, capabilities).
+			withAdvice(s.currentAdvice, capabilities|udpCapabilities).
 			withObfs(s.obfsConfig(TransportWS))
 
 		s.mu.Lock()
