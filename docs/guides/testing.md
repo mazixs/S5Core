@@ -267,4 +267,6 @@ What does measure the path:
 - `ping` to the server's own address, which the script pins outside the
   tunnel, gives the path to the server and nothing past it.
 
+For intermittent failures see [collecting a network incident](network-incidents.md).
+
 [Documentation index](../README.md) · [Project home](../../README.md)

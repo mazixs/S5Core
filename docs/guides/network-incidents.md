@@ -1,0 +1,75 @@
+# Collecting a network incident
+
+Use [netwatch](../../scripts/netwatch.py) on a Linux server for a bounded
+observation. It reads host counters, inspects the named Docker container,
+and reads the local metrics endpoint. It never restarts the server or
+changes routes. Use the actual native UDP and metrics ports. The native
+port identifies the shared socket in the per-process queue samples.
+
+```sh
+python3 scripts/netwatch.py --once --container s5core --native-port 41443 --metrics-port 8080
+```
+
+By default there are **no external checks**. An empty `external` array
+means no observations. To use one or two controls supply literal IPs of
+resolvers approved for direct checks on this network. Each check sends an
+`example.com` IN A query over UDP 53 and opens TCP 443 without sending TLS.
+Do not enable these probes on a client that requires all DNS through a
+tunnel. The addresses are visible locally in command arguments. They are
+recorded in the output as `resolver_a` and `resolver_b` in argument order.
+
+```sh
+python3 scripts/netwatch.py --network-only --resolver "$CONTROL_IP"
+python3 scripts/netwatch.py --container s5core --native-port 41443 --metrics-port 8080 \
+  --resolver "$CONTROL_IP" --resolver "$SECOND_CONTROL_IP" \
+  --interval 10 --duration 1800 --output "$HOME/s5-incident-$(date -u +%Y%m%dT%H%M%SZ)"
+```
+
+Use a new private directory. The rotating log holds up to eight files
+with an 8 MiB target per file. Keep raw records private. Container network
+checks require access to its network namespace. A shared namespace uses
+the host results. A failed inspect, namespace check or metrics scrape leaves
+that observation unknown. Check the first sample before relying on a run.
+Confirm that each control ordinarily answers both probes. The fixed DNS
+check accepts the literal question owner or a pointer to that question
+and one or more complete A records. It does not validate DNSSEC or test
+an application's resolver, DoH, TLS or UDP delivery to a game.
+
+## What to preserve when it recurs
+
+The [earlier incident report](../reports/node-d-connection-incidents-2026-10-05.md)
+has disjoint windows of queue drops, setup timeouts and path changes.
+There were still external UDP replies during one window. The available
+aggregates cannot locate a fault on a particular route or source port.
+Use the following triggers to capture the missing controls.
+
+1. Establish a quiet five-minute baseline. Record the UTC clock offset,
+   client and server revisions, selected ingress and exit aliases,
+   transport, relay mode and whether the client uplink or gateway changed.
+2. Mark the first user-visible stall, a new process start, a pair of
+   consecutive failed controls, an increase in receive or queue drops, or
+   a native-to-TCP switch. Keep at least two minutes on each side including
+   the first successful exchange. A 10 s poll can miss a shorter outage.
+3. At the same time compare an existing exchange, a new tunnel, and an
+   approved independent control to the same test endpoint. Record first
+   application byte, TCP RTT and retransmission deltas, game tick gaps
+   and late ticks. If allowed, use two independent test source sockets
+   and label them A and B. Keep their association with each path stable.
+   Record changes of WAN lease, NAT mapping or selected route locally.
+4. Subtract counters only within one container start and one socket inode.
+   A smaller counter or changed identity starts a new interval. Kernel
+   receive drops are namespace-wide. A native socket drop, a relay queue
+   drop and a gap in the application stream are distinct observations.
+
+| Simultaneous evidence | Next comparison |
+| --- | --- |
+| DNS fails while TCP 443 works | Test the configured resolver through its actual transport. Compare a fresh name with a known IP and check the response status. |
+| Host controls work, container controls fail | Check namespace routes and DNS policy. Inspect resource and receive queue deltas before moving the endpoint. |
+| Host and container controls work, one ingress fails | Compare the other configured ingress and an independent path. For a common provider outage require independent provider or console evidence. |
+| Only one stable test socket fails | Repeat with another socket to the same destination. Check NAT state and path changes before blaming the server or a remote port. |
+| TCP works but the game stalls during uploads | Compare TCP RTT, queue delay, first byte and late ticks under idle and loaded conditions. Check the link where the upload queue forms. |
+| TCP setup succeeds but an established stream is silent | Check bytes awaiting acknowledgement, timeout events, half-close and a fresh application request. An idle socket alone does not establish failure. |
+
+Share a short UTC timeline, revisions, alias mapping by role, deltas and
+the checks that were unavailable. Exclude credentials, public addresses,
+packet contents, labels identifying accounts and unrelated destinations.
