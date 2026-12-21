@@ -1,0 +1,42 @@
+package logging
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"log/slog"
+	"strings"
+	"testing"
+)
+
+func TestMinimalServiceLog(t *testing.T) {
+	for _, mode := range []string{"minimal", "misspelling"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("LOG_PRIVACY", mode)
+			const marker = "sensitive-marker"
+			var file, console, service bytes.Buffer
+			for _, logger := range []*slog.Logger{New(&service), NewTee(&file, &console, slog.LevelInfo)} {
+				logger = logger.With("account", marker, "server", "192.0.2.1:443")
+				logger.Info("TCP Tunnel closed", "dest", marker, "conn", marker, "down", 7, "closed_by", "app")
+				logger.Warn("Tunnel setup timed out", "phase", "dial",
+					"error", fmt.Errorf("dial %s: %w", marker, context.DeadlineExceeded))
+				logger.Info("Minute summary", "event", "minute", slog.Group("failed_phase", "dial", 2, "user", marker))
+				logger.WithGroup(marker).Error(marker, "phase", marker, "up", 100)
+				logger.Error("UDP Tunnel closed", "reason", fmt.Errorf("read from %s", marker))
+				logger.Info("S5Client stopped", "event", "process_stop")
+			}
+			for _, log := range []string{file.String(), console.String(), service.String()} {
+				for _, unsafe := range []string{marker, "192.0.2.1", "account", "dest", "conn"} {
+					if strings.Contains(log, unsafe) {
+						t.Fatalf("unexpected %q in %s", unsafe, log)
+					}
+				}
+				for _, want := range []string{"TCP Tunnel closed", "down", "closed_by", "dial", "timeout", "failed_phase", "process_stop"} {
+					if !strings.Contains(log, want) {
+						t.Fatalf("missing %q in %s", want, log)
+					}
+				}
+			}
+		})
+	}
+}

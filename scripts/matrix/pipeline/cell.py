@@ -259,6 +259,7 @@ class UDPBlackout(threading.Thread):
 
 
 TCP_SUMS = ("segs_out", "data_segs_out", "retrans", "bytes_retrans", "dsack_dups", "bytes_sent")
+TCP_TIMES = ("busy", "rwnd_limited", "sndbuf_limited")
 
 
 def parse_ss(text):
@@ -275,10 +276,12 @@ def parse_ss(text):
         if key is None:
             continue
         info = {}
-        for m in re.finditer(r"\b([a-z_]+):([0-9./]+)", line):
-            k, v = m.groups()
+        for m in re.finditer(r"\b([a-z_]+):([0-9./]+)(ms\b)?", line):
+            k, v, ms = m.groups()
             if k == "retrans":
                 info[k] = int(v.split("/")[-1])
+            elif k in TCP_TIMES and ms and v.isdigit():
+                info[k + "_ms"] = int(v)
             elif k in ("rto", "backoff", "lost", "reordering", "unacked") or k in TCP_SUMS:
                 info[k] = int(float(v))
         socks[key] = info
@@ -344,6 +347,13 @@ class TCPStats(threading.Thread):
             if main is not None and self.conn_rtos.get(main):
                 r = sorted(self.conn_rtos[main])
                 d["main_rto_p50"] = r[len(r) // 2]
+            # Use a single socket for both numerator and denominator. An
+            # omitted ss field has no measurement, even when busy is present.
+            if main is not None:
+                for name in TCP_TIMES:
+                    k = name + "_ms"
+                    if k in self.conns[main]:
+                        d["main_" + k] = self.conns[main][k]
         return sides | ({"error": self.error} if self.error else {})
 
 

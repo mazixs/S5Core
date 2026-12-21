@@ -6,6 +6,7 @@
 *.dylib
 /s5core
 /s5client
+/s5dns
 /idleprobe
 /httpsprobe
 /udpprobe

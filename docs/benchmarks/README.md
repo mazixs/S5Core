@@ -19,6 +19,7 @@ guarantees.
 - [Native UDP on a narrow link](mtu-native-2026-09-26.md)
 - [Queueing and radio wake-up](degradation-2026-09-26.md)
 - [UDP answer bursts](udp-burst-2026-09-28.md)
+- [Game profiles, one-way outages and size sweeps](game-recovery-2026-12-21.md)
 - [Connection setup, RC3 and RC4](connection-setup-2026-10-06.md)
 - [Frame shaping](frame-shaping.md), [UDP over TCP](udp-over-tcp.md), and [WebSocket reads](ws-read.md)
 

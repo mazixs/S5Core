@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -16,7 +17,7 @@ import (
 	"time"
 )
 
-// A game session: small datagrams both ways at a fixed tick rate for a long
+// A game session: small updates both ways at a fixed tick rate for a long
 // time, the way a fast-paced multiplayer game sends them, and beside them a
 // TCP channel that stays silent longer than the server's idle timeout. Behind
 // a proxy the same stream also runs directly at the same time, so its control
@@ -51,6 +52,8 @@ const (
 // radio of a mobile path fall asleep, and a bulk upload beside the stream.
 // Both are laid out in time from the start of the stream.
 type gameShape struct {
+	tcp             bool          // fixed-size ticks on one dedicated stream
+	quic            bool          // one unreliable QUIC DATAGRAM per tick
 	on, pause       time.Duration // the stream stops for pause after every on
 	bulkOff, bulkOn time.Duration // an upload runs for bulkOn after every bulkOff
 }
@@ -92,14 +95,20 @@ type gameStream struct {
 	rtt      []int32 // microseconds by sequence number, -1 until the echo arrives, tickPaused if not sent
 	offered  int
 	paused   int
+	skipped  int
 	breaks   int
 	closed   int
 	downtime time.Duration
 	firstErr string
+	failures int
 	wakeErrs int
 
+	receivers   sync.WaitGroup
 	mu          sync.Mutex
 	lastArrival time.Time
+	gaps        []time.Duration
+	highestSeq  int
+	reordered   int
 	freezes     int
 	maxGap      time.Duration
 	down        time.Time // last echo before a break, zero when none is open
@@ -110,7 +119,7 @@ type gameStream struct {
 
 func newGameStream(p *prober, socks string, n, hz, size int, shape gameShape) *gameStream {
 	g := &gameStream{p: p, socks: socks, n: n, size: size, gap: time.Second / time.Duration(hz), shape: shape, rtt: make([]int32, n),
-		began: make(chan time.Time, 1)}
+		gaps: make([]time.Duration, 0, n), began: make(chan time.Time, 1)}
 	for i := range g.rtt {
 		g.rtt[i] = -1
 	}
@@ -118,36 +127,102 @@ func newGameStream(p *prober, socks string, n, hz, size int, shape gameShape) *g
 }
 
 func (g *gameStream) fail(err error) {
-	if g.firstErr == "" && err != nil {
+	if err == nil {
+		return
+	}
+	// A scheduled wake can fail concurrently with a write or reconnect.
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.failures++
+	if g.firstErr == "" {
 		g.firstErr = err.Error()
 	}
 }
 
+// TCP has no packet boundaries. Keep the same tick size and echo endpoint
+// on both paths so a split or coalesced read never becomes a lost tick.
+type tcpTicks struct {
+	net.Conn
+	size int
+}
+
+func (c *tcpTicks) ReadFrom(buf []byte) (int, net.Addr, error) {
+	if len(buf) < c.size {
+		return 0, nil, io.ErrShortBuffer
+	}
+	n, err := io.ReadFull(c.Conn, buf[:c.size])
+	return n, c.RemoteAddr(), err
+}
+
+func (c *tcpTicks) WriteTo(buf []byte, _ net.Addr) (int, error) {
+	if err := c.SetWriteDeadline(time.Now().Add(gameStall)); err != nil {
+		return 0, err
+	}
+	n, err := c.Write(buf)
+	if n != len(buf) && err == nil {
+		err = io.ErrShortWrite
+	}
+	return n, err
+}
+
+type tickConn interface {
+	io.Closer
+	ReadFrom([]byte) (int, net.Addr, error)
+	WriteTo([]byte, net.Addr) (int, error)
+}
+
+func (g *gameStream) connect(ctx context.Context) (tickConn, error) {
+	if g.shape.quic {
+		return dialTicks(ctx, g.socks, g.p.o)
+	}
+	if !g.shape.tcp {
+		return listenPacket(ctx, g.socks)
+	}
+	c, err := dialer(g.socks)(ctx, "tcp", g.p.o.TCPEcho)
+	if err != nil {
+		return nil, err
+	}
+	return &tcpTicks{Conn: c, size: g.size}, nil
+}
+
 // open returns the association and a channel closed when it dies: for a
 // SOCKS5 association that is its control connection closing.
-func (g *gameStream) open(ctx context.Context) (net.PacketConn, <-chan struct{}) {
+func (g *gameStream) open(ctx context.Context) (tickConn, <-chan struct{}) {
+	var retry *time.Timer
 	for ctx.Err() == nil {
 		octx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		pc, err := listenPacket(octx, g.socks)
+		pc, err := g.connect(octx)
 		cancel()
 		if err == nil {
 			dead := make(chan struct{})
 			if sc, ok := pc.(*socksPacketConn); ok {
 				go func() { _, _ = io.Copy(io.Discard, sc.ctl); close(dead) }()
 			}
-			go g.receive(pc)
+			g.receivers.Go(func() {
+				if g.shape.tcp || g.shape.quic {
+					defer close(dead)
+					defer context.AfterFunc(ctx, func() { _ = pc.Close() })()
+				}
+				g.receive(pc)
+			})
 			return pc, dead
 		}
 		g.fail(err)
+		if retry == nil {
+			retry = time.NewTimer(time.Second)
+		} else {
+			retry.Reset(time.Second)
+		}
 		select {
 		case <-ctx.Done():
-		case <-time.After(time.Second):
+			retry.Stop()
+		case <-retry.C:
 		}
 	}
 	return nil, nil
 }
 
-func (g *gameStream) receive(pc net.PacketConn) {
+func (g *gameStream) receive(pc tickConn) {
 	buf := make([]byte, 65535)
 	for {
 		m, _, err := pc.ReadFrom(buf)
@@ -163,30 +238,43 @@ func (g *gameStream) receive(pc net.PacketConn) {
 		}
 		now := time.Now()
 		rtt := now.Sub(time.Unix(0, int64(binary.BigEndian.Uint64(buf[8:]))))
-		if !atomic.CompareAndSwapInt32(&g.rtt[seq], -1, int32(rtt.Microseconds())) {
-			continue
+		g.recordEcho(seq, now, rtt)
+	}
+}
+
+func (g *gameStream) recordEcho(seq int, now time.Time, rtt time.Duration) {
+	if !atomic.CompareAndSwapInt32(&g.rtt[seq], -1, int32(rtt.Microseconds())) {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if seq < g.highestSeq {
+		g.reordered++
+	}
+	g.highestSeq = max(g.highestSeq, seq)
+	if !g.lastArrival.IsZero() {
+		gap := now.Sub(g.lastArrival)
+		k := len(g.resumes) - 1
+		// A resume timestamp starts the wake timer, but is not an echo.
+		if gap >= 0 && (k < 0 || !g.lastArrival.Equal(g.resumes[k].at)) {
+			g.gaps = append(g.gaps, gap)
 		}
-		g.mu.Lock()
-		if !g.lastArrival.IsZero() {
-			gap := now.Sub(g.lastArrival)
-			if gap > gameFreeze {
-				g.freezes++
+		if gap > gameFreeze {
+			g.freezes++
+		}
+		g.maxGap = max(g.maxGap, gap)
+		if k >= 0 && seq >= g.resumes[k].seq && now.Sub(g.resumes[k].at) < gameResumeWindow {
+			r := &g.resumes[k]
+			if r.firstEcho == 0 {
+				r.firstEcho = now.Sub(r.at)
 			}
-			g.maxGap = max(g.maxGap, gap)
-			if k := len(g.resumes) - 1; k >= 0 && seq >= g.resumes[k].seq && now.Sub(g.resumes[k].at) < gameResumeWindow {
-				r := &g.resumes[k]
-				if r.firstEcho == 0 {
-					r.firstEcho = now.Sub(r.at)
-				}
-				r.gap = max(r.gap, gap)
-			}
+			r.gap = max(r.gap, gap)
 		}
-		g.lastArrival = now
-		if !g.down.IsZero() {
-			g.downtime += now.Sub(g.down)
-			g.down = time.Time{}
-		}
-		g.mu.Unlock()
+	}
+	g.lastArrival = later(g.lastArrival, now)
+	if !g.down.IsZero() {
+		g.downtime += now.Sub(g.down)
+		g.down = time.Time{}
 	}
 }
 
@@ -211,12 +299,17 @@ func (g *gameStream) last() time.Time {
 }
 
 func (g *gameStream) run(ctx context.Context) {
+	// Account for any last packet already read when the socket closes.
+	defer g.receivers.Wait()
 	pc, dead := g.open(ctx)
 	if pc == nil {
 		return
 	}
 	opened := time.Now()
-	dst, _ := net.ResolveUDPAddr("udp", g.p.o.UDPEcho)
+	var dst net.Addr
+	if !g.shape.tcp && !g.shape.quic {
+		dst, _ = net.ResolveUDPAddr("udp", g.p.o.UDPEcho)
+	}
 	msg := make([]byte, g.size)
 	start := time.Now()
 	g.began <- start
@@ -227,15 +320,16 @@ func (g *gameStream) run(ctx context.Context) {
 	for i := range g.n {
 		at := start.Add(time.Duration(i) * g.gap)
 		if g.shape.paused(time.Duration(i) * g.gap) {
-			g.rtt[i] = tickPaused
+			atomic.StoreInt32(&g.rtt[i], tickPaused)
 			g.offered++
 			g.paused++
 			continue
 		}
 		// Ticks that fell due while the association was being reopened are
 		// lost, as they are to a game; sending them now would be a burst.
-		if at.Before(opened) {
+		if at.Before(opened) || (g.shape.tcp && time.Since(at) >= g.gap) {
 			g.offered++
+			g.skipped++
 			continue
 		}
 		t := time.NewTimer(time.Until(at))
@@ -246,7 +340,7 @@ func (g *gameStream) run(ctx context.Context) {
 			return
 		case <-t.C:
 		}
-		first := i > 0 && g.rtt[i-1] == tickPaused
+		first := i > 0 && atomic.LoadInt32(&g.rtt[i-1]) == tickPaused
 		if first {
 			if wake {
 				g.runWake(g.p.wakeOn)
@@ -282,6 +376,10 @@ func (g *gameStream) run(ctx context.Context) {
 		binary.BigEndian.PutUint64(msg[8:], uint64(time.Now().UnixNano()))
 		if _, err := pc.WriteTo(msg, dst); err != nil {
 			g.fail(err)
+			if g.shape.tcp {
+				// A partial tick can never be followed by a fresh one.
+				_ = pc.Close()
+			}
 		}
 		g.offered++
 		if first && wake {
@@ -350,8 +448,14 @@ func (g *gameStream) summary() (stats, []gameWindow) {
 		}
 	}
 	sent := g.offered - g.paused
-	st := stats{N: len(got), FirstErr: g.firstErr}
+	st := stats{N: len(got), Errors: g.failures + g.breaks, FirstErr: g.firstErr}
 	if len(got) == 0 {
+		if sent > 0 {
+			st.Extra = map[string]float64{"loss_pct": 100}
+			if st.Errors == 0 {
+				st.Errors, st.FirstErr = 1, "no tick replies"
+			}
+		}
 		return st, nil
 	}
 	sorted := slices.Clone(got)
@@ -362,8 +466,14 @@ func (g *gameStream) summary() (stats, []gameWindow) {
 	if g.p.slow > 0 {
 		margin = g.p.slow
 	}
-	slow := 0
+	slow, late, over100 := 0, 0, 0
 	for _, d := range got {
+		if d > 100*time.Millisecond {
+			over100++
+		}
+		if d > median+g.gap {
+			late++
+		}
 		over := d > median+margin
 		if over {
 			slow++
@@ -379,6 +489,10 @@ func (g *gameStream) summary() (stats, []gameWindow) {
 		"loss_pct":        100 * float64(sent-len(got)) / float64(max(sent, 1)),
 		"p999_ms":         q(0.999),
 		"jitter_ms":       ms(jitter / time.Duration(max(len(got)-1, 1))),
+		"late_tick_pct":   100 * float64(late) / float64(len(got)),
+		"over_100ms_pct":  100 * float64(over100) / float64(len(got)),
+		"skipped_ticks":   float64(g.skipped),
+		"reordered_pct":   100 * float64(g.reordered) / float64(len(got)),
 		"spike_pct":       100 * float64(slow) / float64(len(got)),
 		"spikes_per_hour": float64(spikes) / hours,
 		"freezes":         float64(g.freezes),
@@ -386,6 +500,11 @@ func (g *gameStream) summary() (stats, []gameWindow) {
 		"breaks":          float64(g.breaks),
 		"breaks_closed":   float64(g.closed),
 		"downtime_s":      g.downtime.Seconds(),
+	}
+	if n := len(g.gaps); n > 0 {
+		slices.Sort(g.gaps)
+		st.Extra["gap_p95_ms"] = ms(g.gaps[int(.95*float64(n-1))])
+		st.Extra["gap_p99_ms"] = ms(g.gaps[int(.99*float64(n-1))])
 	}
 	if g.shape.bulkOn > 0 {
 		if !drained && offAt >= 0 {
@@ -425,7 +544,6 @@ func (g *gameStream) summary() (stats, []gameWindow) {
 	if g.p.slow > 0 {
 		st.SlowPct = st.Extra["spike_pct"]
 	}
-	st.Errors = g.breaks
 	st.Bytes = int64(2 * len(got) * g.size)
 
 	perMin := int(time.Minute / g.gap)
@@ -516,6 +634,8 @@ func (p *prober) upload(ctx context.Context, until time.Time) (int64, error) {
 // and reconnects when it fails.
 func (p *prober) idleChannel(ctx context.Context) (ok, failed int, firstErr string) {
 	msg, buf := make([]byte, 64), make([]byte, 64)
+	wait := time.NewTimer(gameIdleEvery)
+	defer wait.Stop()
 	var c net.Conn
 	defer func() {
 		if c != nil {
@@ -539,18 +659,19 @@ func (p *prober) idleChannel(ctx context.Context) (ok, failed int, firstErr stri
 				c = nil
 			}
 		}
+		wait.Reset(gameIdleEvery)
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(gameIdleEvery):
+		case <-wait.C:
 		}
 		if c == nil {
 			continue
 		}
-		_ = c.SetDeadline(time.Now().Add(10 * time.Second))
-		_, err := c.Write(msg)
-		if err == nil {
-			_, err = io.ReadFull(c, buf)
+		binary.BigEndian.PutUint64(msg, uint64(ok+failed+1))
+		err := idleEcho(ctx, c, msg, buf)
+		if ctx.Err() != nil {
+			return
 		}
 		if err != nil {
 			failed++
@@ -565,6 +686,25 @@ func (p *prober) idleChannel(ctx context.Context) (ok, failed int, firstErr stri
 	}
 }
 
+func idleEcho(ctx context.Context, c net.Conn, msg, buf []byte) error {
+	if err := c.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		return err
+	}
+	defer context.AfterFunc(ctx, func() { _ = c.Close() })()
+	if n, err := c.Write(msg); err != nil {
+		return err
+	} else if n != len(msg) {
+		return io.ErrShortWrite
+	}
+	if _, err := io.ReadFull(c, buf); err != nil {
+		return err
+	}
+	if !bytes.Equal(msg, buf) {
+		return errors.New("wrong idle TCP echo")
+	}
+	return nil
+}
+
 func later(a, b time.Time) time.Time {
 	if a.After(b) {
 		return a
@@ -573,6 +713,9 @@ func later(a, b time.Time) time.Time {
 }
 
 func (p *prober) game(n, hz, size int, shape gameShape) stats {
+	if shape.quic && p.o.QUICEcho == "" {
+		return stats{Errors: 1, FirstErr: "origin missing QUIC echo, start it with -serve and -only =" + quicTicksName}
+	}
 	ctx, cancel := context.WithCancel(p.ctx)
 	defer cancel()
 	g := newGameStream(p, p.socks, n, hz, size, shape)
@@ -634,8 +777,11 @@ func (p *prober) game(n, hz, size int, shape gameShape) stats {
 	if ctl != nil {
 		c, cw := ctl.summary()
 		st.Extra["ctl_p50_ms"], st.Extra["ctl_p99_ms"], st.Extra["ctl_max_ms"] = c.P50, c.P99, c.Max
-		for _, k := range []string{"loss_pct", "p999_ms", "jitter_ms", "spike_pct", "spikes_per_hour", "freezes", "longest_gap_ms", "breaks"} {
-			st.Extra["ctl_"+k] = c.Extra[k]
+		for _, k := range []string{"loss_pct", "p999_ms", "jitter_ms", "spike_pct", "spikes_per_hour", "freezes", "longest_gap_ms", "breaks",
+			"gap_p95_ms", "gap_p99_ms", "late_tick_pct", "reordered_pct", "over_100ms_pct", "skipped_ticks"} {
+			if v, ok := c.Extra[k]; ok {
+				st.Extra["ctl_"+k] = v
+			}
 		}
 		st.Bytes += c.Bytes
 		for i := range min(len(windows), len(cw)) {

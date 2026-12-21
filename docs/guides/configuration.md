@@ -26,7 +26,7 @@ diagnostic output that will be shared.
 | Setup | Server | Client |
 |---|---|---|
 | obfs | `OBFS_ENABLED=true`. Allow TCP to the obfs port, normally 28479 in Compose. | Set `SERVER_ADDR` to the reachable host and obfs port. Use `TRANSPORT=obfs` to pin this transport. |
-| WSS | `WS_ENABLED=true`, certificate and key, and the tunnel path (default `/ws`). See [WSS with Compose](docker.md#wss-on-port-443). | Set `WS_URL` to the public WSS URL and keep `SERVER_ADDR` set. Use `TRANSPORT=ws` for WSS-only deployments or `auto` when both transports are available. |
+| WSS | `WS_ENABLED=true`, tunnel path (default `/ws`), and either a certificate and key or [local TLS termination](#local-tls-termination). See [WSS with Compose](docker.md#wss-on-port-443). | Set `WS_URL` to the public WSS URL and keep `SERVER_ADDR` set. Use `TRANSPORT=ws` for WSS-only deployments or `auto` when both transports are available. |
 | Encrypted TCP and UDP | Supply the deployment's 32-byte literal `OBFS_PSK`. Match `OBFS_NODE_ID` if configured. | Supply the same PSK and node ID. An application uses the client's local SOCKS5 address, typically `127.0.0.1:1080`. |
 | Password authentication | Keep `REQUIRE_AUTH=true`. Set `PROXY_USER` and `PROXY_PASSWORD`, or configure [accounts](accounts.md). | Supply the username in `PROXY_USER` and password in `PROXY_PASS`. |
 | Member-key authentication | Give the account a `tunnel_key` in `USERS_FILE`. `OBFS_REQUIRE_MEMBER_KEY=true` requires member keys for encrypted connections. | Set `OBFS_MEMBER_ID` and `OBFS_MEMBER_KEY`. With `PROXY_AUTH_MODE=member-only`, leave the password fields empty. The deployment PSK is still required. |
@@ -64,6 +64,7 @@ It is a key-derivation context, not a registration or provisioning step.
 | `QUOTA_GRACE` | Duration | `5s` | How long a session whose account just ran out may keep draining what is already in flight. `0` ends the session where the quota is noticed. Nothing new is sent to the destination either way. |
 | `UDP_TUNNEL_TCP_TUNING` | Boolean | `true` | Retransmit sooner on a connection that has become a UDP tunnel (`0x83` or `0x84`), and only on such a connection: `CONNECT` streams carry bulk traffic and are left as the kernel set them. The socket gets `TCP_THIN_LINEAR_TIMEOUTS` and a retransmission timer floor of 20 ms (`TCP_RTO_MIN_US`). The cap of the timer (`TCP_RTO_MAX_MS`) stays as the kernel set it: Linux derives from the cap how long a connection may retransmit before it is closed, and a cap of 1 s closed tunnels during 200 ms outages. Each side tunes the socket it sends from, so this setting speeds up the server-to-client direction and the client's the other one. An option the kernel lacks is skipped with one debug line: linear timeouts exist since Linux 2.6.34, the floor since 6.15. `false` turns it off without a rebuild. What it buys on a lossy link: [game session tuning](../benchmarks/game-tuning.md). |
 | `UDP_PORT` | Port | *Empty* | Enables the shared native UDP endpoint for authenticated `0x84` associations. Empty disables it. `0` is rejected at startup, because an ephemeral port is not open in the firewall and changes on every restart; set a port from 1 to 65535. Open the same UDP port in the host firewall and container mapping. It may have the same number as `OBFS_PORT` because the protocols use different sockets. The client probes it and uses `0x83` until a verified UDP reply arrives. On a wildcard `PROXY_LISTEN_IP` the server answers from the address the client writes to, on Linux only; that address moves with the client's, after two newest datagrams in a row, so a copied datagram sent to another address of the host does not move it; on other systems a host with several addresses needs a specific `PROXY_LISTEN_IP`. It requires an obfs or ws listener (`OBFS_ENABLED` or `WS_ENABLED`), because `0x84` is accepted only on those: without one the server does not start and says `UDP_PORT requires an obfs or ws listener`. |
+| `UDP_FAST_EGRESS_RETRY` | Boolean | `false` | On a dedicated game server, allow one early source port change for short single-target probes. See [eligibility and measurements](../benchmarks/udp-region-probes-2026-12-21.md). |
 | `UDP_DIAGNOSTICS_INTERVAL` | Duration | `0` | Opt-in periodic UDP diagnostics. Use `0` to disable or an interval of at least `1s`. See [UDP diagnostics](#temporary-udp-diagnostics). |
 | `MAX_CONNECTIONS` | Integer | `10000` | Limit for concurrent connections, shared by all three listeners. A connection that arrives at the ceiling is closed immediately and counted in `s5core_connections_rejected_total`. |
 | `FAIL2BAN_RETRIES` | Integer | `5` | Failed authentication attempts from one source before that source is banned. Set to 0 to disable. |
@@ -71,6 +72,7 @@ It is a key-derivation context, not a registration or provisioning step.
 | `TRAFFIC_FLUSH_INTERVAL` | Duration | `60s` | Interval to flush user traffic metrics to disk (if `USERS_FILE` is used). |
 | `KDF_MEMORY_BUDGET_MB` | Integer | `0` | Memory that concurrent password checks may use, in MiB. Argon2id asks for 64 MiB a run, so `0` (the default, 256 MiB) means four at once plus a queue four deep per running check; a check that finds both full is refused without running and counted as `s5core_auth_verifications_total{path="overloaded"}`. A negative value removes the bound. |
 | `LOG_LEVEL` | String | `info` | `debug`, `info`, `warn` or `error`. `debug` enables protocol diagnostics - see [docs/design/observability-policy.md](../design/observability-policy.md) for what may appear in logs. |
+| `LOG_PRIVACY` | String | `normal` | Use `minimal` to retain selected service events, error categories, timings and counters without addresses or identities. [Scope and retention](log-privacy.md). |
 | `LOG_LEVEL_FILE` | String | *Empty* | Path to a file holding a single level word. Takes precedence over `LOG_LEVEL` and is re-read on `SIGHUP`, which is what lets the level change on a running process. |
 | `SESSION_LOG` | String | `off` | The session journal: one JSON line per connection (`conn_end`) and per UDP association (`assoc_end`), plus `account_minute` per active account and `process_start`/`config_reload`/`process_stop`. `all` writes every connection, `abnormal` only failures, resets, server timeouts, dials that opened a backup socket and connections that got no byte back, and every association. `off` writes nothing. The journal holds account names and destination networks, which the service log never does: read [the journal section of the policy](../design/observability-policy.md#журнал-сессий) before turning it on. |
 | `SESSION_LOG_FILE` | String | *Required unless `SESSION_LOG=off`* | Path of the journal. A file the server creates gets `0600`, and a directory it has to create gets `0700`; an existing file or directory keeps its mode. On Windows the journal, its archive and a directory the server creates for them get an access list of their own instead, for the server's account, `SYSTEM` and `Administrators`, and an existing file gets it too, an existing directory does not; a file the server cannot make private, because another account owns it or it may not change its access, stops the start. A path that cannot be opened, or is not a regular file (`/dev/stdout`, a directory, a symbolic link), stops the server at startup. Reopened on `SIGHUP`, for an outside logrotate. In a `read_only` container it needs a volume. |
@@ -92,9 +94,9 @@ It is a key-derivation context, not a registration or provisioning step.
 | `OBFS_REQUIRE_MEMBER_KEY` | Boolean | `false` | Whether a client must hold a `tunnel_key` of an account. `false` is the migration setting: clients without one still connect with the deployment PSK and a password. Set it to `true` once every client has a key - after that the PSK alone no longer reaches the tunnel, and a leaked PSK costs a decoy page instead of an account. |
 | `OBFS_TFO` | Boolean | `false` | Lets the obfs listener accept data in a SYN (TCP Fast Open, `TCP_FASTOPEN`, Linux only). A client with the same setting then sends the opening, the greeting and the request in the SYN from its second connection to the node on, and setup loses a round trip. The kernel needs `net.ipv4.tcp_fastopen` with the server bit (`3` = client and server): the default `1` takes the option and does nothing, which the server says at startup in a WARN line; in Docker the value belongs to the container ([Docker guide](docker.md#tcp-fast-open)). Off by default and meant for a field measurement. Limitations, written up in [stealth](../field/stealth.md#tcp-fast-open-obfs_tfo-ограничения): the listener answers a SYN that asks for a cookie with one, so an active probe tells this port from one without Fast Open; the cookie travels in the clear SYN and links a client's connections; the field numbers of the filter were taken without data in a SYN; a SYN with data can be replayed from a spoofed address, and the prologue history catches it only while it holds the prologue (not after a restart, not with `OBFS_REPLAY_WINDOW=0`). Some paths drop SYNs with data, and the kernel does not stop sending them by itself; the client does (see its `OBFS_TFO`). Elsewhere than Linux, or on a kernel that refuses the option, the listener works without it and the server writes one DEBUG line. Accepted connections are counted in `s5core_tcp_fastopen_passive_total`, the kernel's `TCPFastOpenPassive` of the server's network namespace. The WebSocket listener is not affected. |
 | `WS_ENABLED` | Boolean | `false` | Enable the WebSocket-over-TLS stealth transport (TLS → WebSocket → obfs → SOCKS5). |
-| `WS_ADDR` | String | `<PROXY_LISTEN_IP>:443` | Address for the TLS listener. |
-| `WS_CERT_FILE` | String | *Required if `WS_ENABLED`* | PEM certificate for the TLS listener. |
-| `WS_KEY_FILE` | String | *Required if `WS_ENABLED`* | PEM private key for the TLS listener. |
+| `WS_ADDR` | String | `<PROXY_LISTEN_IP>:443` | WebSocket listener. A certificate-free backend requires an explicit loopback IP and port. |
+| `WS_CERT_FILE` | String | *Required for direct WSS* | PEM certificate. Omit only with the key for [local TLS termination](#local-tls-termination). |
+| `WS_KEY_FILE` | String | *Required for direct WSS* | Matching PEM private key. A partial pair is invalid. |
 | `WS_PATH` | String | `/ws` | Path of the WebSocket endpoint. Every other path serves the decoy site. It must be one exact, literal, already-canonical path: starting with `/`, not `/` or `/favicon.ico`, no trailing slash, no whitespace or control characters, no `?`/`#`, no percent-encoding, no `.`/`..`/`//` segments and none of the router's wildcard syntax (`{}`). Anything else is refused at startup, with a message about `WS_PATH`, before the socket is opened. The endpoint is compared literally against the request path, so a wildcard would be matched by the router and then refused by the upgrade - a tunnel that starts and never answers. |
 | `WS_SUBPROTOCOL` | String | *Empty* | Required WebSocket subprotocol. Leave empty for the bundled `s5client`, which has no setting to send a custom subprotocol. |
 | `WS_EARLY_DATA` | String | `auto` | `auto` takes tunnel frames a client sends behind its upgrade request, before the `101`, and announces that inside the tunnel, so a 2.4 client stops waiting a round trip for the `101` from its next connection on. `off` refuses such frames and does not announce. Behind a front (nginx, CDN) set `off` until the front itself has been checked to pass early frames (R4-7): a front that answers `101` and drops what came before it costs each client one connection that waits out the client's `HANDSHAKE_TIMEOUT`, after which the client distrusts the node for 10 minutes, doubling with every repeat up to a day. A front that answers the early upgrade with another HTTP status costs nothing: the client sets the connection up once more with an ordinary upgrade, together with what an `OPTIMISTIC_CONNECT` application or a UDP association already sent, and distrusts the node the same way. Any other value is refused at startup. See section 8.5 of [docs/veil-spec.md](../veil-spec.md). |
@@ -105,6 +107,61 @@ It is a key-derivation context, not a registration or provisioning step.
 | `WS_MAX_FRAME` | Integer | `4096` | Upper edge of the server WebSocket shaping band. Empty or `0` uses the server default of 4096. Sending-side only. |
 | `TLS_FINGERPRINT` | String | *Empty* | Client-only behavior. The server recognizes this variable to warn that it has no effect on a listener. |
 | `WS_MAX_JITTER_MS` | Integer | `0` | Maximum random delay before a frame this side sends, in milliseconds. Sending-side only. |
+
+### Local TLS termination
+
+For direct WSS, supply both files. The TLS listener selects HTTP/1.1
+when offered, accepts clients without ALPN and rejects an incompatible
+offer such as h2 alone. WebSocket upgrades and ordinary HTTP responses
+use HTTP/1.1. An optional HTTPS upstream also uses HTTP/1.1.
+
+If a trusted local proxy already owns the certificate, leave **both**
+file settings empty. Set the following on the server in addition to
+normal tunnel credentials and access controls.
+
+```dotenv
+WS_ENABLED=true
+WS_ADDR=127.0.0.1:18080
+WS_PATH=/ws
+```
+
+This opens a plaintext WebSocket backend. Explicit loopback addresses
+such as `[::1]:18080` work too. Wildcards, hostnames, LAN addresses,
+scoped IPv6 and an empty address are refused even if the SOCKS listener
+uses loopback. Keep the two processes in the same network namespace.
+Separate containers normally have separate loopback interfaces.
+Do not publish the backend port or forward it without TLS.
+
+Keep the public client URL on `wss://` and verify the proxy's certificate.
+Example location inside an existing nginx TLS server with HTTP/1.1 enabled.
+
+```nginx
+location = /ws {
+    proxy_pass http://127.0.0.1:18080;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_read_timeout 1h;
+    proxy_send_timeout 1h;
+}
+```
+
+The proxy sees HTTP headers, timing and WebSocket frames. Keep the
+S5Core tunnel keys on the endpoints. Source-based access controls and
+failure counters at the backend see the proxy address. Enforce client IP
+restrictions and connection limits at the proxy too. Forwarded headers
+do not establish a trusted client address.
+
+In isolated runs with nginx 1.28.3 and HAProxy 3.2.25, each proxy
+forwarded six 16 KiB exchanges exactly once with prewarming disabled.
+The backend advertised early frames and then restarted with
+`WS_EARLY_DATA=off`. A separate run per proxy injected a 503 before
+the second upgrade. Both clients retried before delivery, and the
+receivers got the same 98,304 bytes. Both proxies also logged a 400 for
+buffered bytes on the rejected connection. Keep early data off if the
+front end drops those bytes after an upgrade. An ambiguous post-upgrade
+failure is unsafe to replay.
 
 ### Selecting ingress and egress addresses
 
@@ -234,7 +291,8 @@ behaviour: `Config.DenyPrivateDest` is false unless the application sets it.
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| `CLIENT_LISTEN_ADDR` | String | `127.0.0.1:1080` | Local address to accept plain SOCKS5 connections. There is no local authentication: a non-loopback address exposes a proxy to anyone who can reach it. Bind to loopback unless access is restricted externally. |
+| `CLIENT_LISTEN_ADDR` | String | `127.0.0.1:1080` | Local SOCKS5 address. Access is anonymous by default. Keep the listener on loopback unless access is restricted externally. |
+| `CLIENT_AUTH_USER`, `CLIENT_AUTH_PASS` | String pair | unset | Optional local SOCKS5 credentials, independent of the upstream account. Set both to 1-255 bytes each and use an explicit loopback IP. Empty or partial settings fail startup. Authenticated UDP requires the application to bind and announce its nonzero UDP source port. See [local access constraints](sdk.md#isolate-local-applications) before enabling this on a game listener. |
 | `CLIENT_MAX_CONNECTIONS` | Integer | `1024` | Maximum active local connections, including incomplete handshakes. Excess connections are closed. Non-positive values use the default. |
 | `SERVER_ADDR` | Host and port | *Required* | Reachable obfs endpoint, for example `192.0.2.10:28479`. Required even with `TRANSPORT=ws`. A pinned WSS client uses `WS_URL` for its tunnel. |
 | `INGRESS_FALLBACKS` | String | *Empty* | Up to eight comma-separated backup IP addresses for the same S5Core server. Use an IP and port in `SERVER_ADDR`. For WebSocket, use that primary IP in `WS_URL`. Each backup uses the original transport port, URL path and query, HTTP Host and TLS certificate identity. The same CA, pins and credentials apply. |
@@ -254,10 +312,10 @@ behaviour: `Config.DenyPrivateDest` is false unless the application sets it.
 | `OBFS_MEMBER_KEY` | String | *Empty* | The account's `tunnel_key` from `users.json`, in standard base64 and exactly 32 bytes after decoding. Set `OBFS_MEMBER_ID` and the separate deployment PSK as well. A rejected member key fails the encrypted handshake before password negotiation. |
 | `ROUTE_DOMAINS` | String | *Empty* | Comma-separated allow-list for SOCKS5 CONNECT requests that carry a domain name. A nonmatching domain gets SOCKS5 reply `0x02`. IP-literal CONNECT requests and UDP are unaffected. A pattern such as `*.example.test` matches the base domain and its subdomains. |
 | `TIMEZONE_CHECK` | Boolean | `false` | CLI-only opt-in check at startup. It sends a public literal server IP to ipapi.co for a timezone lookup. The command `s5client timezone` requests the check separately. The Go SDK has no timezone lookup. |
-| `DIAL_TIMEOUT` | Duration | `10s` | Budget for the client to reach its upstream, including DNS and TCP, plus TLS and HTTP upgrade for WSS. The smaller positive value of this and `HANDSHAKE_TIMEOUT` bounds that dial. |
+| `DIAL_TIMEOUT` | Duration | `10s` | Budget for the client to reach its upstream, including DNS and TCP, plus TLS and HTTP upgrade for WSS. The smaller positive value of this and `HANDSHAKE_TIMEOUT` bounds that dial. With `INGRESS_FALLBACKS`, the initial dial is also capped at half a positive `HANDSHAKE_TIMEOUT`. |
 | `HANDSHAKE_TIMEOUT` | Duration | `15s` | Separate budgets of this duration cover the local SOCKS5 handshake and remote tunnel setup (transport dial including WSS, greeting, authentication and CONNECT reply). Each deadline is cleared when its phase finishes. A non-positive value still gives the local handshake a 15s limit; established idle tunnels are unaffected. |
 | `OPTIMISTIC_CONNECT` | Boolean | `false` | By default the client waits for the server's SOCKS5 reply to `CONNECT` and `UDP ASSOCIATE`, preserving the server's refusal code (such as `0x05` or `0x02`). Set `true` to answer `CONNECT` with success after checking `ROUTE_DOMAINS`, before dialling the tunnel, and send the application's bytes behind the request without waiting for the reply. The server keeps them until the destination is connected. This saves one round trip per new stream; server-first protocols such as SSH and SMTP still work, and the first packet on the wire is unchanged. For `UDP ASSOCIATE`, `true` returns the local UDP port immediately and sends early datagrams behind the request (up to 32 datagrams and 64 KiB are held until the request is out, and for the `0x83` retry after a refused `0x84`). Once success has been sent, a refusal or setup failure closes the application's SOCKS5 connection instead of returning a reply code. The client log still records `closed_by=server` and `reply` for a TCP refusal, or the phase for a failed setup. `HANDSHAKE_TIMEOUT` still bounds setup. No server change is required. |
-| `PREWARM` | Boolean | `true` | Keeps at most one spare transport to the server (TCP for obfs; TCP, TLS and the WebSocket upgrade for WSS, waiting for the `101` even on a node that takes early frames) while the client is busy, so a new tunnel skips those round trips. A spare is ordered only by a new tunnel that comes within 30 s of the previous one, so a lone tunnel after a quiet spell or a once-a-minute poll orders nothing. A spare is closed unused at an age drawn from 6-10 s, by whichever of the monotonic and the wall clock says more (a laptop that slept), and is not replaced; it is taken only for the transport, address and WebSocket frame shape it was dialed for. `HANDSHAKE_TIMEOUT` counts from the moment a tunnel takes it. A tunnel whose spare turns out dead (the server closed it, the machine slept, the network changed) does not rest the transport, and is set up once more on a fresh dial only where the server is proven not to have got the request: the failure came before the request was written, the stream ended without an answer to the greeting, or the kernel (`TCP_INFO`, Linux only) says the server acknowledged nothing of the spare since it was taken; otherwise, and on every platform without `TCP_INFO`, the tunnel fails. On a repeat the request is written again, with `OPTIMISTIC_CONNECT` together with up to 64 KiB of what the application already sent and its end of stream, so the application notices nothing, and past 64 KiB its connection is reset instead; the early UDP datagrams of an association on a spare are held until the server answers, within the same 32 datagrams and 64 KiB, and follow the request to the fresh dial. A timeout on a spare counts against the transport as on a fresh dial. The server's `HANDSHAKE_TIMEOUT` must be above 10 s, the oldest a spare gets, or the server closes spares before they are used; the server warns about it at start. The client's minute summary reports `prewarm_used` (the server answered the greeting on a spare) and `prewarm_wasted`. A 2.4 server counts an unused spare in `s5core_obfs_idle_closes_total` and does not drain it; a 2.3 server counts it as `eof_before_frame`, and its drain ends at once on the same end of stream. Neither counts it against the source. `false` dials every tunnel as before. |
+| `PREWARM` | Boolean | `true` | Keeps at most one spare transport to the server (TCP for obfs; TCP, TLS and the WebSocket upgrade for WSS, waiting for the `101` even on a node that takes early frames) while the client is busy, so a new tunnel skips those round trips. A new tunnel orders a spare only if it follows the previous tunnel within 10 s for WSS or 30 s for obfs. This avoids unused TLS upgrades for [infrequent WSS requests](../benchmarks/connection-warmup-2026-12-21.md). A spare is closed unused at an age drawn from 6-10 s, by whichever of the monotonic and the wall clock says more (a laptop that slept), and is not replaced; it is taken only for the transport, address and WebSocket frame shape it was dialed for. `HANDSHAKE_TIMEOUT` counts from the moment a tunnel takes it. A tunnel whose spare turns out dead (the server closed it, the machine slept, the network changed) does not rest the transport, and is set up once more on a fresh dial only where the server is proven not to have got the request: the failure came before the request was written, the stream ended without an answer to the greeting, or the kernel (`TCP_INFO`, Linux only) says the server acknowledged nothing of the spare since it was taken; otherwise, and on every platform without `TCP_INFO`, the tunnel fails. On a repeat the request is written again, with `OPTIMISTIC_CONNECT` together with up to 64 KiB of what the application already sent and its end of stream, so the application notices nothing, and past 64 KiB its connection is reset instead; the early UDP datagrams of an association on a spare are held until the server answers, within the same 32 datagrams and 64 KiB, and follow the request to the fresh dial. A timeout on a spare counts against the transport as on a fresh dial. The server's `HANDSHAKE_TIMEOUT` must be above 10 s, the oldest a spare gets, or the server closes spares before they are used; the server warns about it at start. The client's minute summary reports `prewarm_used` (the server answered the greeting on a spare) and `prewarm_wasted`. A 2.4 server counts an unused spare in `s5core_obfs_idle_closes_total` and does not drain it; a 2.3 server counts it as `eof_before_frame`, and its drain ends at once on the same end of stream. Neither counts it against the source. `false` dials every tunnel as before. |
 | `SHUTDOWN_TIMEOUT` | Duration | `10s` | Grace period for existing client sessions after the local listener stops accepting. Remaining sockets close when the period expires. `0` gives no grace. |
 | `UDP_TUNNEL_TCP_TUNING` | Boolean | `true` | The client half of the server setting of the same name: the same socket options on the tunnel that carries a UDP association, for the client-to-server direction. On an older kernel, as on many routers, only `TCP_THIN_LINEAR_TIMEOUTS` applies. |
 | `OBFS_TFO` | Boolean | `false` | Sends the first write of an obfs tunnel - the opening, the greeting and the request - in its SYN (TCP Fast Open, `TCP_FASTOPEN_CONNECT`, Linux 4.11 and newer), which saves a round trip of every setup. It works from the second connection to a node on: the first fetches the server's cookie. The server needs `OBFS_TFO=true` as well, and the client's `net.ipv4.tcp_fastopen` the client bit (`1`, the kernel default; a value without it is said at startup in a WARN line). With a cookie the connect returns before the handshake, and the SYN leaves with the first write: a node that is down is still reported at the `dial` phase, without the hint about the PSK and the clock, and the wait for its SYN-ACK is bounded by `DIAL_TIMEOUT`. For the same reason a name with several addresses is not tried address by address once the kernel holds a cookie for the first one: that address is taken whether it answers or not. Some paths drop SYNs with data, and Linux does not stop sending them by itself: it records a lost SYN per destination without reading the record, and its global switch-off is disabled since 5.14 (`net.ipv4.tcp_fastopen_blackhole_timeout_sec = 0`). The client does: a node where a SYN sent with a cookie went unanswered and was sent again without its data (`tcpi_fastopen_client_fail`, Linux 5.5 and newer), or where such a connection did not reach the server at all, is dialled without Fast Open for 10 minutes, with one INFO line that says which of the two it was. A server whose key changed (a new container, a new network namespace) takes the SYN without its data and hands out a new cookie; that is not counted, and the next SYN carries data again. A kernel older than 5.5 does not tell the two apart, and there any SYN with a cookie whose data was not acknowledged counts. One lost SYN also reads as a retransmit, so one loss on the path rests Fast Open to the node for 10 minutes. With `OBFS_SPLIT_OPENING=true` the SYN carries the opening alone and the frames wait for the handshake, so the round trip is not saved. Off by default and meant for a field measurement; the limitations for stealth (the cookie in the clear SYN links the client's connections, the filter numbers were taken without data in a SYN) are in [stealth](../field/stealth.md#tcp-fast-open-obfs_tfo-ограничения). On Windows, macOS and an older kernel (a router on 4.9) the client dials without it and writes one DEBUG line. At DEBUG level every `CONNECT` tunnel says whether its SYN carried data (`syn_data`). The WebSocket transport is not affected. |
@@ -283,6 +341,7 @@ behaviour: `Config.DenyPrivateDest` is false unless the application sets it.
 | `TRANSPORT_COOLDOWN` | Duration | `5m` | In `auto` mode, how long to prefer the other configured transport after a qualifying setup failure. `0` disables this cooldown. Server advice still applies. |
 | `OBFS_FORMAT` | String | `auto` | The obfuscation wire format. `auto` and `v1` both mean the current one ([docs/veil-spec.md](../veil-spec.md)). `legacy` was removed in 2.2 and stops the client at startup; a fleet still on 1.x servers migrates through 2.1 - [docs/field/migration.md](../field/migration.md). |
 | `LOG_LEVEL` | String | `info` | Same as on the server, including `SIGHUP` reload. On a router, where restarting the client drops every live connection, this is the only way to look at a failure while it is happening. |
+| `LOG_PRIVACY` | String | `normal` | `minimal` also applies to the client console and `LOG_FILE`. It omits targets, server addresses, accounts, connection IDs and free-form errors. [Scope and retention](log-privacy.md). |
 | `LOG_FILE` | String | *Empty* | Writes the log as JSON to this file at `LOG_LEVEL`, and to the console only as short text at `LOG_CONSOLE_LEVEL`. At every start the previous file moves to `archive/` next to it, so each run has a file of its own; within a run the file rotates at `LOG_MAX_SIZE_MB`. The rotation is the client's own, which also works on Windows; there the file, its archive and a directory the client creates for them are open only to the client's account, `SYSTEM` and `Administrators`. Empty keeps the old behaviour: JSON on stdout. |
 | `LOG_KEEP` | Integer | `40` | Archived files kept in `archive/`, runs and in-run rotations together. `0` keeps all. |
 | `LOG_MAX_SIZE_MB` | Integer | `10` | Size at which the log file rotates within a run. `0` turns it off. |
@@ -312,6 +371,51 @@ Before using a spare connection on Windows, the client checks whether the peer h
 > naming the destination and the phase that expired: `dial`, `greeting`, `auth`,
 > `connect` or `connect_reply`. An explicit credential refusal is `auth_rejected`; it confirms a completed encrypted SOCKS5 exchange and is not evidence that UDP or the tunnel format failed.
 
+### Gaming listeners
+
+Set `GAME_PROFILE` only on a dedicated client listener. The default is
+empty. Each profile applies to every connection on that listener, so
+keep bulk transfers and general browsing on the usual port. The client
+does not identify games by process name. For example, use the normal
+credentials and server settings in a second client with these overrides.
+
+```dotenv
+CLIENT_LISTEN_ADDR=127.0.0.1:1085
+GAME_PROFILE=low-latency
+```
+
+Both profiles enable native UDP even if `UDP_NATIVE` is false. Use a
+server with `UDP_PORT` enabled. Until the path is verified, or with a
+TCP-only peer, datagrams use the encrypted stream. A datagram above the
+verified native limit uses that stream from the first packet. This trades
+the default size-probe drops for possible TCP ordering delays. The client
+adds no WebSocket jitter, including jitter suggested by the server.
+The server controls its own outgoing frames.
+
+| Value | Behavior while playing |
+| --- | --- |
+| `low-latency` | On a short-RTT path probe active UDP every 200-250 ms. Use the stream temporarily after at least 400 ms of silence and two overdue probes. Require three missed probes spanning at least 600 ms and three smoothed round trips before declaring the path lost. Drop outgoing datagrams that waited over 80 ms in a native association's fallback queue. A compatible server uses [80 ms for recovery](../design/capability-negotiation.md) only after a reply has waited over 250 ms on that association. A frame already being written must finish. |
+| `stable-route` | Disable the search for faster source ports, overriding `UDP_NATIVE_ROUTE_CANDIDATES`. Keep the normal probe cadence, loss decision and 250 ms queue limit. This profile rejects `INGRESS_CAROUSEL=true`. |
+
+During active traffic both profiles retry a failed UDP path at least
+every two seconds. Idle associations keep the ordinary backoff. TCP
+games continue using their own CONNECT streams. Neither profile moves
+an established stream between servers or guarantees a stable public IP.
+
+With ordered `INGRESS_FALLBACKS`, `low-latency` limits an obfs TCP dial
+to 1.25 seconds. A shorter configured dial timeout wins. The profile
+keeps the normal authentication budget for follow-up health checks.
+WebSocket, carousel and single-address dials keep the normal limits.
+Unset `GAME_PROFILE` to restore the usual listener behavior.
+Compare with `scripts/matrix/plans/game-profiles.toml` before deployment.
+The profile only changes how the tunnel responds to trouble. In a
+64 Hz loopback matrix with 50 ms link RTT, an artificial 12 s UDP
+outage produced a 595 ms maximum gap with `low-latency` and 1187 ms
+with normal native UDP in one run. All three profiles still saw
+roughly 743 ms p99 RTT behind a saturated 3 Mbit/s uplink with a
+256 KiB FIFO. Check queueing at the bottleneck when the game lags
+even with zero packet loss.
+
 ### Ingress failover and carousel
 
 Use one selection mode. Failover starts at `SERVER_ADDR` and keeps a working
@@ -324,6 +428,10 @@ Both modes require a literal IPv4 or IPv6 address and a nonzero port in
 `WS_URL`. Set `SERVER_NAME` to the certificate's DNS name when needed. Set
 `WS_HOST` separately if the front requires a specific HTTP Host header.
 Alternate IPs keep the original ports, path and TLS/HTTP identity.
+
+For a whole-host outage, use [two independent clients behind a Mihomo
+fallback group](../../examples/mihomo/README.md). Each server retains
+its own credentials. Only new connections can choose a different exit.
 
 Example client profile additions for a WSS carousel. Both IPs must reach the
 same deployment and use the same WSS port, path and TLS identity.
@@ -340,7 +448,37 @@ INGRESS_IPS=192.0.2.10,192.0.2.11
 
 For example, set `SERVER_ADDR=192.0.2.10:28479` and `INGRESS_FALLBACKS=192.0.2.11,192.0.2.12` when all three addresses lead to the same server. In full-tunnel mode each address needs a route through the physical uplink. The bundled Windows launcher installs these routes for IPv4 addresses.
 
-With failover enabled, a failed tunnel dial, greeting or authentication exchange can start a check of the selected transport. Concurrent failures on that transport share the check. A probe has 1.5 seconds to open a fresh session and complete the encrypted SOCKS greeting and any password check. It then closes without requesting a destination. Two failed probes on the active address start a search through the backups. The first one to pass becomes active for that transport. An explicit SOCKS credential refusal pauses automatic probes on both transports for ten minutes. Applications can still connect during that pause.
+With ordered IP failover, the TCP connection has up to 1.5 seconds to
+open. With the default timeouts the initial dial including TLS and HTTP
+upgrade still has up to 7.5 seconds. Shorter dial limits still apply.
+Each follow-up check gives TCP up to 500 ms within a total budget of
+1.5 seconds for obfs and 2 seconds for WebSocket with its additional
+handshake. A high-latency path can miss these limits. Single
+endpoints and the carousel keep their configured dial limits.
+
+After two failed checks of the active IP the client tests alternates in
+order. Only the request that initiated the check can take the authenticated
+alternate connection. Its request must still be unsent, and the original
+setup deadline still applies. Other callers share the route decision and
+open separate connections. A shared check can finish after the caller
+leaves. A canceled dial does not trigger a check.
+See the [full-tunnel observations](../benchmarks/dns-ingress-2026-12-21.md#full-tunnel-follow-up).
+
+Literal ingress IPs let the tunnel start without DNS. Applications that
+resolve locally still need a working resolver. Use SOCKS5 remote name
+resolution (for example, `curl --socks5-hostname`) when the exit should
+resolve the destination. An exit-side lookup failure does not rotate ingress.
+For applications using system DNS, see the optional loopback
+[s5dns and mosdns forwarders](../../examples/dns/README.md). The standalone
+`s5dns` command shares resolver health across queries and switches back
+after two successful probes. Neither forwarder is started by the client.
+
+A failed tunnel dial, greeting or authentication exchange can start a
+check of the selected transport. A probe verifies the SOCKS greeting and
+any password without requesting a destination. Unclaimed probes close.
+The first alternate to pass becomes active for that transport. An explicit
+SOCKS credential refusal pauses automatic probes on both transports for
+ten minutes. Applications can still connect during that pause.
 
 Existing TCP streams and UDP associations keep their original connection. A new request can retry once on a confirmed backup if its initial dial failed before sending the request. The client stays on a working backup until that address fails.
 

@@ -363,7 +363,19 @@ func (a *plainAssociation) fromTargets() {
 // carrying that forward would accumulate one layer per packet.
 func (s *Server) allowDatagram(ctx context.Context, q *datagramQuestion) bool {
 	_, allowed := s.config.Rules.Allow(ctx, &q.req)
-	return allowed
+	// Some clients encode literal IPs as SOCKS domain names. Keep the
+	// original spelling for rules, then skip the DNS queue for those IPs.
+	// Custom resolvers retain control over every name they receive.
+	if !allowed || q.dest.FQDN == "" {
+		return allowed
+	}
+	if _, standard := s.config.Resolver.(DNSResolver); standard {
+		ip, egress := net.ParseIP(q.dest.FQDN), s.config.EgressIP
+		if ip != nil && (egress == nil || (ip.To4() != nil) == (egress.To4() != nil)) {
+			q.dest.IP, q.dest.FQDN = ip, ""
+		}
+	}
+	return true
 }
 
 // datagramQuestion is the Request allowDatagram puts to the rules, made once
@@ -554,8 +566,7 @@ func (m *udpMeter) flush() {
 // session records why.
 func (s *Server) endOfAssociation(req *Request, st SessionStatus) error {
 	req.session.Exhaust(st.AccountState())
-	s.config.Logger.Debug("socks: udp association ended by its account",
-		"username", extractUsername(req), "status", st)
+	s.config.Logger.Debug("socks: udp association ended by its account", "status", st)
 	return ErrSessionNotAllowed
 }
 
@@ -705,8 +716,17 @@ func (s *Server) handleUDPTcpmux(ctx context.Context, conn conn, req *Request) e
 			s.udpDrop(req, UDPDropPrivate)
 			return true
 		}
+		if s.config.UDPFastEgressRetry && egress.recvCount() == 0 && egress.rotations() == 0 &&
+			egress.retryFirstPort(dest, time.Now()) {
+			s.config.Logger.Debug("socks: rotated udp egress socket for a short probe", "rotation", 1)
+		}
 		socket := egress.current()
 		nw, err := socket.WriteToUDPAddrPort(payload, dest)
+		if nw == 0 && errors.Is(err, net.ErrClosed) && egress.replaced(socket) {
+			// A timer rotated the socket between current and WriteTo.
+			socket = egress.current()
+			nw, err = socket.WriteToUDPAddrPort(payload, dest)
+		}
 		if err != nil {
 			s.udpTargetWriteError(req, err)
 			return true
@@ -862,6 +882,10 @@ func (t *udpTunnel) startFallback() *udpMeter {
 		}
 		return nil
 	})
+	if short := t.s.config.ShortUDPQueue; short != nil && short(t.tcpConn) {
+		t.fallback.recoverAge = GameQueueAge
+		t.s.config.Logger.Debug("Selected short UDP reply queue", "recovery_age", GameQueueAge)
+	}
 	t.fallback.Count(&t.count.Drops)
 	return tcpMeter
 }
@@ -891,7 +915,7 @@ func (t *udpTunnel) answers() {
 			t.stop(fmt.Errorf("udp socket read error: %w", err))
 			return
 		}
-		egress.replied(s.config.Logger)
+		egress.replied(c, s.config.Logger)
 		s.udpTargetIn(req)
 
 		// Length prefix, header and payload are written into one pooled

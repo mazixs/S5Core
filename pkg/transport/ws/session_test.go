@@ -74,6 +74,24 @@ func TestDialerResumptionAndTrustIsolation(t *testing.T) {
 	}
 }
 
+func TestSameEndpointDialersKeepSeparateSessions(t *testing.T) {
+	url, roots, _, _ := wssEcho(t)
+	opts := DialOpts{URL: url, RootCAs: roots}
+	first, second := NewDialer(opts), NewDialer(opts)
+	for i, d := range []*Dialer{first, first, second, second, NewDialer(opts)} {
+		c, err := d.DialContext(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		state := c.ws.UnderlyingConn().(*tls.Conn).ConnectionState()
+		resumed := echoTicket(t, c)
+		t.Logf("connection %d version=%s exchange=%s resumed=%t", i, tls.VersionName(state.Version), state.CurveID, resumed)
+		if resumed != (i == 1 || i == 3) {
+			t.Fatalf("unexpected session reuse on connection %d", i)
+		}
+	}
+}
+
 func BenchmarkWSSHandshake(b *testing.B) {
 	for _, cache := range []bool{false, true} {
 		name := "full"

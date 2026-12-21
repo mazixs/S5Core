@@ -77,6 +77,7 @@ type params struct {
 	// keeps the kernel's timer, for a path where that turns out better.
 	UDPTunnelTCPTuning     bool          `env:"UDP_TUNNEL_TCP_TUNING" envDefault:"true"`
 	UDPPort                string        `env:"UDP_PORT" envDefault:""`
+	UDPFastEgressRetry     bool          `env:"UDP_FAST_EGRESS_RETRY" envDefault:"false"`
 	UDPDiagnosticsInterval time.Duration `env:"UDP_DIAGNOSTICS_INTERVAL" envDefault:"0"`
 	// WebSocket-over-TLS stealth transport. Until these were read here, about
 	// 700 lines of working transport code were reachable only from the SDK,
@@ -147,7 +148,12 @@ func loadConfig() (params, error) {
 }
 
 func main() {
-	defer diagnostics.Start()()
+	stopProfiles, err := diagnostics.Start()
+	if err != nil {
+		slog.Error("Failed to start profiling", "error", err)
+		os.Exit(1)
+	}
+	defer stopProfiles()
 	logger, levelErr := logging.Setup(os.Stdout)
 	if levelErr != nil {
 		slog.Warn("Invalid LOG_LEVEL, falling back to info", "error", levelErr)
@@ -304,6 +310,7 @@ func setupServer(cfg params, telemetry *s5server.Telemetry, logger *slog.Logger)
 		ObfsTFO:                cfg.ObfsTFO,
 		WSEarlyData:            cfg.WSEarlyData,
 		UDPDiagnosticsInterval: cfg.UDPDiagnosticsInterval,
+		UDPFastEgressRetry:     cfg.UDPFastEgressRetry,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize server: %w", err)

@@ -117,6 +117,32 @@ func fetch(t *testing.T, client *http.Client, rawurl string) fetched {
 	return fetched{status: resp.StatusCode, body: string(body), header: resp.Header}
 }
 
+func TestUpstreamUsesHTTP11(t *testing.T) {
+	site := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Proto != "HTTP/1.1" || r.TLS.NegotiatedProtocol != "http/1.1" {
+			t.Errorf("upstream received %s over %q", r.Proto, r.TLS.NegotiatedProtocol)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	site.EnableHTTP2 = true
+	site.TLS = &tls.Config{NextProtos: []string{"h2", "http/1.1"}}
+	site.StartTLS()
+	defer site.Close()
+	target, err := url.Parse(site.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := newDecoyProxy(target, nil)
+	tr := proxy.Transport.(*http.Transport)
+	tr.TLSClientConfig.RootCAs = site.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+	defer tr.CloseIdleConnections()
+	w := httptest.NewRecorder()
+	proxy.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+	if w.Code != http.StatusNoContent {
+		t.Fatal(w.Code)
+	}
+}
+
 // The tunnel's path must answer a plain GET exactly the way any other
 // unknown path does. This is the whole point of the task: an endpoint found
 // by asking for it is not hidden.

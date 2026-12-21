@@ -160,14 +160,18 @@ func NewServerWithOptions(cfg Config, opts ServerOptions) (*Server, error) {
 	nativeCounters := new(socks5.NativeCounters)
 	udpCounters := new(socks5.UDPRelayCounters)
 	socks5conf := &socks5.Config{
-		Logger:                 cfg.Logger,
-		Dial:                   cfg.Dial,
-		BindIP:                 net.ParseIP(cfg.ListenIP),
-		EgressIP:               net.ParseIP(opts.EgressIP),
-		DenyPrivateDest:        cfg.DenyPrivateDest,
-		NativeCounters:         nativeCounters,
-		UDPRelayCounters:       udpCounters,
+		Logger:           cfg.Logger,
+		Dial:             cfg.Dial,
+		BindIP:           net.ParseIP(cfg.ListenIP),
+		EgressIP:         net.ParseIP(opts.EgressIP),
+		DenyPrivateDest:  cfg.DenyPrivateDest,
+		NativeCounters:   nativeCounters,
+		UDPRelayCounters: udpCounters,
+		ShortUDPQueue: func(c net.Conn) bool {
+			return obfs.NegotiatedCapabilitiesOf(c)&obfs.CapShortUDPQueue != 0
+		},
 		UDPDiagnosticsInterval: opts.UDPDiagnosticsInterval,
+		UDPFastEgressRetry:     opts.UDPFastEgressRetry,
 		OnUDPReport:            udpReportHook(logger, opts.UDPDiagnosticsInterval),
 		// A node without UDP_PORT, or a listener without obfs keys, answers
 		// 0x84 with port 0: the client then stays on 0x83 without another
@@ -413,7 +417,7 @@ func (s *Server) rebuildMembers() error {
 		return fmt.Errorf("failed to rebuild the tunnel member directory: %w", err)
 	}
 	if clashes := s.members.Collisions(); len(clashes) > 0 {
-		s.logger.Error("Tunnel keys collide", "detail", clashes)
+		s.logger.Error("Tunnel keys collide", "count", len(clashes))
 	}
 	return nil
 }
@@ -629,9 +633,9 @@ func (s *Server) Start(ctx context.Context) (err error) {
 	run := &serverRun{ctx: runCtx, cancel: cancel, done: make(chan struct{})}
 	s.run, s.running = run, true
 	s.started = time.Now()
-	s.stopped.Store(false)
 	s.boot.Store(logging.NewBoot())
 	s.mu.Lock()
+	s.stopped.Store(false)
 	s.pipelines, s.obfsListen, s.wsListen = nil, nil, nil
 	s.mu.Unlock()
 	s.lifeMu.Unlock()
@@ -739,10 +743,15 @@ func (s *Server) Start(ctx context.Context) (err error) {
 
 	plain := newListenerPipeline(l, TransportPlain, s.cfg, s.cfg.Telemetry, limiter, s.sessions)
 
-	s.logger.Info("Start listening proxy service (plain SOCKS5)", "address", listenAddr)
+	s.logger.Info("Start listening proxy service (plain SOCKS5)", "address", l.Addr().String())
 	serve(plain)
 
-	// Start obfuscated listener on a separate port if enabled
+	var udpCapabilities uint16
+	if s.cfg.UDPPort != "" {
+		udpCapabilities = obfs.CapShortUDPQueue
+	}
+
+	// Start obfuscated listener on a separate port if enabled.
 	if s.cfg.ObfsEnabled && s.cfg.ObfsPort != "" {
 		obfsAddr := s.listenAddr(s.cfg.ObfsPort)
 
@@ -755,7 +764,7 @@ func (s *Server) Start(ctx context.Context) (err error) {
 		s.mu.Unlock()
 
 		ol := newListenerPipeline(obfsListen, TransportObfs, s.cfg, s.cfg.Telemetry, limiter, s.sessions).
-			withAdvice(s.currentAdvice, 0).
+			withAdvice(s.currentAdvice, udpCapabilities).
 			withObfs(s.obfsConfig(TransportObfs))
 
 		s.logger.Info("Obfuscation ENABLED on separate port",
@@ -766,7 +775,7 @@ func (s *Server) Start(ctx context.Context) (err error) {
 			"tfo", s.opts.ObfsTFO,
 		)
 		serve(ol)
-	} else {
+	} else if !s.cfg.WSEnabled {
 		s.logger.Warn("Obfuscation DISABLED - only plain SOCKS5 is available")
 	}
 
@@ -806,14 +815,18 @@ func (s *Server) Start(ctx context.Context) (err error) {
 		}
 		wl := newListenerPipeline(tdl, TransportWS, s.cfg, s.cfg.Telemetry, limiter, s.sessions).
 			withShaper(s.cfg.WSMinFrame, s.cfg.WSMaxFrame, s.cfg.WSMaxJitter).
-			withAdvice(s.currentAdvice, capabilities).
+			withAdvice(s.currentAdvice, capabilities|udpCapabilities).
 			withObfs(s.obfsConfig(TransportWS))
 
 		s.mu.Lock()
 		s.wsListen = tdl
 		s.mu.Unlock()
 
-		s.logger.Info("WebSocket stealth transport ENABLED", "ws_addr", wsAddr)
+		if s.cfg.WSCertFile == "" {
+			s.logger.Warn("WebSocket backend expects TLS at a trusted local reverse proxy", "ws_addr", wsAddr)
+		} else {
+			s.logger.Info("WebSocket stealth transport ENABLED", "ws_addr", wsAddr)
+		}
 		serve(wl)
 	}
 
@@ -1040,14 +1053,21 @@ func (s *Server) shutdownListeners() {
 	s.wg.Wait()
 }
 
-// WSAddr returns the network address of the WebSocket stealth listener,
-// or empty string if WS is not enabled.
-func (s *Server) WSAddr() string {
+// ListenerAddr returns the actual address bound for TransportPlain,
+// TransportObfs or TransportWS. It is empty before the listener starts,
+// after the run ends and for unknown or disabled transports.
+func (s *Server) ListenerAddr(transport string) string {
 	s.mu.Lock()
-	wsL := s.wsListen
-	s.mu.Unlock()
-	if wsL != nil {
-		return wsL.Addr().String()
+	defer s.mu.Unlock()
+	if !s.stopped.Load() {
+		for _, p := range s.pipelines {
+			if p.transport == transport {
+				return p.Addr().String()
+			}
+		}
 	}
 	return ""
 }
+
+// WSAddr returns the currently bound WebSocket address.
+func (s *Server) WSAddr() string { return s.ListenerAddr(TransportWS) }

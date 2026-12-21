@@ -6,7 +6,29 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
+
+func TestWindowsStreamTimeoutOnSocket(t *testing.T) {
+	c, peer := tcpPair(t)
+	const timeout = 45 * time.Second
+	if err := ForStream(netConnWrapper{c}, timeout); err != nil {
+		t.Fatal(err)
+	}
+	var ms int
+	if err := control(c, func(fd uintptr) error {
+		var err error
+		ms, err = windows.GetsockoptInt(windows.Handle(fd), windows.IPPROTO_TCP, windows.TCP_MAXRTMS)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if ms != int(timeout.Milliseconds()) {
+		t.Fatalf("TCP_MAXRTMS = %d ms, want %d", ms, timeout.Milliseconds())
+	}
+	exchange(t, c, peer, 1000)
+}
 
 func TestTCPInfoV0MapsItsFields(t *testing.T) {
 	var b tcpInfoV0
@@ -26,6 +48,20 @@ func TestTCPInfoV0MapsItsFields(t *testing.T) {
 	}
 	if got := decodeTCPInfoV0(&b); got != want {
 		t.Fatalf("decoded %+v, want %+v", got, want)
+	}
+}
+
+func TestTCPInfoV1AddsSendLimitsToV0(t *testing.T) {
+	var b tcpInfoV1
+	binary.LittleEndian.PutUint32(b[36:], 12345)
+	binary.LittleEndian.PutUint32(b[92:], 1<<31)
+	binary.LittleEndian.PutUint32(b[108:], 2)
+	binary.LittleEndian.PutUint32(b[124:], 13)
+	got := decodeTCPInfoV1(&b)
+	if !got.Known(CounterSendWindow|CounterReceiveWindowLimited|CounterCongestionLimited|CounterApplicationLimited) ||
+		got.Has&(CounterBusyTime|CounterSendBufferLimited) != 0 || got.SendWindow != 12345 ||
+		got.ReceiveWindowLimitedMicros != (1<<31)*1000 || got.CongestionLimitedMicros != 2000 || got.ApplicationLimitedMicros != 13000 {
+		t.Fatalf("decoded %+v", got)
 	}
 }
 

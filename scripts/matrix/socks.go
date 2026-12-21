@@ -45,7 +45,7 @@ func readReply(c net.Conn) (*net.UDPAddr, error) {
 	if _, err := io.ReadFull(c, h[:]); err != nil {
 		return nil, err
 	}
-	if h[0] != 5 || h[1] != 0 {
+	if h[0] != 5 || h[1] != 0 || h[2] != 0 {
 		return nil, fmt.Errorf("socks reply %d", h[1])
 	}
 	var ip net.IP
@@ -58,6 +58,9 @@ func readReply(c net.Conn) (*net.UDPAddr, error) {
 		var n [1]byte
 		if _, err := io.ReadFull(c, n[:]); err != nil {
 			return nil, err
+		}
+		if n[0] == 0 {
+			return nil, errors.New("empty SOCKS5 reply domain")
 		}
 		if _, err := io.ReadFull(c, make([]byte, n[0])); err != nil {
 			return nil, err
@@ -98,6 +101,14 @@ func dialer(socks string) func(ctx context.Context, network, addr string) (net.C
 		return d.DialContext
 	}
 	return func(ctx context.Context, _, addr string) (net.Conn, error) {
+		host, ps, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		port, err := strconv.Atoi(ps)
+		if err != nil || port < 1 || port > 65535 || host == "" || len(host) > 255 {
+			return nil, errors.New("invalid SOCKS5 destination")
+		}
 		c, err := d.DialContext(ctx, "tcp", socks)
 		if err != nil {
 			return nil, err
@@ -107,8 +118,6 @@ func dialer(socks string) func(ctx context.Context, network, addr string) (net.C
 		}
 		stop := context.AfterFunc(ctx, func() { _ = c.SetDeadline(time.Now()) })
 		defer stop()
-		host, ps, _ := net.SplitHostPort(addr)
-		port, _ := strconv.Atoi(ps)
 		if err := socksGreet(c); err != nil {
 			_ = c.Close()
 			return nil, err
@@ -191,9 +200,12 @@ func listenPacket(ctx context.Context, socks string) (net.PacketConn, error) {
 		return fail(ctx.Err())
 	}
 	_ = ctl.SetDeadline(time.Time{})
-	if relay.IP == nil || relay.IP.IsUnspecified() {
-		h, _, _ := net.SplitHostPort(socks)
-		relay.IP = net.ParseIP(h)
+	if relay.Port == 0 || relay.IP == nil {
+		return fail(errors.New("SOCKS5 measurement requires an IP relay with a nonzero port"))
+	}
+	if relay.IP.IsUnspecified() {
+		peer := ctl.RemoteAddr().(*net.TCPAddr)
+		relay.IP, relay.Zone = peer.IP, peer.Zone
 	}
 	return &socksPacketConn{udp: udp, relay: relay, ctl: ctl, rbuf: make([]byte, 65535), wbuf: make([]byte, 0, 65535)}, nil
 }
@@ -216,12 +228,16 @@ func (p *socksPacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 
 func (p *socksPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 	for {
-		n, _, err := p.udp.ReadFromUDP(p.rbuf)
+		n, peer, err := p.udp.ReadFromUDPAddrPort(p.rbuf)
 		if err != nil {
 			return 0, nil, err
 		}
+		relay := p.relay.AddrPort()
+		if peer.Port() != relay.Port() || peer.Addr().Unmap() != relay.Addr().Unmap() {
+			continue
+		}
 		d := p.rbuf[:n]
-		if len(d) < 10 || d[2] != 0 {
+		if len(d) < 10 || d[0] != 0 || d[1] != 0 || d[2] != 0 {
 			continue
 		}
 		var src *net.UDPAddr

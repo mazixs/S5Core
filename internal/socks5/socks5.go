@@ -105,6 +105,8 @@ type Config struct {
 	// sooner (internal/tcptune). This package does not know what the
 	// connection is made of, so it only says when.
 	OnUDPTunnel func(conn net.Conn)
+	// ShortUDPQueue reports whether both peers selected a short reply queue.
+	ShortUDPQueue func(net.Conn) bool
 	// OnAssociationEnd, when set, hears of every UDP association that
 	// opened, once, when it ends: its kind (AssociationPlain,
 	// AssociationTunnel, AssociationNative) and how it ended (EndedBy...).
@@ -130,7 +132,9 @@ type Config struct {
 	// UDPDiagnosticsInterval enables temporary Debug reports without addresses.
 	// Zero disables reporting; positive intervals must be at least one second.
 	UDPDiagnosticsInterval time.Duration
-	OnUDPReport            func(net.Conn, UDPRelaySnapshot, UDPRelaySnapshot)
+	// UDPFastEgressRetry allows an early first rotation for game probes.
+	UDPFastEgressRetry bool
+	OnUDPReport        func(net.Conn, UDPRelaySnapshot, UDPRelaySnapshot)
 
 	// DenyPrivateDest refuses a destination that is the server's own machine
 	// or the network behind it (see privateDestination), by whatever name or

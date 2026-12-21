@@ -1,6 +1,7 @@
 package tlsdecoy
 
 import (
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -108,7 +109,7 @@ func newDecoyProxy(target *url.URL, logger *slog.Logger) *httputil.ReverseProxy 
 			IdleConnTimeout:       upstreamIdleTimeout,
 			MaxIdleConns:          upstreamMaxIdleConns,
 			MaxIdleConnsPerHost:   upstreamMaxIdleConns,
-			ForceAttemptHTTP2:     true,
+			TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}},
 		},
 	}
 }

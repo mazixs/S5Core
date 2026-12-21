@@ -5,6 +5,7 @@ import (
 	"context"
 	"log/slog"
 	"net"
+	"net/netip"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -28,6 +29,64 @@ func TestARotatingSocketOpensAndCloses(t *testing.T) {
 	}
 	if err := e.Close(); err != nil {
 		t.Fatalf("second Close: %v", err)
+	}
+}
+
+func TestEarlyEgressRetry(t *testing.T) {
+	target := netip.MustParseAddrPort("192.0.2.1:1234")
+	other := netip.MustParseAddrPort("192.0.2.2:1234")
+	for _, tt := range []struct {
+		name    string
+		next    netip.AddrPort
+		replied bool
+		want    bool
+	}{
+		{"silent", target, false, true},
+		{"shared", other, false, false},
+		{"answered", target, true, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			e, err := newRotatingUDP(net.IPv4zero)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer e.Close()
+			old := e.current()
+			if e.retryFirstPort(target, time.Now()) {
+				t.Fatal("rotated before the first send")
+			}
+			e.sentToTarget(old)
+			e.sentToTarget(old)
+			late := e.firstSend.Add(650 * time.Millisecond)
+			if e.retryFirstPort(tt.next, late) {
+				t.Fatal("rotated after just two sends")
+			}
+			e.sentToTarget(old)
+			if e.retryFirstPort(target, late.Add(-time.Nanosecond)) {
+				t.Fatal("rotated before the reply window")
+			}
+			if tt.replied {
+				e.gotReply(old)
+			}
+			if ok := e.retryFirstPort(target, late); ok != tt.want {
+				t.Fatalf("rotation %v, want %v", ok, tt.want)
+			}
+			if !tt.want {
+				return
+			}
+			if e.current() == old || e.gotReply(old) || e.recvCount() != 0 {
+				t.Fatal("late packet from the retired socket pinned a silent replacement")
+			}
+			for range 3 {
+				e.sentToTarget(e.current())
+			}
+			if e.retryFirstPort(target, e.firstSend.Add(time.Second)) {
+				t.Fatal("took more than one early retry")
+			}
+			if !e.gotReply(e.current()) || e.rotations() != 1 {
+				t.Fatal("did not preserve the new socket")
+			}
+		})
 	}
 }
 
@@ -58,7 +117,7 @@ func TestTheRotationGate(t *testing.T) {
 		t.Fatal("did not arm although dead")
 	}
 	// A single reply disarms it for good.
-	e.gotReply()
+	e.gotReply(e.current())
 	if e.deadLongEnough(now) {
 		t.Fatal("still armed after a reply")
 	}
@@ -129,10 +188,10 @@ func TestOnlyTheFirstReplyIsTheFirst(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer e.Close()
-	if !e.gotReply() {
+	if !e.gotReply(e.current()) {
 		t.Fatal("the first reply was not reported as the first")
 	}
-	if e.gotReply() {
+	if e.gotReply(e.current()) {
 		t.Fatal("the second reply was reported as the first")
 	}
 	if e.recvCount() != 2 {
@@ -178,7 +237,7 @@ func TestTheWatcherRotatesUntilAReplyComes(t *testing.T) {
 			// Simulate a reply arriving on the fresh socket, which must stop
 			// the watcher after this one rotation.
 			rotations.Add(1)
-			e.gotReply()
+			e.gotReply(e.current())
 		})
 		close(done)
 	}()
@@ -246,7 +305,7 @@ func TestTheFirstReplyAfterARotationIsOneInfoLine(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer quiet.Close()
-	quiet.replied(log)
+	quiet.replied(quiet.current(), log)
 	if buf.Len() != 0 {
 		t.Fatalf("a reply without a rotation logged: %s", buf.String())
 	}
@@ -261,8 +320,8 @@ func TestTheFirstReplyAfterARotationIsOneInfoLine(t *testing.T) {
 	if ok, err := e.rotate(e.firstSend.Add(udpRotateWindow)); !ok || err != nil {
 		t.Fatalf("rotate: ok=%v err=%v", ok, err)
 	}
-	e.replied(log)
-	e.replied(log)
+	e.replied(e.current(), log)
+	e.replied(e.current(), log)
 	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
 	if len(lines) != 1 {
 		t.Fatalf("got %d lines, want 1: %s", len(lines), buf.String())

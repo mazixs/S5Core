@@ -3,6 +3,7 @@
 package diagnostics
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,7 +26,10 @@ func TestProfilingWritesEveryProfile(t *testing.T) {
 		return
 	}
 	runtime.SetMutexProfileFraction(3)
-	stop := Start()
+	stop, err := Start()
+	if err != nil {
+		t.Fatal(err)
+	}
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	for range 8 {
@@ -48,4 +52,22 @@ func TestProfilingWritesEveryProfile(t *testing.T) {
 			t.Errorf("profile %s missing or empty: %v", name, err)
 		}
 	}
+}
+
+func TestTraceOpenFailureReleasesCPUProfiler(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("S5_PROFILE_DIR", dir)
+	t.Setenv("S5_TRACE", "1")
+	if err := os.WriteFile(filepath.Join(dir, "trace.out"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Start(); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("occupied trace file: %v", err)
+	}
+	t.Setenv("S5_PROFILE_DIR", t.TempDir())
+	stop, err := Start()
+	if err != nil {
+		t.Fatalf("retry profiling: %v", err)
+	}
+	stop()
 }

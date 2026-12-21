@@ -185,16 +185,23 @@ func FuzzApplicationHandshake(f *testing.F) {
 	f.Add(append(append([]byte(nil), greeting...), socks5Ver, socks5.BindCommand, 0, addrIPv4, 0, 0, 0, 0, 0, 0))
 	f.Add(append([]byte{socks5Ver, 3, 0, 1, 2}, socks5Ver, socks5.ConnectCommand, 0, addrFQDN, 0, 0, 80))
 	f.Add([]byte{socks5Ver, 0})
+	f.Add([]byte{socks5Ver, 1, socks5UserPassAuth})
 	f.Add([]byte{socks5Ver})
 	f.Add([]byte{})
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		app := &fuzzAppConn{r: bytes.NewReader(data)}
-		req, cmd, fqdn, err := socks5Handshake(app)
+		req, cmd, fqdn, err := socks5Handshake(app, nil)
 		consumed := len(data) - app.r.Len()
 		answer := app.w.Bytes()
 
 		greetingOK := len(data) >= 2 && data[0] == socks5Ver && data[1] > 0 && len(data) >= 2+int(data[1])
+		if greetingOK && bytes.IndexByte(data[2:2+int(data[1])], socks5NoAuth) < 0 {
+			if err == nil || !bytes.Equal(answer, []byte{socks5Ver, 0xff}) || consumed != 2+int(data[1]) {
+				t.Fatalf("unsupported methods answered with %x after %d bytes: %v", answer, consumed, err)
+			}
+			return
+		}
 		if greetingOK != bytes.HasPrefix(answer, []byte{socks5Ver, socks5Success}) {
 			t.Fatalf("greeting %x answered with %x", data[:min(len(data), 2)], answer)
 		}

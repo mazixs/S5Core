@@ -1,28 +1,30 @@
 #!/usr/bin/env python3
 """Bounded, independent Linux network checks; no tunnel or routing changes.
 
-External DNS replies and TCP connects establish reachability of those targets,
-not delivery of application UDP. Logs contain aliases and numeric counters,
-never DNS answer addresses, configuration, payloads or exception strings.
+External probes require explicit resolver IPs and measure only those targets.
+Logs contain aliases and numeric counters. Answer addresses, configuration,
+payloads and exception strings are omitted.
 """
 import argparse
 import concurrent.futures
 import datetime
+import http.client
+import ipaddress
 import json
 import logging
 import logging.handlers
+import math
 import os
 from pathlib import Path
+import re
 import secrets
 import socket
 import stat
 import struct
 import subprocess
 import time
-import urllib.request
 
 
-TARGETS = (("resolver_a", "192.0.2.200"), ("resolver_b", "192.0.2.202"))
 UDP_COUNTERS = ("InDatagrams", "OutDatagrams", "InErrors", "RcvbufErrors", "SndbufErrors", "NoPorts")
 TCP_COUNTERS = ("RetransSegs", "InErrs", "OutRsts", "AttemptFails", "EstabResets")
 EXT_COUNTERS = ("ListenOverflows", "ListenDrops", "TCPTimeouts", "TCPSynRetrans", "TCPBacklogDrop")
@@ -42,14 +44,48 @@ def dns_query(transaction):
 
 
 def valid_dns_reply(data, query):
-    if len(data) < 12 or data[:2] != query[:2]:
+    if len(data) < len(query) or data[:2] != query[:2]:
         return False
-    flags, questions = struct.unpack("!HH", data[2:6])
-    # A matched, positive answer with the echoed question is evidence of a
-    # round trip. Reject truncation, errors and unrelated/spoofed replies.
-    return (flags & 0x8000 != 0 and flags & 0x020f == 0 and questions == 1
-            and data[12:len(query)] == query[12:] and len(data) >= len(query)
-            and struct.unpack("!H", data[6:8])[0] > 0)
+    flags, questions, answers = struct.unpack_from("!HHH", data, 2)
+    if (flags & 0xfa0f != 0x8000 or questions != 1 or answers == 0
+            or data[12:len(query)] != query[12:]):
+        return False
+    # This monitor asks for one fixed IN A name. Accept its ordinary compressed
+    # and literal answer owners. A count in the header alone is insufficient.
+    owner = query[12:-4]
+    offset = len(query)
+    for _ in range(answers):
+        if data.startswith(b"\xc0\x0c", offset):
+            offset += 2
+        elif data.startswith(owner, offset):
+            offset += len(owner)
+        else:
+            return False
+        if offset + 14 > len(data):
+            return False
+        rtype, rclass, _, size = struct.unpack_from("!HHIH", data, offset)
+        if (rtype, rclass, size) != (1, 1, 4):
+            return False
+        offset += 14
+    return True
+
+
+def resolver_ip(value):
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a literal resolver IP") from None
+    address = getattr(address, "ipv4_mapped", None) or address
+    if ("%" in value or address.is_multicast or address.is_unspecified
+            or str(address) == "255.255.255.255"):
+        raise argparse.ArgumentTypeError("expected an unscoped unicast resolver IP")
+    return str(address)
+
+
+def network_jobs(pool, resolvers, timeout):
+    return [pool.submit(network_check, name, ip, protocol, timeout)
+            for name, ip in zip(("resolver_a", "resolver_b"), resolvers)
+            for protocol in ("dns_udp", "tcp_443")]
 
 
 def network_check(alias, address, protocol, timeout):
@@ -57,7 +93,8 @@ def network_check(alias, address, protocol, timeout):
     started = time.monotonic()
     try:
         kind = socket.SOCK_DGRAM if protocol == "dns_udp" else socket.SOCK_STREAM
-        with socket.socket(socket.AF_INET, kind) as conn:
+        family = socket.AF_INET6 if ":" in address else socket.AF_INET
+        with socket.socket(family, kind) as conn:
             conn.settimeout(timeout)
             conn.connect((address, 53 if protocol == "dns_udp" else 443))
             if protocol == "dns_udp":
@@ -112,7 +149,8 @@ def socket_snapshot(pid, native_port):
     return result
 
 
-def server_snapshot(container, native_port, timeout=2):
+def server_snapshot(container, native_port, timeout=2, resolvers=()):
+    result = {}
     try:
         raw = subprocess.run(["docker", "inspect", "--format",
                               "{{json .State}} {{.RestartCount}}", container],
@@ -130,17 +168,22 @@ def server_snapshot(container, native_port, timeout=2):
             result["network"] = protocol_counters(f"/proc/{pid}/net/snmp") | protocol_counters(f"/proc/{pid}/net/netstat")
             shared = os.stat(f"/proc/{pid}/ns/net").st_ino == os.stat("/proc/self/ns/net").st_ino
             result["shares_host_network"] = shared
-            if not shared:
+            if not shared and resolvers:
                 try:
+                    flags = [part for ip in resolvers for part in ("--resolver", ip)]
                     check = subprocess.run(["nsenter", "--target", str(pid), "--net", "--", "python3",
-                                            str(Path(__file__).resolve()), "--network-only", "--timeout", str(timeout)],
+                                            str(Path(__file__).resolve()), "--network-only", "--timeout", str(timeout),
+                                            *flags],
                                            capture_output=True, text=True, timeout=timeout + 3, check=True)
                     result["external"] = json.loads(check.stdout)
                 except (OSError, ValueError, subprocess.SubprocessError) as err:
                     result["namespace_probe_error"] = error_kind(err)
         return result
-    except (OSError, ValueError, IndexError, subprocess.SubprocessError) as err:
-        return {"error": error_kind(err)}
+    except (OSError, ValueError, IndexError, KeyError, subprocess.SubprocessError) as err:
+        # A process can exit between inspect and the first or last /proc read.
+        # Preserve its last reported start, restart count and state.
+        result["error"] = error_kind(err)
+        return result
 
 
 def host_snapshot():
@@ -163,32 +206,81 @@ def host_snapshot():
     return result
 
 
-def metrics_snapshot(url):
+METRIC_KEYS = {
+    "s5core_native_udp_packets_total": ("outcome",),
+    "s5core_native_udp_queue_drops_total": ("queue",),
+    "s5core_udp_receive_buffer_drops_total": (),
+    "s5core_connections_active": ("transport",),
+    "s5core_udp_relay_datagrams_total": ("stage",),
+    "s5core_native_udp_stream_drops_total": ("reason",),
+    "s5core_native_udp_datagrams_total": ("direction", "path"),
+    "s5core_native_udp_route_events_total": ("event",),
+    "s5core_native_udp_lost_total": (),
+    "s5core_native_udp_late_total": (),
+}
+LABEL_VALUES = {
+    "outcome": {"accepted", "tag", "replay", "auth", "read_error", "probe_ack_write_error", "data_enqueued"},
+    "queue": {"data", "probe_ack"},
+    "transport": {"plain", "obfs", "ws"},
+    "stage": {"client_in", "target_out", "target_in", "client_out"},
+    "reason": {"age", "queue"},
+    "direction": {"to_client", "from_client"},
+    "path": {"native", "tcp_oversize", "tcp_route", "tcp_failed"},
+    "event": {"to_native", "to_tcp", "stale_loss", "stale_heard"},
+}
+
+
+def metric_counters(body):
+    result = {}
+    for row in body.splitlines():
+        if not row.startswith("s5core_"):
+            continue
+        series, _, raw = row.rpartition(" ")
+        name, _, labels = series.partition("{")
+        if name not in METRIC_KEYS:
+            continue
+        # Rebuild the series name from fixed enums. Prometheus may also send
+        # instance, scope, job or other labels unsuitable for a diagnostic log.
+        fields = dict(re.findall(r'(?:^|,)([a-z_]+)="([a-z_]+)"(?=,|})', labels))
+        keys = METRIC_KEYS[name]
+        if any(fields.get(k) not in LABEL_VALUES[k] for k in keys):
+            continue
+        if keys:
+            name += "{" + ",".join(f'{k}="{fields[k]}"' for k in keys) + "}"
+        value = float(raw)
+        if not math.isfinite(value) or value < 0:
+            raise ValueError("invalid metric")
+        result[name] = result.get(name, 0) + value
+    return result
+
+
+def metrics_snapshot(port):
+    # A single loopback HTTP request. No ambient proxy or redirect handling.
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
     try:
-        # This endpoint is explicitly loopback; ambient proxies must not
-        # redirect the probe or expose the metrics to another host.
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(url, timeout=2) as response:
-            body = response.read(1024 * 1024).decode()
-        result = {}
-        prefixes = ("s5core_native_udp_packets_total", "s5core_native_udp_queue_drops_total",
-                    "s5core_udp_receive_buffer_drops_total", "s5core_connections_active",
-                    "s5core_udp_relay_datagrams_total", "s5core_native_udp_stream_drops_total")
-        for row in body.splitlines():
-            if row.startswith(prefixes):
-                key, value = row.rsplit(" ", 1)
-                result[key] = float(value)
-        return {"ok": True, "counters": result}
-    except (OSError, ValueError) as err:
+        conn.request("GET", "/metrics", headers={"Connection": "close"})
+        with conn.getresponse() as response:
+            if response.status != 200:
+                return {"ok": False, "error": "http_status_" + str(response.status)}
+            limit = 1024 * 1024
+            body = response.read(limit + 1)
+            if len(body) > limit or response.length:
+                return {"ok": False, "error": "incomplete_metrics"}
+        counters = metric_counters(body.decode())
+        if not counters:
+            return {"ok": False, "error": "no_matching_metrics"}
+        return {"ok": True, "counters": counters}
+    except (OSError, ValueError, http.client.HTTPException) as err:
         return {"ok": False, "error": error_kind(err)}
+    finally:
+        conn.close()
 
 
 def take_sample(pool, args):
     started = time.monotonic()
-    jobs = [pool.submit(network_check, name, ip, protocol, args.timeout)
-            for name, ip in TARGETS for protocol in ("dns_udp", "tcp_443")]
-    server_job = pool.submit(server_snapshot, args.container, args.native_port, args.timeout)
-    metrics_job = pool.submit(metrics_snapshot, f"http://127.0.0.1:{args.metrics_port}/metrics")
+    jobs = network_jobs(pool, args.resolver, args.timeout)
+    server_job = pool.submit(server_snapshot, args.container, args.native_port, args.timeout, args.resolver)
+    metrics_job = pool.submit(metrics_snapshot, args.metrics_port)
     result = {"time_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
               "host": host_snapshot(), "external": [j.result() for j in jobs],
               "server": server_job.result(), "local_metrics": metrics_job.result()}
@@ -246,6 +338,8 @@ def main():
     parser.add_argument("--container", default="s5core")
     parser.add_argument("--native-port", type=int, default=0)
     parser.add_argument("--metrics-port", type=int, default=8080)
+    parser.add_argument("--resolver", action="append", default=[], type=resolver_ip,
+                        help="opt in to UDP DNS and TCP 443 checks for this IP (up to two)")
     parser.add_argument("--interval", type=float, default=10)
     parser.add_argument("--timeout", type=float, default=2)
     parser.add_argument("--duration", type=float, default=86400)
@@ -253,12 +347,16 @@ def main():
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--network-only", action="store_true")
     args = parser.parse_args()
-    if args.interval < 5 or not 0 < args.timeout <= 5 or args.duration <= 0:
+    if len(args.resolver) > 2 or len(set(args.resolver)) != len(args.resolver):
+        parser.error("provide at most two distinct resolver IPs")
+    if not 0 <= args.native_port <= 65535 or not 1 <= args.metrics_port <= 65535:
+        parser.error("invalid native or metrics port")
+    if (not all(map(math.isfinite, (args.interval, args.timeout, args.duration)))
+            or args.interval < 5 or not 0 < args.timeout <= 5 or args.duration <= 0):
         parser.error("interval must be >=5s, timeout in (0,5], duration >0")
     if args.network_only:
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            jobs = [pool.submit(network_check, name, ip, protocol, args.timeout)
-                    for name, ip in TARGETS for protocol in ("dns_udp", "tcp_443")]
+            jobs = network_jobs(pool, args.resolver, args.timeout)
             print(json.dumps([job.result() for job in jobs]))
         return
     os.umask(0o077)
