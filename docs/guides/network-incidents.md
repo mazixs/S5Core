@@ -35,6 +35,52 @@ check accepts the literal question owner or a pointer to that question
 and one or more complete A records. It does not validate DNSSEC or test
 an application's resolver, DoH, TLS or UDP delivery to a game.
 
+## Checking for an extra hop
+
+A computer can route a server IP to its physical gateway while that
+gateway sends the connection through a different exit. To check for
+this, set `KNOWN_EXIT_IPS=198.51.100.11,2001:db8::11` on the **receiving**
+server, substituting the actual egress addresses of your other nodes.
+The SDK setting is `ServerOptions.KnownExitIPs`. Leave it empty to disable
+the diagnostic. It sends no probes and adds no protocol fields.
+
+The first match on each leg produces a warning once per server instance.
+Track subsequent matches in `s5core_known_exit_matches_total` on the
+metrics endpoint or in netwatch's `local_metrics`. The two series use a
+single label. No peer or account identifiers are added.
+
+- `leg="tcp"` counts each TCP peer once after the configured authentication
+  and request parsing. This includes the TCP control socket for UDP.
+  Destination policy and actual application delivery may still fail.
+- `leg="native"` counts a native association at most once. The server
+  checks the current return address when the client reports hearing a
+  native reply. Brief paths between notifications can be missed.
+
+Compare deltas during an isolated test. A match can also mean shared
+NAT or a planned proxy. A TLS frontend can hide the original TCP peer.
+Zero matches cannot rule out an unknown exit. Inspect the router's
+forwarding policy for **each** ingress IP, TCP port and native UDP port
+before changing routes. The diagnostic never switches a route itself.
+
+On 2026-12-21 five isolated Linux networks hosted a client, a forwarding
+router, two servers and an echo endpoint. Mihomo v1.19.35 ran on the
+client and router. The client always selected its physical gateway for
+the receiving server. The router selectively sent forwarded packets to
+a second S5Core client and exit. Each run carried two TCP streams and
+one native association with 50 exchanges each.
+
+| Forwarded through other exit | TCP matches | Native matches | Echoes per transport |
+| --- | ---: | ---: | ---: |
+| Neither | 0 | 0 | 150/150 |
+| TCP only | 3 | 0 | 150/150 |
+| UDP only | 0 | 1 | 150/150 |
+| Both | 3 | 1 | 150/150 |
+
+Both obfs and WSS gave the same counts. Minimal logging retained one
+warning for each matching leg without the addresses or credentials.
+An obfs run through both hops with the setting empty produced no series
+and no warning. This checks the mechanism on a software router only.
+
 ## What to preserve when it recurs
 
 The [earlier incident report](../reports/node-d-connection-incidents-2026-10-05.md)

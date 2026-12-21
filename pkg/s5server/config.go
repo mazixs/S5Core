@@ -187,6 +187,9 @@ type ServerOptions struct {
 	// GameTCPMTULimit requests small TCP segments on the obfs and WS
 	// listeners. Use only on a dedicated game server.
 	GameTCPMTULimit bool
+	// KnownExitIPs enables a diagnostic for traffic arriving from another
+	// exit. Comma-separated literal IPs. No routing or access decisions.
+	KnownExitIPs string
 }
 
 // DefaultConfig returns a configuration with sensible defaults.
@@ -215,6 +218,9 @@ func ValidateConfig(cfg Config) error {
 
 // ValidateConfigWithOptions also validates the additional server settings.
 func ValidateConfigWithOptions(cfg Config, opts ServerOptions) error {
+	if _, err := parseKnownExits(opts.KnownExitIPs); err != nil {
+		return err
+	}
 	if opts.EgressIP != "" {
 		ip := net.ParseIP(opts.EgressIP)
 		if ip == nil || ip.IsUnspecified() || ip.IsMulticast() || ip.Equal(net.IPv4bcast) {

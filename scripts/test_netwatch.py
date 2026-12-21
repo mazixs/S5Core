@@ -46,11 +46,14 @@ class NetwatchTest(unittest.TestCase):
 
     def test_only_known_metric_names_and_labels_are_kept(self):
         series = netwatch.metric_counters(
+            's5core_known_exit_matches_total{leg="tcp",job="private"} 1\n'
+            's5core_known_exit_matches_total{leg="private"} 9\n'
             's5core_native_udp_packets_total{instance="private",outcome="accepted"} 17\n'
             's5core_native_udp_packets_total{outcome="private"} 5\n'
             's5core_native_udp_packets_total_extra{outcome="tag"} 4\n'
             's5core_native_udp_datagrams_total{path="native",direction="from_client"} 20\n')
-        self.assertEqual(series, {'s5core_native_udp_packets_total{outcome="accepted"}': 17,
+        self.assertEqual(series, {'s5core_known_exit_matches_total{leg="tcp"}': 1,
+                                  's5core_native_udp_packets_total{outcome="accepted"}': 17,
                                   's5core_native_udp_datagrams_total{direction="from_client",path="native"}': 20})
 
     def test_closed_tcp_port_is_reported_without_address(self):

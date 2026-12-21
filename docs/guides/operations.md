@@ -17,6 +17,7 @@ Available metrics:
 - `s5core_connection_phase_seconds` (Histogram, seconds, labels `phase`, `outcome`): How long each stage of a connection took.
 - `s5core_connections_in_phase` (UpDownCounter, label `phase`): How many connections are sitting in each stage right now.
 - `s5core_build_info` (Gauge, always 1, labels `version`, `go_version`, `transports`): Which build is running and which transports it listens on.
+- `s5core_known_exit_matches_total` counts matching TCP requests and confirmed native UDP associations by `leg` (`tcp`, `native`). Available only with [KNOWN_EXIT_IPS](network-incidents.md#checking-for-an-extra-hop).
 - `s5core_client_connections_total` (Counter, labels `client_version`, `transport`): Tunnels whose client introduced itself, by the client's build and the listener it arrived on. This is the distribution a migration is steered by: which builds are still out there and whether a `TRANSPORT_ADVICE` is being followed. `transport` is the listener's label, not the client's claim. `client_version` is cut to build-identifier characters and the server names at most 32 distinct builds; every later one is `other`, an empty version is `unknown`. Clients that send no hello - older builds - are the difference between `s5core_connections_total` and this counter on the same transport.
 - `s5core_sessions` (Gauge, labels `region`, `state`, `transport`): How many connections are in each state of each region of the connection state machine right now - see [Connection states](#connection-states). Read at scrape time from the registry of open sessions, so a transition costs one atomic store and nothing per metric.
 - `s5core_session_transitions_total` (Counter, labels `region`, `from`, `to`, `transport`, `illegal`): Every state change the sessions made. `illegal="true"` is a move the state machine refused, i.e. a bug in whatever drove the connection; on a healthy server it stays at zero.
@@ -414,7 +415,7 @@ for an example of a slow transfer with no retransmissions.
 - On the client, an optimistic CONNECT whose tunnel is set up again on a fresh transport keeps its application flow tied to the flow of the first transport.
 - The first 32 outer sockets keep their slots for as long as they live, so on a busy server the recorded ones are not a sample of all of them.
 - A stage record times the call into the transport where the wrapper sits, TLS and WebSocket framing included. A write returns once the kernel took the bytes, not once the peer got them.
-- On Windows the counters are those of `SIO_TCP_INFO` version 0 (Windows 10 1703 and later); elsewhere but Linux and Windows a socket sample says `available: false`.
+- On Windows the recorder requests `SIO_TCP_INFO` version 1 and falls back to version 0 when needed. On systems other than Linux and Windows a socket sample says `available: false`.
 - On Windows the clock the durations are measured by advances in steps, about 0.5 ms on the machine this was checked on: a wait or a write shorter than a step reads as 0, so a `frame_wait_max_ns` of 0 there means a wait under a step, not none.
 - A socket's lowest round trip time only goes down, so a path that became longer for good goes on starting automatic incidents, at most one in two minutes per socket.
 - The recorder shares the process: an incident is written by the same process whose latency it records.

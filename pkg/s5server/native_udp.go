@@ -18,6 +18,7 @@ import (
 type nativeAssociation struct {
 	hub     *nativeudp.Hub
 	session *nativeudp.Session
+	watch   *exitWatch // owned by the single Receive loop
 }
 
 func (a *nativeAssociation) Port() int       { return a.hub.Port() }
@@ -56,6 +57,13 @@ func (a *nativeAssociation) Receive(ctx context.Context, datagram func(uint64, [
 		return false
 	case <-a.session.Heard():
 		heard(a.session.HeardCounter())
+		// Check only a proven reply path, once per heard notification,
+		// until the first match. An association can change paths.
+		if a.watch != nil {
+			if peer, ok := a.session.Peer(); ok && a.watch.observeNative(ctx, peer.Addr()) {
+				a.watch = nil
+			}
+		}
 		return true
 	case packet := <-a.session.Packets():
 		datagram(packet.Counter, packet.Data)

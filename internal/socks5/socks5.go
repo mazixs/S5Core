@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -105,6 +106,9 @@ type Config struct {
 	// sooner (internal/tcptune). This package does not know what the
 	// connection is made of, so it only says when.
 	OnUDPTunnel func(conn net.Conn)
+	// ObservePeer receives the TCP peer once, after the configured
+	// authentication and request parsing, before destination checks.
+	ObservePeer func(context.Context, netip.Addr)
 	// ShortUDPQueue reports whether both peers selected a short reply queue.
 	ShortUDPQueue func(net.Conn) bool
 	// OnAssociationEnd, when set, hears of every UDP association that
@@ -520,6 +524,9 @@ func (s *Server) ServeConnContext(ctx context.Context, conn net.Conn) (err error
 	}
 	if client, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
 		request.RemoteAddr = &AddrSpec{IP: client.IP, Port: client.Port}
+		if s.config.ObservePeer != nil {
+			s.config.ObservePeer(ctx, client.AddrPort().Addr())
+		}
 	}
 
 	// Process the client request

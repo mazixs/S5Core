@@ -215,10 +215,12 @@ METRIC_KEYS = {
     "s5core_native_udp_stream_drops_total": ("reason",),
     "s5core_native_udp_datagrams_total": ("direction", "path"),
     "s5core_native_udp_route_events_total": ("event",),
+    "s5core_known_exit_matches_total": ("leg",),
     "s5core_native_udp_lost_total": (),
     "s5core_native_udp_late_total": (),
 }
 LABEL_VALUES = {
+    "leg": {"tcp", "native"},
     "outcome": {"accepted", "tag", "replay", "auth", "read_error", "probe_ack_write_error", "data_enqueued"},
     "queue": {"data", "probe_ack"},
     "transport": {"plain", "obfs", "ws"},

@@ -50,6 +50,7 @@ It is a key-derivation context, not a registration or provisioning step.
 | `PROXY_LISTEN_IP` | String | `0.0.0.0` | IP address to bind the proxy server to. |
 | `PROXY_EGRESS_IP` | IP address | *Empty* | Local source IP for relayed TCP and UDP traffic to destinations. Applies to SOCKS5 CONNECT, UDP ASSOCIATE, and both encrypted UDP paths. Empty lets the OS select the source IP. |
 | `REQUIRE_AUTH` | Boolean | `true` | Enforce Username/Password authentication. Highly recommended. |
+| `KNOWN_EXIT_IPS` | IP list | *Empty* | Optional [nested tunnel diagnostic](network-incidents.md#checking-for-an-extra-hop). Comma-separated unicast IPv4 or IPv6 addresses used by other exits. Restart to change the list. This does not route or block connections. |
 | `PROXY_USER` | String | *Empty* | Legacy: Username for proxy authentication. Overridden by `USERS_FILE`. |
 | `PROXY_PASSWORD` | String | *Empty* | Legacy: Password for proxy authentication. Overridden by `USERS_FILE`. |
 | `PROXY_PASS` | String | *Empty* | Compatibility alias for `PROXY_PASSWORD`. If both are set, `PROXY_PASSWORD` wins. Keep separate server and client profiles. |

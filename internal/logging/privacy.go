@@ -55,6 +55,8 @@ func minimalAttr(groups []string, a slog.Attr) slog.Attr {
 			"Accounts were given a tunnel key", "Tunnel keys collide", "Configuration reloaded",
 			"Running the proxy server without authentication is NOT recommended",
 			"WebSocket backend expects TLS at a trusted local reverse proxy",
+			"TCP peer matches a known exit, check upstream routing",
+			"Native UDP peer matches a known exit, check upstream routing",
 			"Unknown LOG_PRIVACY, using minimal":
 			return slog.String(a.Key, a.Value.String())
 		}

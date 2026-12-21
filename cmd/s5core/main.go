@@ -33,6 +33,7 @@ type params struct {
 	AllowedIPs       []string      `env:"ALLOWED_IPS" envSeparator:"," envDefault:""`
 	ListenIP         string        `env:"PROXY_LISTEN_IP" envDefault:"0.0.0.0"`
 	EgressIP         string        `env:"PROXY_EGRESS_IP"`
+	KnownExitIPs     string        `env:"KNOWN_EXIT_IPS"`
 	RequireAuth      bool          `env:"REQUIRE_AUTH" envDefault:"true"`
 	ReadTimeout      time.Duration `env:"READ_TIMEOUT" envDefault:"30s"`
 	WriteTimeout     time.Duration `env:"WRITE_TIMEOUT" envDefault:"30s"`
@@ -308,6 +309,7 @@ func setupServer(cfg params, telemetry *s5server.Telemetry, logger *slog.Logger)
 
 	srv, err := s5server.NewServerWithOptions(serverCfg, s5server.ServerOptions{
 		EgressIP:               cfg.EgressIP,
+		KnownExitIPs:           cfg.KnownExitIPs,
 		ObfsTFO:                cfg.ObfsTFO,
 		GameTCPMTULimit:        cfg.GameTCPMTULimit,
 		WSEarlyData:            cfg.WSEarlyData,

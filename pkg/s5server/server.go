@@ -136,6 +136,10 @@ func NewServerWithOptions(cfg Config, opts ServerOptions) (*Server, error) {
 	// зашитым уровнем Info: переданный через Config логгер игнорировался,
 	// а Debug-диагностика протокола была недостижима в принципе.
 	logger := cfg.Logger
+	watch, err := newExitWatch(opts.KnownExitIPs, logger, cfg.Telemetry)
+	if err != nil {
+		return nil, err
+	}
 
 	applyWSDefaults(&cfg)
 	if cfg.HandshakeTimeout == 0 {
@@ -190,8 +194,11 @@ func NewServerWithOptions(cfg Config, opts ServerOptions) (*Server, error) {
 			}
 			host, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
 			peer, _ := netip.ParseAddr(host)
-			return &nativeAssociation{hub: hub, session: hub.RegisterPeer(keys, peer)}, nil
+			return &nativeAssociation{hub: hub, session: hub.RegisterPeer(keys, peer), watch: watch}, nil
 		},
+	}
+	if watch != nil {
+		socks5conf.ObservePeer = watch.observeTCP
 	}
 	socks5conf.ObservePhase, socks5conf.CountPhase = phaseHooks(cfg.Telemetry)
 	socks5conf.ObserveHalfClose = halfCloseHook(cfg.Telemetry)
