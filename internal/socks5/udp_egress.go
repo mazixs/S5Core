@@ -27,7 +27,8 @@ import (
 // third of them are - but "nothing answers at all", which is the single-flow
 // case a match join hits, and there rotation can lose nothing that was working.
 type rotatingUDP struct {
-	bindIP net.IP
+	monitor udpbuf.Monitor
+	bindIP  net.IP
 
 	conn atomic.Pointer[net.UDPConn]
 
@@ -244,15 +245,18 @@ func (e *rotatingUDP) drainPrevious(readers *sync.WaitGroup, deliver func([]byte
 // socket is the one closed.
 func (e *rotatingUDP) Close() error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	if e.closed {
+		e.mu.Unlock()
 		return nil
 	}
 	e.closed = true
 	if e.previous != nil {
 		_ = e.previous.Close()
 	}
-	if c := e.conn.Load(); c != nil {
+	c := e.conn.Load()
+	e.mu.Unlock()
+	if c != nil {
+		e.monitor.Finish(c)
 		return c.Close()
 	}
 	return nil

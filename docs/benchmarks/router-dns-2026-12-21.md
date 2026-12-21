@@ -25,6 +25,19 @@ The recovery log followed the fourth probe. A fresh name then returned
 the primary answer. Five focused checks also ran directly on the router,
 including a failed SOCKS transport and oversized local DNS input.
 
+## Independent route observation
+
+A separate check sent two DoH requests for example.org over each
+of the existing obfs and WSS SOCKS listeners on the router. Both
+verified the Quad9 certificate and received two valid HTTP/2 DNS
+answers. The initial requests took 209 ms and 205 ms respectively.
+The second requests after 14 seconds took 49 ms and 51 ms. While
+the connections were active the server independently observed the
+same source address and ephemeral port that the router showed on its
+physical uplink for both transports. This checks the sampled TCP paths
+on a router with a public uplink. It does not cover NAT, a Windows TUN
+adapter or every destination. No addresses were retained in this report.
+
 This checks the two sidecars, split-zone refusal, actual fallback
 connectivity and the route to the VPN. The primary outage and local
 zone were synthetic. No production DNS settings changed. This does

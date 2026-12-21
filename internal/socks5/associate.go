@@ -634,6 +634,7 @@ func (s *Server) handleUDPTcpmux(ctx context.Context, conn conn, req *Request) e
 		}
 		return fmt.Errorf("failed to bind local udp socket: %w", err)
 	}
+	egress.monitor = udpbuf.NewMonitor(s.config.Logger, "target")
 	defer func() { _ = egress.Close() }()
 
 	// Reply success (BND.ADDR/PORT is irrelevant since traffic flows via TCP)
@@ -950,6 +951,7 @@ func (t *udpTunnel) answers() {
 			return
 		}
 		egress.replied(c, t.s.config.Logger)
+		egress.monitor.Read(c)
 		if !deliver(buf[:n], rAddr) {
 			return
 		}

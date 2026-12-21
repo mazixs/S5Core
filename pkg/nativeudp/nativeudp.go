@@ -539,6 +539,7 @@ type route struct {
 // Hub is the single UDP socket shared by all native associations on a node.
 // Unknown tags, failed AEAD and replays are silently discarded.
 type Hub struct {
+	monitor             udpbuf.Monitor
 	conn                *net.UDPConn
 	source              sourceFamily
 	mu                  sync.Mutex
@@ -649,7 +650,7 @@ func serve(c *net.UDPConn, wildcard bool, logger *slog.Logger) *Hub {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	h := &Hub{conn: c, sessions: make(map[*Session]struct{}), index: make(map[[8]byte]*Session), spent: make(map[[8]byte]*Session), logger: logger}
+	h := &Hub{monitor: udpbuf.NewMonitor(logger, "native_ingress"), conn: c, sessions: make(map[*Session]struct{}), index: make(map[[8]byte]*Session), spent: make(map[[8]byte]*Session), logger: logger}
 	h.write = func(wire, oob []byte, to netip.AddrPort) error { return writeTo(c, wire, oob, to) }
 	h.acks = make(chan ackRequest, ackQueue)
 	if wildcard {
@@ -691,8 +692,11 @@ func (h *Hub) answer() {
 	}
 }
 
-func (h *Hub) Port() int    { return h.conn.LocalAddr().(*net.UDPAddr).Port }
-func (h *Hub) Close() error { return h.conn.Close() }
+func (h *Hub) Port() int { return h.conn.LocalAddr().(*net.UDPAddr).Port }
+func (h *Hub) Close() error {
+	h.monitor.Finish(h.conn)
+	return h.conn.Close()
+}
 
 // Register registers keys without a trusted peer address. The initial UDP
 // route requires return-path proof; legacy clients without proof cannot use
@@ -917,6 +921,7 @@ func (h *Hub) read() {
 			}
 			continue
 		}
+		h.monitor.Read(h.conn)
 		failed = 0
 		if n < 8 || n > MaxWire {
 			h.tagDrops.Add(1)

@@ -1409,6 +1409,12 @@ that arrive on the stream. Older clients may still discard the first
 eight oversized packets. The path size search remains independent of
 application data.
 
+- при `L < 1248` правило то же. Минимальный пакет QUIC (1200 байт) с
+  заголовком SOCKS5 для IPv6-адреса (22) и накладными native (26) в такой
+  путь не влезает, `1200 + 22 + 26 = 1248`, и клиент пишет об этом строку
+  уровня Info. This limit describes a single native packet. Two smaller
+  packets can now carry this message when both ends negotiated bit 2.
+
 Ограничения:
 
 - поиска внутри ассоциации нет: сужение пути по ходу ассоциации не

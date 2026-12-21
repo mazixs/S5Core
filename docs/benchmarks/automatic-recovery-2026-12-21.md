@@ -89,3 +89,32 @@ An independent observation on the deployed version found UDP receive
 buffer drops during normal traffic. The namespace counter includes
 every UDP socket, including any resolver in that namespace. The burst
 stand does not reproduce the observed workload or identify the socket.
+
+## Per-socket pressure
+
+On Linux the native listener (`native_ingress`) and the target reply
+socket (`target`) now read `SO_MEMINFO` once per 128 receives and at close.
+A warning gives the socket's drop delta, the sampled peak and the old
+and new buffer limits in bytes. There are no addresses or flow IDs.
+The live warning is limited to one every 30 s per socket, with any
+remaining delta at close. Other UDP sockets, including DNS, can still
+contribute to namespace counters. An older kernel without this socket
+option keeps the original buffers and namespace reporting.
+
+A socket with drops and at least 75% observed fill can grow once from
+4 to 8 MiB as reported by Linux. At most two sockets per process can
+grow at once and only within the unprivileged system limit. Closing
+the socket returns its allowance. There is no system tuning or
+additional background reader. A larger queue can add delay under
+sustained overload. It cannot restore packets already dropped.
+
+To isolate this case on the same one-vCPU host, a temporary test ran
+in a fresh loopback network namespace with three receivers open
+together. Each cycle submitted 2,450 datagrams of 1,200 bytes before
+draining the socket. Each receiver delivered 1,821 in its first cycle
+and counted 629 drops. With two limits raised, both delivered 2,450
+in the second cycle. The third stayed at 4 MiB and delivered 1,821
+again. All reservations returned on shutdown. The same test on
+WSL delivered 1,820 then 2,450, with the control at 1,820 both times.
+This demonstrates recovery on a second burst. Attribution of the
+historical drops still requires a matching observation in normal use.
