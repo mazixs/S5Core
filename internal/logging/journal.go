@@ -329,13 +329,12 @@ func LastEvent(path string) string {
 	if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() {
 		return ""
 	}
-	f, err := os.Open(path)
+	f, info, err := openRegularLog(path, os.O_RDONLY, 0)
 	if err != nil {
 		return ""
 	}
 	defer func() { _ = f.Close() }()
-	info, err := f.Stat()
-	if err != nil || info.Size() == 0 {
+	if info.Size() == 0 {
 		return ""
 	}
 	const tail = 8 << 10

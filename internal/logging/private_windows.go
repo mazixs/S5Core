@@ -17,7 +17,7 @@ import (
 // Any other mode keeps the access the file inherits from its directory.
 func openLogFile(path string, flag int, mode os.FileMode) (*os.File, error) {
 	if mode.Perm() != 0o600 {
-		return os.OpenFile(path, flag|noFollow, mode)
+		return os.OpenFile(path, flag|logOpenFlags, mode)
 	}
 	access := uint32(windows.GENERIC_WRITE)
 	if flag&os.O_APPEND != 0 {
