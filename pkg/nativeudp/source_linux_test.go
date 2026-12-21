@@ -1,11 +1,25 @@
 package nativeudp
 
 import (
+	"errors"
 	"net"
 	"net/netip"
 	"testing"
 	"time"
 )
+
+func TestClosedSocketReportsMissingDestinationSupport(t *testing.T) {
+	c, err := net.ListenUDP("udp4", &net.UDPAddr{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if family, err := askForDestination(c); family != sourceOff || !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("destination support on a closed socket: %d, %v", family, err)
+	}
+}
 
 // Finding 4 of the 2.3 review. A hub on a wildcard address must answer from
 // the address the client wrote to. The kernel picks the source by the route

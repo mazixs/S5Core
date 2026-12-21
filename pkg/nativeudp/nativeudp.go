@@ -653,7 +653,11 @@ func serve(c *net.UDPConn, wildcard bool, logger *slog.Logger) *Hub {
 	h.write = func(wire, oob []byte, to netip.AddrPort) error { return writeTo(c, wire, oob, to) }
 	h.acks = make(chan ackRequest, ackQueue)
 	if wildcard {
-		h.source = askForDestination(c)
+		var err error
+		h.source, err = askForDestination(c)
+		if err != nil {
+			logger.Warn("Native UDP cannot read destination addresses, the kernel will choose the reply source", "error", err)
+		}
 	}
 	go h.read()
 	go h.answer()
@@ -895,6 +899,7 @@ func (h *Hub) read() {
 	var s *Session
 	var failed int
 	var logged time.Time
+	var missingDestination bool
 	for {
 		n, oobn, peer, err := readFrom(h.conn, b[:], oob[:])
 		if err != nil {
@@ -946,7 +951,12 @@ func (h *Hub) read() {
 		h.accepted.Add(1)
 		var from netip.Addr
 		if h.source != sourceOff {
-			from, _ = destinationOf(oob[:oobn])
+			var ok bool
+			from, ok = destinationOf(oob[:oobn])
+			if !ok && !missingDestination {
+				missingDestination = true
+				h.logger.Warn("Native UDP destination address missing, replies may use another source")
+			}
 		}
 		var probe ExtendedProbe
 		var extended bool

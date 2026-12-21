@@ -81,6 +81,23 @@ warning for each matching leg without the addresses or credentials.
 An obfs run through both hops with the setting empty produced no series
 and no warning. This checks the mechanism on a software router only.
 
+## Checking the UDP reply address
+
+On a Linux host with several IPs, compare the IP that received the probe
+with the source of the reply. A connected UDP client can drop a reply from
+another IP. On isolated loopback a socket listening on all addresses received
+a probe on `127.0.0.2`, the default route picked `127.0.0.1` for the reply
+and the connected sender timed out. Preserving the destination as the source
+restored the echo.
+
+On a wildcard listener, `Native UDP cannot read destination addresses`
+means the server could not enable packet information at startup.
+`Native UDP destination address missing` means an authenticated datagram
+lacked that information. The second warning is limited to once per listener.
+Check the socket options, network namespace and return route. If only one
+ingress is intended, binding to that specific IP also removes the ambiguity.
+A warning alone does not establish that the reply used the wrong address.
+
 ## What to preserve when it recurs
 
 The [earlier incident report](../reports/node-d-connection-incidents-2026-10-05.md)
