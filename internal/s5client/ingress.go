@@ -394,14 +394,18 @@ func (p *ingressPool) probeIfAllowed(ctx context.Context, cfg clientParams) (err
 // Probe the authenticated tunnel up to its SOCKS greeting and optional auth.
 // It sends no CONNECT, so no destination, public service or IP checker votes.
 func probeIngress(ctx context.Context, attempt clientParams) error {
-	ctx, cancel := context.WithTimeout(ctx, ingressProbeTimeout)
+	timeout := ingressProbeTimeout
+	if attempt.fastGameDial() {
+		timeout = gameProbeTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cfg := waitingForUpgrade(attempt)
 	cfg.sessionCtx = ctx
 	cfg.noFastOpen = true
 	cfg.deferGreeting = false
 	cfg.requestSent, cfg.setup, cfg.policy = nil, nil, nil
-	cfg.HandshakeTimeout = ingressProbeTimeout
+	cfg.HandshakeTimeout = timeout
 	conn, _, err := handshakeTunnel(cfg, nil, func(cfg clientParams) (net.Conn, bool, error) {
 		raw, err := dialTransport(ctx, cfg)
 		return raw, false, err

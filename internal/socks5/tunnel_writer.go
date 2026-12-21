@@ -72,6 +72,7 @@ type TunnelWriter struct {
 	stopped sync.Once
 	drops   TunnelDrops
 	shared  *TunnelDrops
+	maxAge  time.Duration
 
 	// What the latency recorder samples of a writer it watches (QueueState).
 	// waitMax is the longest wait of a frame written since the last sample,
@@ -87,8 +88,16 @@ type TunnelWriter struct {
 // frame written with the payload the caller gave it, and its error stops the
 // writer.
 func NewTunnelWriter(w io.Writer, control func() []byte, written func(payload int) error) *TunnelWriter {
-	return &TunnelWriter{w: w, control: control, written: written,
+	return &TunnelWriter{w: w, control: control, written: written, maxAge: tunnelFrameAge,
 		frames: make(chan *tunnelFrame, tunnelQueueFrames), wake: make(chan struct{}, 1), stop: make(chan struct{})}
+}
+
+// LimitAge shortens the maximum queue wait before Run and Submit. It
+// never interrupts an in-progress frame or expires a control message.
+func (t *TunnelWriter) LimitAge(age time.Duration) {
+	if age > 0 && age < t.maxAge {
+		t.maxAge = age
+	}
 }
 
 // Submit queues the frame head||body and reports whether it did. Neither is
@@ -192,7 +201,7 @@ func (t *TunnelWriter) run(watched bool) error {
 		case f := <-t.frames:
 			t.queued.Add(-int64(cap(f.buf)))
 			waited := time.Since(f.at)
-			if waited > tunnelFrameAge {
+			if waited > t.maxAge {
 				t.drop(&t.drops.Age)
 				releaseTunnelFrame(f)
 				continue

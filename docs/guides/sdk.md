@@ -124,6 +124,7 @@ prewarm state.
 | `WS_CA_FILE`, `WS_PIN_SHA256` | `WSCAFile`, `WSPins` (slice of pins) |
 | `INGRESS_CAROUSEL`, `INGRESS_IPS`, `INGRESS_FALLBACKS` | `IngressRotation`, `IngressIPs`, `IngressFallbacks` |
 | `UDP_NATIVE`, `SHUTDOWN_TIMEOUT` | `UDPNative`, `ShutdownTimeout` |
+| `GAME_PROFILE` | `GameProfile` (see [gaming listeners](configuration.md#gaming-listeners)) |
 
 Use the [configuration reference](configuration.md#match-settings-across-peers)
 for the settings that must agree with the server. An SDK status showing a

@@ -312,6 +312,51 @@ Before using a spare connection on Windows, the client checks whether the peer h
 > naming the destination and the phase that expired: `dial`, `greeting`, `auth`,
 > `connect` or `connect_reply`. An explicit credential refusal is `auth_rejected`; it confirms a completed encrypted SOCKS5 exchange and is not evidence that UDP or the tunnel format failed.
 
+### Gaming listeners
+
+Set `GAME_PROFILE` only on a dedicated client listener. The default is
+empty. Each profile applies to every connection on that listener, so
+keep bulk transfers and general browsing on the usual port. The client
+does not identify games by process name. For example, use the normal
+credentials and server settings in a second client with these overrides.
+
+```dotenv
+CLIENT_LISTEN_ADDR=127.0.0.1:1085
+GAME_PROFILE=low-latency
+```
+
+Both profiles enable native UDP even if `UDP_NATIVE` is false. Use a
+server with `UDP_PORT` enabled. Until the path is verified, or with a
+TCP-only peer, datagrams use the encrypted stream. A datagram above the
+verified native limit uses that stream from the first packet. This trades
+the default size-probe drops for possible TCP ordering delays. The client
+adds no WebSocket jitter, including jitter suggested by the server.
+The server controls its own outgoing frames.
+
+| Value | Behavior while playing |
+| --- | --- |
+| `low-latency` | On a short-RTT path probe active UDP every 200-250 ms. Use the stream temporarily after at least 400 ms of silence and two overdue probes. Require three missed probes spanning at least 600 ms and three smoothed round trips before declaring the path lost. Drop outgoing datagrams that waited over 80 ms in a native association's fallback queue. A frame already being written must finish. |
+| `stable-route` | Disable the search for faster source ports, overriding `UDP_NATIVE_ROUTE_CANDIDATES`. Keep the normal probe cadence, loss decision and 250 ms queue limit. This profile rejects `INGRESS_CAROUSEL=true`. |
+
+During active traffic both profiles retry a failed UDP path at least
+every two seconds. Idle associations keep the ordinary backoff. TCP
+games continue using their own CONNECT streams. Neither profile moves
+an established stream between servers or guarantees a stable public IP.
+
+With ordered `INGRESS_FALLBACKS`, `low-latency` limits an obfs TCP dial
+to 1.25 seconds and each authenticated health probe to 750 ms. A shorter
+configured timeout wins. This can reject busy or distant servers.
+WebSocket, carousel and single-address dials keep the normal limits.
+Unset `GAME_PROFILE` to restore the usual listener behavior.
+Compare with `scripts/matrix/plans/game-profiles.toml` before deployment.
+The profile only changes how the tunnel responds to trouble. In a
+64 Hz loopback matrix with 50 ms link RTT, an artificial 12 s UDP
+outage produced a 595 ms maximum gap with `low-latency` and 1187 ms
+with normal native UDP in one run. All three profiles still saw
+roughly 743 ms p99 RTT behind a saturated 3 Mbit/s uplink with a
+256 KiB FIFO. Check queueing at the bottleneck when the game lags
+even with zero packet loss.
+
 ### Ingress failover and carousel
 
 Use one selection mode. Failover starts at `SERVER_ADDR` and keeps a working

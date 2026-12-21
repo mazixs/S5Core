@@ -109,8 +109,11 @@ type Config struct {
 	// sooner than the kernel's default (internal/tcptune): every datagram
 	// behind a lost segment waits for the retransmission timer. Off keeps the
 	// kernel's timer, for a path where that turns out better.
-	UDPTunnelTCPTuning     bool          `env:"UDP_TUNNEL_TCP_TUNING" envDefault:"true"`
-	UDPNative              bool          `env:"UDP_NATIVE" envDefault:"false"`
+	UDPTunnelTCPTuning bool `env:"UDP_TUNNEL_TCP_TUNING" envDefault:"true"`
+	UDPNative          bool `env:"UDP_NATIVE" envDefault:"false"`
+	// GameProfile applies to all traffic on this listener. Empty keeps the
+	// configured transport settings. Use a separate listener for games.
+	GameProfile            string        `env:"GAME_PROFILE"`
 	UDPDiagnosticsInterval time.Duration `env:"UDP_DIAGNOSTICS_INTERVAL" envDefault:"0"`
 	// UDPRouteCandidates is how many sockets with new source ports an active
 	// native association tries once for a faster route (docs/veil-spec.md,
@@ -294,6 +297,9 @@ func prepareConfig(cfg *clientParams) error {
 	if err := validateClientWireConfig(*cfg); err != nil {
 		return err
 	}
+	if err := cfg.prepareGameProfile(); err != nil {
+		return err
+	}
 	if err := socks5.ValidateUDPDiagnosticsInterval(cfg.UDPDiagnosticsInterval); err != nil {
 		return err
 	}
@@ -410,6 +416,7 @@ func serve(ctx context.Context, listener net.Listener, cfg clientParams, standal
 				"mtu", cfg.MTU,
 				"max_padding", cfg.MaxPadding,
 				"route_domains", len(routePatterns),
+				"game_profile", cfg.GameProfile,
 			}, cfg.policy.describe()...)...,
 		)
 

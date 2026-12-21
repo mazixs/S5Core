@@ -193,7 +193,7 @@ func (p *clientPolicy) apply(cfg clientParams) clientParams {
 		if a.WSMinFrame > 0 && a.WSMaxFrame > 0 {
 			cfg.WSMinFrame, cfg.WSMaxFrame = a.WSMinFrame, a.WSMaxFrame
 		}
-		if a.WSMaxJitterMs > 0 {
+		if a.WSMaxJitterMs > 0 && cfg.GameProfile == "" {
 			cfg.WSMaxJitterMs = a.WSMaxJitterMs
 		}
 		if a.MaxPadding > 0 {
@@ -359,6 +359,9 @@ func (cfg clientParams) attempt() clientParams {
 	}
 	if cfg.ingress != nil {
 		cfg = cfg.ingress.apply(cfg)
+		if cfg.fastGameDial() && (cfg.DialTimeout <= 0 || cfg.DialTimeout > gameDialTimeout) {
+			cfg.DialTimeout = gameDialTimeout
+		}
 	}
 	return cfg
 }
