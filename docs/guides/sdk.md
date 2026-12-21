@@ -114,6 +114,39 @@ upstream. Cancel the start context or call `Close` to shut down. `Wait` returns
 the terminal serving error. Each client owns its transport, ingress, and
 prewarm state.
 
+### Explicit routes through multiple servers
+
+Use `StartChain` with two to four configurations in entry-to-exit order.
+The last configuration owns the only local SOCKS5 listener, its local
+authentication and its destination rules. The first can supply
+`TunnelControl`. All intermediate CONNECTs run in memory.
+
+```go
+func via(ctx context.Context, entry, relay, exit s5client.Config) (*s5client.Client, error) {
+    exit.ListenAddr = "127.0.0.1:0"
+    return s5client.StartChain(ctx, []s5client.Config{entry, relay, exit})
+}
+```
+
+Use literal IPs for every server and WS URL, preserving each WSS
+certificate name with `ServerName`. Each hop requires an independent PSK
+and any account secrets must be distinct. Give each operator its own
+account name to limit linkage. Restrict each relay to its intended
+successor using the server's destination policy or firewall.
+Pass domain names to SOCKS5 to resolve them at the exit. A lookup
+performed by the application before dialing remains local.
+
+Each hop sees its immediate peer and the next endpoint. The exit sees
+the final TCP and UDP targets. Nested authenticated streams carry UDP
+over the existing stream command even if `UDPNative` was set, and remove
+the client's UDP bind address from the request. Each hop owns its
+own transport policy and TLS cache. If a link fails, new connections
+use the configured chain again. There is no direct retry, no transparent
+continuation of an interrupted stream, and no anonymity guarantee against
+colluding operators, timing correlation or application identifiers.
+Each extra hop adds a handshake and shares the preceding TCP flow's
+retransmission delays. Ordinary `Start` stays single-hop.
+
 | CLI settings | Client SDK fields |
 |---|---|
 | `CLIENT_LISTEN_ADDR`, `SERVER_ADDR` | `ListenAddr`, `ServerAddr` |

@@ -69,6 +69,9 @@ func dialTCP(ctx context.Context, cfg clientParams) (net.Conn, error) {
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
+	if cfg.via != nil {
+		return cfg.via.dialNext(ctx, "tcp", cfg.ServerAddr)
+	}
 	key := nativeKey(cfg)
 	fast := cfg.fastOpen() && !cfg.state().fastOpenRested(key)
 	dial := dialOutbound

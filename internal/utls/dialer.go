@@ -58,6 +58,9 @@ type Options struct {
 	SessionCache utls.ClientSessionCache
 	// ConnectTimeout applies only to the initial TCP dial.
 	ConnectTimeout time.Duration
+	// DialContext, if supplied, opens the underlying stream including its
+	// connect timeout and any socket policy.
+	DialContext func(context.Context, string, string) (net.Conn, error)
 	// Control follows net.Dialer.Control and runs before connecting.
 	Control func(network, address string, c syscall.RawConn) error
 }
@@ -89,8 +92,11 @@ func DialContext(ctx context.Context, network, addr string, opts Options) (net.C
 		serverName = host
 	}
 
-	dialer := net.Dialer{Timeout: opts.ConnectTimeout, Control: opts.Control}
-	tcpConn, err := dialer.DialContext(ctx, network, addr)
+	dial := opts.DialContext
+	if dial == nil {
+		dial = (&net.Dialer{Timeout: opts.ConnectTimeout, Control: opts.Control}).DialContext
+	}
+	tcpConn, err := dial(ctx, network, addr)
 	if err != nil {
 		return nil, fmt.Errorf("utls dial tcp: %w", err)
 	}

@@ -51,8 +51,12 @@ func Start(ctx context.Context, cfg Config) (*Client, error) {
 	if cfg.ListenAddr == "" {
 		cfg.ListenAddr = DefaultConfig().ListenAddr
 	}
+	return start(ctx, cfg, nil)
+}
+
+func start(ctx context.Context, cfg Config, via previousHop) (*Client, error) {
 	cfg.WSPins = slices.Clone(cfg.WSPins)
-	params := clientParams{Config: cfg, instance: new(clientState)}
+	params := clientParams{Config: cfg, instance: new(clientState), via: via}
 	if err := prepareConfig(&params); err != nil {
 		return nil, err
 	}

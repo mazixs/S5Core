@@ -225,6 +225,7 @@ type clientParams struct {
 	// rootCAs is WSCAFile after it has been read; unexported, so env.Parse
 	// leaves it alone.
 	instance     *clientState
+	via          previousHop // previous hop, never a direct fallback
 	localUDPPort uint16
 	sessionCtx   context.Context
 	rootCAs      *x509.CertPool
@@ -466,10 +467,7 @@ func serve(ctx context.Context, listener net.Listener, cfg clientParams, standal
 	counts := &state.minutes
 	var summaries sync.WaitGroup
 	summaries.Go(func() { counts.run(acceptCtx, boot) })
-	if len(cfg.ingressEndpoints) > 0 {
-		cfg.ingress = newIngressPool(acceptCtx, cfg.ingressEndpoints)
-		cfg.ingress.rotate = cfg.IngressRotation
-	}
+	cfg.startIngress(acceptCtx)
 	// The single spare stays on the address it was opened for. With
 	// rotation the next connection will usually choose another address.
 	if !cfg.IngressRotation || len(cfg.ingressEndpoints) == 1 {
@@ -590,6 +588,8 @@ func handleClient(clientConn net.Conn, cfg clientParams, routes *domainMatcher) 
 			return
 		}
 		cfg.localUDPPort = port
+	}
+	if cmd == socks5.AssociateCommand && (cfg.LocalAuth != nil || cfg.via != nil) {
 		// The application's source belongs to the local hop alone.
 		connectReq = []byte{socks5Ver, socks5.AssociateCommand, 0, addrIPv4, 0, 0, 0, 0, 0, 0}
 	}

@@ -24,3 +24,10 @@ func DefaultConfig() Config { return client.DefaultConfig() }
 func Start(ctx context.Context, cfg Config) (*Client, error) {
 	return client.Start(ctx, cfg)
 }
+
+// StartChain routes TCP and UDP through two to four independent servers,
+// in order from entry to exit. Only the exit configuration binds a local
+// listener. See the SDK guide for the requirements at each hop.
+func StartChain(ctx context.Context, hops []Config) (*Client, error) {
+	return client.StartChain(ctx, hops)
+}

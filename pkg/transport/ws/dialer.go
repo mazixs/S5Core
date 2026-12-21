@@ -26,6 +26,9 @@ type DialOpts struct {
 	ConnectTimeout time.Duration
 	// Control is passed to the underlying TCP net.Dialer on all TLS paths.
 	Control func(network, address string, c syscall.RawConn) error
+	// DialContext supplies a stream through a previous hop. It is mutually
+	// exclusive with Control, which requires an actual TCP socket.
+	DialContext func(context.Context, string, string) (net.Conn, error)
 	// Host overrides the Host header (optional, for domain fronting).
 	Host string
 	// ServerName is the name sent in SNI and verified against the
@@ -211,6 +214,19 @@ func newGorillaDialer(opts DialOpts, ownTLS bool) (*websocket.Dialer, string, ht
 		NetDialContext:   (&net.Dialer{Timeout: opts.ConnectTimeout, Control: opts.Control}).DialContext,
 	}
 
+	if opts.DialContext != nil {
+		if opts.Control != nil {
+			return nil, "", nil, fmt.Errorf("ws dial: Control and DialContext cannot be combined")
+		}
+		dialer.NetDialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if opts.ConnectTimeout > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, opts.ConnectTimeout)
+				defer cancel()
+			}
+			return opts.DialContext(ctx, network, addr)
+		}
+	}
 	headers := make(http.Header)
 	if opts.Host != "" {
 		headers.Set("Host", opts.Host)
@@ -258,7 +274,7 @@ func newGorillaDialer(opts DialOpts, ownTLS bool) (*websocket.Dialer, string, ht
 				PinSHA256:      opts.PinSHA256,
 				SessionCache:   opts.utlsSessionCache,
 				ConnectTimeout: opts.ConnectTimeout,
-				Control:        opts.Control,
+				DialContext:    dialer.NetDialContext,
 			})
 		}
 	} else {
