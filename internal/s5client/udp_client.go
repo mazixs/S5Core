@@ -116,6 +116,18 @@ func addrOf(a net.Addr) netip.Addr {
 	return ip.Unmap()
 }
 
+// The authenticated TCP client reserves its local UDP source port before
+// requesting a relay. Learning the port from a first datagram lets another
+// process on the same host claim the association.
+func localAssociationPort(req []byte, peer netip.Addr) (uint16, bool) {
+	if (len(req) != 10 || req[3] != addrIPv4) && (len(req) != 22 || req[3] != addrIPv6) {
+		return 0, false
+	}
+	ip, ok := netip.AddrFromSlice(req[4 : len(req)-2])
+	port := binary.BigEndian.Uint16(req[len(req)-2:])
+	return port, ok && port != 0 && (ip.IsUnspecified() || ip.Unmap() == peer)
+}
+
 // socksUDPHeader reports whether d starts with a header the server's
 // socks5.ParseUDPHeader accepts. It checks the same things without building
 // the address, because it runs on every datagram.
@@ -436,6 +448,7 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 	// state of the loop allocates nothing at all
 	// (docs/benchmarks/udp-over-tcp.md).
 	appIP := addrOf(clientConn.RemoteAddr())
+	appPort := cfg.localUDPPort
 	if !appIP.IsValid() {
 		slog.Warn("UDP Associate: the application's address is not an IP, so no datagram can match it",
 			"addr", clientConn.RemoteAddr())
@@ -453,9 +466,9 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 				return
 			}
 
-			// Validate it's from the same IP as the TCP connection
+			// Authenticated local clients also bind their UDP source port.
 			stats.localIn.Add(1)
-			if src.Addr().Unmap() != appIP {
+			if src.Addr().Unmap() != appIP || appPort != 0 && src.Port() != appPort {
 				stats.sourceDrops.Add(1)
 				continue // Drop packets from strangers
 			}

@@ -1,6 +1,7 @@
 package s5client
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/x509"
@@ -53,6 +54,12 @@ type Config struct {
 	// The SDK caller must handle concurrent invocations. Local SOCKS
 	// listeners and application sockets are outside its scope.
 	TunnelControl func(network, address string, c syscall.RawConn) error `env:"-" json:"-"`
+
+	// LocalAuth requires username/password authentication on a loopback
+	// listener. The callback must be concurrency-safe and return promptly.
+	// Use a separate client for each local security context. Authenticated
+	// UDP clients must announce their bound source port in UDP ASSOCIATE.
+	LocalAuth func(username, password string) bool `env:"-" json:"-"`
 
 	MaxConnections   int    `env:"CLIENT_MAX_CONNECTIONS" envDefault:"1024"`
 	ListenAddr       string `env:"CLIENT_LISTEN_ADDR" envDefault:"127.0.0.1:1080"`
@@ -217,10 +224,11 @@ type clientParams struct {
 
 	// rootCAs is WSCAFile after it has been read; unexported, so env.Parse
 	// leaves it alone.
-	instance   *clientState
-	sessionCtx context.Context
-	rootCAs    *x509.CertPool
-	wsDialer   *ws.Dialer
+	instance     *clientState
+	localUDPPort uint16
+	sessionCtx   context.Context
+	rootCAs      *x509.CertPool
+	wsDialer     *ws.Dialer
 	// policy is the shared decision state built from Transport; transport
 	// is what it chose for this attempt. Both are unexported for the same
 	// reason as rootCAs.
@@ -303,6 +311,12 @@ func prepare(cfg *clientParams) bool {
 }
 
 func prepareConfig(cfg *clientParams) error {
+	if cfg.LocalAuth != nil {
+		addr, err := netip.ParseAddrPort(cfg.ListenAddr)
+		if err != nil || !addr.Addr().IsLoopback() {
+			return errors.New("LocalAuth requires an explicit loopback listener")
+		}
+	}
 	if err := validateClientWireConfig(*cfg); err != nil {
 		return err
 	}
@@ -557,7 +571,7 @@ func handleClient(clientConn net.Conn, cfg clientParams, routes *domainMatcher) 
 		return
 	}
 	// Step 1-2: SOCKS5 handshake (read request)
-	connectReq, cmd, destFQDN, err := socks5Handshake(clientConn)
+	connectReq, cmd, destFQDN, err := socks5Handshake(clientConn, cfg.LocalAuth)
 	if errors.Is(err, io.EOF) {
 		// A port check or a scanner: it connected and left without a word.
 		slog.Debug("SOCKS5 handshake failed", "error", err)
@@ -566,6 +580,16 @@ func handleClient(clientConn net.Conn, cfg clientParams, routes *domainMatcher) 
 	if err != nil {
 		slog.Error("SOCKS5 handshake failed", "error", err)
 		return
+	}
+	if cmd == socks5.AssociateCommand && cfg.LocalAuth != nil {
+		port, ok := localAssociationPort(connectReq, addrOf(clientConn.RemoteAddr()))
+		if !ok {
+			_, _ = clientConn.Write([]byte{socks5Ver, replyNotAllowed, 0, addrIPv4, 0, 0, 0, 0, 0, 0})
+			return
+		}
+		cfg.localUDPPort = port
+		// The application's source belongs to the local hop alone.
+		connectReq = []byte{socks5Ver, socks5.AssociateCommand, 0, addrIPv4, 0, 0, 0, 0, 0, 0}
 	}
 	dest := logDest(connectReq, destFQDN)
 
@@ -843,17 +867,29 @@ func endWrite(c net.Conn) {
 	c.Close() //nolint:errcheck
 }
 
+type localAuth func(username, password string) bool
+
+func (verify localAuth) Valid(user, password string) bool {
+	return user != "" && password != "" && verify(user, password)
+}
+
 // socks5Handshake reads the SOCKS5 greeting and request from the client.
 // Returns the raw request bytes, the command type, parsed destination FQDN, and any error.
-func socks5Handshake(clientConn net.Conn) (req []byte, cmd byte, destFQDN string, err error) {
+func socks5Handshake(clientConn net.Conn, verify localAuth) (req []byte, cmd byte, destFQDN string, err error) {
+	var auth socks5.Authenticator = socks5.NoAuthAuthenticator{}
+	if verify != nil {
+		auth = socks5.UserPassAuthenticator{Credentials: verify}
+	}
 	// Read SOCKS5 greeting exactly to avoid relying on packet boundaries.
-	if err := readSocks5Greeting(clientConn); err != nil {
+	if err := readSocks5Greeting(clientConn, auth.GetCode()); err != nil {
+		if errors.Is(err, socks5.ErrNoSupportedAuth) {
+			_, _ = clientConn.Write([]byte{socks5Ver, 0xff})
+		}
 		return nil, 0, "", fmt.Errorf("invalid SOCKS5 greeting: %w", err)
 	}
 
-	// Respond: no auth required locally
-	if _, err := clientConn.Write([]byte{socks5Ver, socks5Success}); err != nil {
-		return nil, 0, "", fmt.Errorf("failed to send greeting response: %w", err)
+	if _, err := auth.Authenticate(clientConn, clientConn, ""); err != nil {
+		return nil, 0, "", fmt.Errorf("local SOCKS5 authentication: %w", err)
 	}
 
 	// Read SOCKS5 request exactly to avoid partial-read stalls and truncation.
@@ -1386,7 +1422,7 @@ func readUserPassAuthResponse(conn io.Reader) error {
 	return nil
 }
 
-func readSocks5Greeting(r io.Reader) error {
+func readSocks5Greeting(r io.Reader, method byte) error {
 	var header [2]byte
 	if _, err := io.ReadFull(r, header[:]); err != nil {
 		return err
@@ -1403,6 +1439,9 @@ func readSocks5Greeting(r io.Reader) error {
 	methods := make([]byte, methodsLen)
 	if _, err := io.ReadFull(r, methods); err != nil {
 		return err
+	}
+	if bytes.IndexByte(methods, method) < 0 {
+		return socks5.ErrNoSupportedAuth
 	}
 	return nil
 }

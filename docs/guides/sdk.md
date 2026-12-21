@@ -131,8 +131,34 @@ running local listener says the socket is ready. Verify upstream auth and
 relay by making a request through it.
 
 The SDK uses caller-supplied settings. Its defaults contain no upstream,
-credentials, or profile. Keep the listener on loopback for local applications,
-as it accepts SOCKS5 connections without local authentication.
+credentials, or profile. Keep the listener on loopback for local applications.
+Local authentication is off by default.
+
+### Isolate local applications
+
+Set `cfg.LocalAuth` to a concurrency-safe `func(username, password string) bool`
+before calling `Start` to require username/password authentication. Use an
+explicit loopback address, a separate client for each account or app, and
+short-lived credentials independent of `ProxyUser` and `ProxyPass`. Check
+them locally, return promptly and never log the arguments. There is no
+fallback to anonymous access on a protected listener. The SDK rejects a
+non-loopback bind with this option because [RFC 1929](https://www.rfc-editor.org/rfc/rfc1929.html)
+transmits local credentials in cleartext.
+
+For authenticated UDP, bind the application's UDP socket first. Send
+its numeric IP or an unspecified IP, and its actual nonzero port, in
+[UDP ASSOCIATE](https://www.rfc-editor.org/rfc/rfc1928.html#section-7).
+Only datagrams from the TCP peer IP and that UDP port are accepted.
+The local address and port are removed from the upstream request.
+Clients that always request port zero cannot use this option for UDP.
+Keep the socket bound for the lifetime of the control connection. Close
+the association before releasing the port and authenticate again after
+a change. The default unprotected listener still permits a port change.
+
+This authenticates credentials at connection setup. It cannot identify
+an operating-system process, prevent privileged local access or revoke an
+existing stream by changing the callback. Stop the client and wait for
+shutdown to finish before reusing a listener for a different account.
 
 ### Choose the uplink for tunnel sockets
 

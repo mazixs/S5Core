@@ -16,7 +16,9 @@ always-on startup and automatic session migration need separate designs.
   S5Core client for upstream transport. Before shipping, isolate the local
   API from other apps. A loopback SOCKS port without client authentication
   is suitable only on an isolated test device. Require a private in-process
-  adapter or authenticated local access with UDP association isolation.
+  adapter or [authenticated local access](../guides/sdk.md#isolate-local-applications)
+  with UDP association isolation. The latter requires an adapter that can
+  reserve and announce its UDP port before opening the association.
 * The app chooses an underlying non-VPN network. The SDK's
   [TunnelControl](../guides/sdk.md#choose-the-uplink-for-tunnel-sockets)
   gives the platform bridge temporary access to each upstream descriptor.
@@ -72,5 +74,12 @@ native UDP. In three isolated Linux namespaces an SDK caller verified each
 descriptor was unconnected, bound it to the test uplink and reached a
 second alternate IP after a silent primary and refused first alternate.
 On each of obfs and WSS this covered 11 TCP and 3 UDP control calls and
-108 matching echoes. No APK, platform bridge, application isolation or
-real Android VPN lifecycle was exercised.
+108 matching echoes.
+
+Two local SDK instances on each transport used independent application
+credentials. Both rejected cross-login. Each transport delivered two TCP
+and 22 UDP test messages without cross-delivery. A port reused after
+teardown received no reply on the old association and worked after fresh
+authentication. The other client's exchange continued. Neither synthetic
+application secret appeared in the client or server logs. No APK, platform
+bridge, Android process isolation or real device lifecycle was exercised.
