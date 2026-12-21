@@ -1,6 +1,6 @@
 # UDP fallback, burst loss and packet sizes
 
-These are single runs on 2026-12-21. The peers were built with Go 1.27.5
+These are local measurements on 2026-12-21. The initial peers were built with Go 1.27.5
 from the local integration of PRs #77 through #85, including the game
 profiles in #81 at `9151844`. The legacy server was built from v2.2.0.
 All tests used disposable Linux network namespaces with loopback only
@@ -104,3 +104,52 @@ direction. This is a silent size filter, not an interface MTU change.
 
 The negotiated native limit includes tunnel overhead. It varies between
 runs. These observations cannot establish PMTU or delay on a mobile link.
+
+## Receive queue pressure
+
+A follow-up used the combined candidate through PR #89. The server alone
+ran with GOMAXPROCS=1 pinned to CPU 3. The competing worker was a busy loop
+on the same CPU. Each row covers twelve waves of 450 + 450 replies as above,
+10,800 total, with a 150 ms gap. The profile build sampled server CPU.
+A separate process read /proc queues roughly every millisecond. Each peak
+is a lower bound. Queue memory includes kernel overhead.
+
+| Transport | Competing worker | Server SO_RCVBUF bytes | Peak answer queue bytes | Missed replies | CPU samples in answer loop / total |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Native | No | 4,194,304 | 117,504 | 0 | 140 / 180 ms |
+| Native | Yes | 4,194,304 | 829,440 | 0 | 80 / 100 ms |
+| Native | No | 425,984 | 168,192 | 0 | 160 / 190 ms |
+| Native | Yes | 425,984 | 423,936 | 813 | 60 / 100 ms |
+| Native | No | 65,536 | 59,904 | 962 | 150 / 190 ms |
+| Native | Yes | 65,536 | 64,512 | 2,814 | 70 / 90 ms |
+| TCP | Yes | 4,194,304 | 829,440 | 0 | 120 / 150 ms |
+| TCP | Yes | 65,536 | 64,512 | 2,816 | 90 / 90 ms |
+
+Every missing reply matched a drop on the server socket receiving the
+target's answers. The namespace receive error delta matched too. The native
+listener and backlog recorded zero drops. Switching the tunnel to TCP still
+leaves this UDP socket between server and target. The eight-wave repeat
+also lost zero with the full buffer. Under contention the 425,984-byte
+native run lost 480 of 7,200. Do not infer a production loss rate from
+these figures. The answer loop includes reads, processing and delivery.
+At 10 ms per sample the short CPU profiles only identify the active loop.
+The native listener received few requests and had no samples in its read
+loop. A real single-vCPU host with competing services remains unmeasured.
+
+Build the server with profiling enabled and use a fresh label. Profiles
+are private local artifacts. The optional sampler runs only during the probe
+and requires read access to the server's socket descriptors.
+
+```sh
+go build -tags profiling -o bin/s5core-profile ./cmd/s5core
+python3 scripts/udp_burst_stand.py --probe bin/udpprobe --server bin/s5core-profile \
+  --client bin/s5client --path native --pin 3 --hog --bursts 12 --gap 150ms \
+  --label pressure --out bench/burst --server-profile
+go tool pprof -top -cum bin/s5core-profile bench/burst/pressure.prof/cpu.pprof
+```
+
+For the constrained controls only, a temporary Go build overlay changed
+`internal/udpbuf.Want` in the server to 212,992 or 32,768 bytes. Linux
+reported twice the requested values. The client, probe, host limits and
+shipping defaults were unchanged. Compare the server buffer log, sampled
+`server_queues`, per-socket drops and namespace counters together.

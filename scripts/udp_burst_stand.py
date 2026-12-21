@@ -39,6 +39,7 @@ import re
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 
@@ -171,6 +172,42 @@ def measure(cmd, a, port):
     return drops
 
 
+@contextlib.contextmanager
+def watch_queues(pid, native_port):
+    """Keep per-socket peaks during the burst. The server stays up until the sampler joins."""
+    from netwatch import socket_snapshot
+
+    done = threading.Event()
+    peaks = {}
+    errors = []
+
+    def sample():
+        try:
+            while not done.is_set():
+                for kind, sockets in socket_snapshot(pid, native_port).items():
+                    for row in sockets:
+                        peak = peaks.setdefault((kind, row["inode"]),
+                                                dict(kind=kind, peak_rx_bytes=0, drops=0, samples=0))
+                        peak["peak_rx_bytes"] = max(peak["peak_rx_bytes"], row["rx_queue"])
+                        peak["drops"] = max(peak["drops"], row["drops"])
+                        peak["samples"] += 1
+                done.wait(0.001)
+        except Exception as err:
+            errors.append(err)
+
+    worker = threading.Thread(target=sample)
+    worker.start()
+    try:
+        yield peaks
+    finally:
+        done.set()
+        worker.join()
+    if errors:
+        raise RuntimeError("server queue sampling failed") from errors[0]
+    if not peaks:
+        raise RuntimeError("no UDP sockets observed for the server")
+
+
 def run(a):
     if {name for _, name in socket.if_nameindex()} != {"lo"}:
         raise RuntimeError("the burst stand requires an isolated loopback namespace")
@@ -187,6 +224,13 @@ def run(a):
                 GAME_PROFILE=a.game_profile or "", OPTIMISTIC_CONNECT=str(a.optimistic).lower(), LOG_LEVEL="info")
     if a.no_native_port:
         senv.pop("UDP_PORT")
+    if a.server_profile:
+        profile_dir = os.path.join(out, a.label + ".prof")
+        if os.path.lexists(profile_dir):
+            raise RuntimeError("use a new label for each profile")
+        senv["S5_PROFILE_DIR"] = profile_dir
+        if a.pin is not None:
+            senv["GOMAXPROCS"] = "1"
     logs = {k: open(os.path.join(out, f"{a.label}-{k}.log"), "w") for k in ("server", "client", "origin")}
     procs = []
     hog = None
@@ -208,10 +252,13 @@ def run(a):
         time.sleep(0.5)
         before, backlog_before = rcvbuf_errors(), backlog_drops()
         report = os.path.join(out, f"{a.label}.probe.json")
-        drops = measure([a.probe, "-target", f"127.0.0.1:{origin}"] + (["-socks", socks] if socks else []) +
-                        ["-bursts", str(a.bursts), "-burst-size", str(a.size), "-wave", str(a.wave),
-                         "-wave-for", a.wave_for, "-tail", str(a.tail), "-tail-every", a.tail_every,
-                         "-gap", a.gap, "-label", a.label, "-json", report], a, obfs)
+        sampler = (watch_queues(procs[1].pid, int(senv.get("UDP_PORT", "0"))) if a.server_profile
+                   else contextlib.nullcontext({}))
+        with sampler as queues:
+            drops = measure([a.probe, "-target", f"127.0.0.1:{origin}"] + (["-socks", socks] if socks else []) +
+                            ["-bursts", str(a.bursts), "-burst-size", str(a.size), "-wave", str(a.wave),
+                             "-wave-for", a.wave_for, "-tail", str(a.tail), "-tail-every", a.tail_every,
+                             "-gap", a.gap, "-label", a.label, "-json", report], a, obfs)
         after, backlog_after = rcvbuf_errors(), backlog_drops()
         m = metrics(mport) if socks else {}
     finally:
@@ -242,7 +289,13 @@ def run(a):
         "server_buffer_log": [l for l in server_log if "UDP receive buffer" in l],
         "metrics": m,
     }
-    json.dump(result, open(os.path.join(out, f"{a.label}.json"), "w"), indent=1)
+    if a.server_profile:
+        cpu_profile = os.path.join(profile_dir, "cpu.pprof")
+        if not os.path.isfile(cpu_profile) or os.path.getsize(cpu_profile) == 0:
+            raise RuntimeError("missing CPU profile, build the server with -tags profiling")
+        result["server_queues"] = list(queues.values())
+    with open(os.path.join(out, f"{a.label}.json"), "w") as summary:
+        json.dump(result, summary, indent=1)
     print(f"{a.label}: netns RcvbufErrors +{result['rcvbuf_errors']}, backlog drops +{result['backlog_drops']}, "
           f"socket drops {[(s['owner'], s['drops']) for s in result['socket_drops']]}")
     for line in result["server_buffer_log"]:
@@ -274,6 +327,8 @@ def main():
     p.add_argument("--cut-direction", choices=("up", "down"), help="client to server (up) or server to client (down)")
     p.add_argument("--game-profile", choices=("low-latency", "stable-route"))
     p.add_argument("--optimistic", action="store_true", help="reply to the client before the tunnel is ready")
+    p.add_argument("--server-profile", action="store_true",
+                   help="collect queue peaks and server CPU samples (requires -tags profiling)")
     p.add_argument("--no-native-port", action="store_true", help="request native UDP from a TCP-only server")
     a = p.parse_args()
     if a.hog and a.pin is None:
@@ -292,6 +347,8 @@ def main():
     if a.bursts <= 0 or not a.label or os.path.basename(a.label) != a.label:
         p.error("use a positive burst count and a single filename component as label")
     if a.path == "direct":
+        if a.server_profile:
+            p.error("--server-profile needs a server path")
         a.server = a.client = None
     root = os.geteuid() == 0
     if a.server_user is not None and not root:
