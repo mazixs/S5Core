@@ -2,6 +2,10 @@
 .git
 .gitignore
 .github
+.agents
+.claude
+.ohmygo
+skills-lock.json
 CLAUDE.md
 
 # Local build artifacts

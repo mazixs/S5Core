@@ -150,6 +150,22 @@ is on disk. The full gate that CI runs is `./scripts/pre-commit.sh`. The
 runner, without `-race`, so the `*_windows` code and tests run on every pull
 request.
 
+### Go audit
+
+Run `sh scripts/ohmygo.sh` for the pinned [ohmyGO](https://github.com/boracomet/ohmyGO)
+audit. Its default run checks both source trees, including directories
+named after ignored binaries, and skips local archives under `bench/`.
+Arguments go directly to the upstream tool. Review warnings separately
+from blocking findings. The three
+file-specific exceptions are documented in `.ohmygo/project.json`.
+Run `sh scripts/ohmygo.sh doctor` to check the local Go tools. Use
+`sh scripts/ohmygo.sh gate` in a clean checkout for the upstream checks.
+The gate scans the entire directory, including any local benchmark copies.
+The repository CI script also checks the matrix module and non-Go tooling.
+
+To install the corresponding agent skill for this checkout, run
+`sh scripts/ohmygo.sh install --project .` once. The skill stays local.
+
 ### Helper Scripts
 
 We provide practical helper scripts in the `scripts/` directory to help you test and manage the proxy:
