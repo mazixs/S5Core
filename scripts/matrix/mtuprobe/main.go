@@ -97,15 +97,21 @@ func associate(socks string) (*socksUDP, error) {
 		return fail(err)
 	}
 	var g [2]byte
-	if _, err := io.ReadFull(ctl, g[:]); err != nil || g[1] != 0 {
-		return fail(fmt.Errorf("socks greeting: %v %v", g, err))
+	if _, err := io.ReadFull(ctl, g[:]); err != nil {
+		return fail(fmt.Errorf("socks greeting: %w", err))
+	}
+	if g != [2]byte{5, 0} {
+		return fail(fmt.Errorf("unexpected socks greeting: %v", g))
 	}
 	if _, err := ctl.Write([]byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
 		return fail(err)
 	}
 	var h [4]byte
-	if _, err := io.ReadFull(ctl, h[:]); err != nil || h[1] != 0 {
-		return fail(fmt.Errorf("socks associate: %v %v", h, err))
+	if _, err := io.ReadFull(ctl, h[:]); err != nil {
+		return fail(fmt.Errorf("socks associate: %w", err))
+	}
+	if h[0] != 5 || h[1] != 0 || h[2] != 0 {
+		return fail(fmt.Errorf("unexpected socks associate reply: %v", h))
 	}
 	ip := make(net.IP, map[byte]int{1: 4, 4: 16}[h[3]])
 	if len(ip) == 0 {
