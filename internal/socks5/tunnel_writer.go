@@ -30,6 +30,9 @@ const (
 	// A frame that waited this long is dropped, as UDP would drop it: a
 	// state update this late is worth less than the room it takes.
 	tunnelFrameAge = 250 * time.Millisecond
+	// GameQueueAge is the low-latency send limit and the negotiated
+	// recovery target for an overloaded reply queue.
+	GameQueueAge = 80 * time.Millisecond
 	// Frames of a datagram up to this size take a small buffer, so that a
 	// full queue of them holds no 64 KiB buffers.
 	tunnelSmallFrame = 2048
@@ -61,18 +64,19 @@ func releaseTunnelFrame(f *tunnelFrame) {
 // signal of a client, the server's answer to it) goes ahead of the queue and
 // is built when it is written, so a pending one covers the next.
 type TunnelWriter struct {
-	w       io.Writer
-	control func() []byte
-	written func(payload int) error
-	frames  chan *tunnelFrame
-	queued  atomic.Int64
-	pending atomic.Bool
-	wake    chan struct{}
-	stop    chan struct{}
-	stopped atomic.Bool
-	drops   TunnelDrops
-	shared  *TunnelDrops
-	maxAge  time.Duration
+	w          io.Writer
+	control    func() []byte
+	written    func(payload int) error
+	frames     chan *tunnelFrame
+	queued     atomic.Int64
+	pending    atomic.Bool
+	wake       chan struct{}
+	stop       chan struct{}
+	stopped    atomic.Bool
+	drops      TunnelDrops
+	shared     *TunnelDrops
+	maxAge     time.Duration
+	recoverAge time.Duration
 
 	// What the latency recorder samples of a writer it watches (QueueState).
 	// waitMax is the longest wait of a frame written since the last sample,
@@ -194,6 +198,7 @@ func (t *TunnelWriter) Run() error {
 func (t *TunnelWriter) run(watched bool) error {
 	defer t.drain()
 	defer t.Stop()
+	limit := t.maxAge
 	if watched {
 		// QueueState reads it only once writing, stored after it, says a
 		// write began.
@@ -223,11 +228,18 @@ func (t *TunnelWriter) run(watched bool) error {
 				return nil
 			}
 			waited := time.Since(f.at)
-			if waited > t.maxAge {
+			if waited > limit {
+				// Give an ordinary burst the full queue budget. Only
+				// after a frame would expire anyway, skip stale replies
+				// until the writer reaches a recent update.
+				if t.recoverAge > 0 {
+					limit = t.recoverAge
+				}
 				t.drop(&t.drops.Age)
 				releaseTunnelFrame(f)
 				continue
 			}
+			limit = t.maxAge
 			var err error
 			if watched {
 				t.noteWait(waited)

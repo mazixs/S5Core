@@ -82,11 +82,19 @@ type AdviceDetails struct {
 // behind the upgrade request, before its 101 (docs/veil-spec.md, 8.5).
 const CapWSEarlyData uint16 = 1 << 0
 
+// CapShortUDPQueue selects an 80 ms recovery target after a native UDP
+// fallback reply expires. It has no effect on streams without a native path.
+const CapShortUDPQueue uint16 = 1 << 1
+
+// ErrRequiredCapability means the peer lacks a required extension.
+var ErrRequiredCapability = errors.New("obfs: required capability unavailable")
+
 // TLV types. Hello and Advice have separate namespaces: the kind byte of the
 // frame says which one applies.
 const (
-	helloVersion   = 0x01
-	helloTransport = 0x02
+	helloVersion      = 0x01
+	helloTransport    = 0x02
+	helloCapabilities = 0x03
 
 	adviceTransport    = 0x01
 	adviceWSMinFrame   = 0x02
@@ -116,19 +124,44 @@ func encodeHello(h Hello) []byte {
 	return out
 }
 
+type capabilityOffer struct {
+	requested, required uint16
+}
+
+func (o capabilityOffer) appendTo(payload []byte) []byte {
+	if o.requested == 0 {
+		return payload
+	}
+	payload = append(payload, helloCapabilities, 4)
+	payload = binary.BigEndian.AppendUint16(payload, o.requested)
+	return binary.BigEndian.AppendUint16(payload, o.required)
+}
+
 // decodeHello parses a Hello. Unknown types are skipped.
-func decodeHello(payload []byte) (Hello, error) {
+func decodeHello(payload []byte) (Hello, capabilityOffer, error) {
 	var h Hello
+	var offer capabilityOffer
+	var seen bool
 	err := walkTLV(payload, func(typ byte, value []byte) error {
 		switch typ {
 		case helloVersion:
 			h.Version = string(value)
 		case helloTransport:
 			h.Transport = string(value)
+		case helloCapabilities:
+			if seen || len(value) != 4 {
+				return errors.New("invalid capability offer")
+			}
+			seen = true
+			offer.requested = binary.BigEndian.Uint16(value)
+			offer.required = binary.BigEndian.Uint16(value[2:])
+			if offer.required&^offer.requested != 0 {
+				return errors.New("required capabilities absent from offer")
+			}
 		}
 		return nil
 	})
-	return h, err
+	return h, offer, err
 }
 
 // encodeAdvice turns an Advice into its TLV payload. Zero fields are left
@@ -152,6 +185,7 @@ func encodeAdvice(a AdviceDetails) []byte {
 // and not on the width is a peer this build cannot follow.
 func decodeAdvice(payload []byte) (AdviceDetails, error) {
 	var a AdviceDetails
+	var seenCapabilities bool
 	err := walkTLV(payload, func(typ byte, value []byte) error {
 		switch typ {
 		case adviceTransport:
@@ -176,6 +210,10 @@ func decodeAdvice(payload []byte) (AdviceDetails, error) {
 			case adviceKeepaliveMax:
 				a.KeepaliveMax = time.Duration(n) * time.Second
 			case adviceCapabilities:
+				if seenCapabilities {
+					return errors.New("duplicate capability advertisement")
+				}
+				seenCapabilities = true
 				a.Capabilities = uint16(n)
 			}
 		}
@@ -313,20 +351,24 @@ func (c *conn) encodePayloadControl(buf []byte, kind frameKind, payload []byte) 
 func (c *conn) deliverControl(kind frameKind, payload []byte) error {
 	switch kind {
 	case kindHello:
-		if c.cfg.Role != RoleServer || c.helloSeen {
+		if c.cfg.Role != RoleServer || c.helloSeen || c.readData {
 			return nil
 		}
 		c.helloSeen = true
-		h, err := decodeHello(payload)
+		h, offer, err := decodeHello(payload)
 		if err != nil {
 			return err
 		}
+		if offer.required&^c.localCaps != 0 {
+			return ErrRequiredCapability
+		}
+		c.negotiated.Store(uint32(c.localCaps & offer.requested))
 		c.clientBuild = h.Version
 		if c.cfg.OnHello != nil {
 			c.cfg.OnHello(h)
 		}
 	case kindAdvice:
-		if c.cfg.Role != RoleClient || c.adviceSeen {
+		if c.cfg.Role != RoleClient || c.adviceSeen || c.readData {
 			return nil
 		}
 		c.adviceSeen = true
@@ -334,6 +376,10 @@ func (c *conn) deliverControl(kind frameKind, payload []byte) error {
 		if err != nil {
 			return err
 		}
+		if c.requiredCaps&^a.Capabilities != 0 {
+			return ErrRequiredCapability
+		}
+		c.negotiated.Store(uint32(c.localCaps & a.Capabilities))
 		if c.cfg.OnAdvice != nil {
 			c.cfg.OnAdvice(a.Advice)
 		}

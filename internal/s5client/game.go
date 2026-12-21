@@ -3,6 +3,8 @@ package s5client
 import (
 	"errors"
 	"time"
+
+	"github.com/mazixs/S5Core/internal/socks5"
 )
 
 const (
@@ -10,7 +12,6 @@ const (
 	gameStableRoute  = "stable-route"
 	gameDialTimeout  = 1250 * time.Millisecond
 	gameProbeTimeout = 750 * time.Millisecond
-	gameQueueAge     = 80 * time.Millisecond
 )
 
 func (cfg *clientParams) prepareGameProfile() error {
@@ -47,6 +48,6 @@ func (n *nativeClient) applyGameProfile(profile string) {
 	// immediately when it exceeds the verified native path size.
 	n.bounded.Store(false)
 	if profile == gameLowLatency {
-		n.writer.LimitAge(gameQueueAge)
+		n.writer.LimitAge(socks5.GameQueueAge)
 	}
 }

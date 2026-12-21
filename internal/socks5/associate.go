@@ -862,6 +862,10 @@ func (t *udpTunnel) startFallback() *udpMeter {
 		}
 		return nil
 	})
+	if short := t.s.config.ShortUDPQueue; short != nil && short(t.tcpConn) {
+		t.fallback.recoverAge = GameQueueAge
+		t.s.config.Logger.Debug("Selected short UDP reply queue", "recovery_age", GameQueueAge)
+	}
 	t.fallback.Count(&t.count.Drops)
 	return tcpMeter
 }

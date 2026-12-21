@@ -420,3 +420,31 @@ func TestTunnelWriterAgeLimit(t *testing.T) {
 		}
 	})
 }
+
+func TestReplyQueueCatchesUpOnlyAfterExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var buf bytes.Buffer
+		tw := NewTunnelWriter(&buf, nil, func(payload int) error {
+			// A second 120 ms wait after recovery must be allowed.
+			if payload == 6 {
+				time.Sleep(120 * time.Millisecond)
+			}
+			return nil
+		})
+		tw.recoverAge = GameQueueAge
+		tw.Submit([]byte("expired"), nil, 7)
+		time.Sleep(150 * time.Millisecond)
+		tw.Submit([]byte("stale"), nil, 5)
+		time.Sleep(120 * time.Millisecond)
+		tw.Submit([]byte("recent"), nil, 6)
+		tw.Submit([]byte("burst"), nil, 5)
+		done := make(chan error, 1)
+		go func() { done <- tw.Run() }()
+		time.Sleep(130 * time.Millisecond)
+		synctest.Wait()
+		tw.Stop()
+		if err := <-done; err != nil || tw.Dropped() != 2 || buf.String() != "recentburst" {
+			t.Fatalf("drops=%d output=%q err=%v", tw.Dropped(), buf.String(), err)
+		}
+	})
+}

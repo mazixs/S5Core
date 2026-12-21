@@ -373,6 +373,7 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 	command := socks5.UDPTunnelCommand
 	if requestedNative {
 		command = socks5.UDPNativeCommand
+		cfg.requestShortQueue = cfg.GameProfile == gameLowLatency
 	}
 	optimistic := cfg.OptimisticConnect
 
@@ -580,6 +581,7 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 		fallback := append([]byte(nil), wireReq...)
 		fallback[1] = socks5.UDPTunnelCommand
 		requestedNative, command = false, socks5.UDPTunnelCommand
+		cfg.requestShortQueue = false
 		conn, used, err := dial(cfg, fallback)
 		cfg = used
 		if err != nil {

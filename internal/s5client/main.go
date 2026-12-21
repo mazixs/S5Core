@@ -242,6 +242,8 @@ type clientParams struct {
 	// setup, when set, is the state an association keeps across the tunnels
 	// of its setup (udpSetup).
 	setup tunnelSetup
+	// Only an actual native UDP request can select the short reply queue.
+	requestShortQueue bool
 	// awaitUpgrade keeps dialServer on the plain upgrade, see waitingForUpgrade.
 	awaitUpgrade bool
 }
@@ -1335,7 +1337,11 @@ func wrapTunnel(serverConn net.Conn, cfg clientParams) (net.Conn, error) {
 			Transport: string(cfg.effectiveTransport()),
 		},
 	}
-	return obfs.NewClientConnWithOptions(serverConn, obfsCfg, obfs.ConnOptions{OnAdviceDetails: adviceFor(cfg)})
+	opts := obfs.ConnOptions{OnAdviceDetails: adviceFor(cfg)}
+	if cfg.requestShortQueue {
+		opts.RequestCapabilities = obfs.CapShortUDPQueue
+	}
+	return obfs.NewClientConnWithOptions(serverConn, obfsCfg, opts)
 }
 
 func buildUserPassAuthPacket(user, pass string) []byte {

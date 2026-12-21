@@ -335,7 +335,7 @@ The server controls its own outgoing frames.
 
 | Value | Behavior while playing |
 | --- | --- |
-| `low-latency` | On a short-RTT path probe active UDP every 200-250 ms. Use the stream temporarily after at least 400 ms of silence and two overdue probes. Require three missed probes spanning at least 600 ms and three smoothed round trips before declaring the path lost. Drop outgoing datagrams that waited over 80 ms in a native association's fallback queue. A frame already being written must finish. |
+| `low-latency` | On a short-RTT path probe active UDP every 200-250 ms. Use the stream temporarily after at least 400 ms of silence and two overdue probes. Require three missed probes spanning at least 600 ms and three smoothed round trips before declaring the path lost. Drop outgoing datagrams that waited over 80 ms in a native association's fallback queue. A compatible server uses [80 ms for recovery](../design/capability-negotiation.md) only after a reply has waited over 250 ms on that association. A frame already being written must finish. |
 | `stable-route` | Disable the search for faster source ports, overriding `UDP_NATIVE_ROUTE_CANDIDATES`. Keep the normal probe cadence, loss decision and 250 ms queue limit. This profile rejects `INGRESS_CAROUSEL=true`. |
 
 During active traffic both profiles retry a failed UDP path at least
