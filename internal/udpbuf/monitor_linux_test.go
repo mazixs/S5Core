@@ -9,6 +9,34 @@ import (
 	"testing"
 )
 
+func TestExpansionRespectsTheProcessLimitAndClosedSockets(t *testing.T) {
+	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	// Model the two busy associations which already hold the budget.
+	prior := expanded.Add(2) - 2
+	defer expanded.Store(prior)
+	size, raised := expand(c, 2*Want)
+	if raised || size != 2*Want || expanded.Load() != prior+2 {
+		t.Fatal("third socket took a reservation")
+	}
+	m := NewMonitor(nil, "target")
+	m.raised = true
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	m.Finish(c)
+	m.Finish(c)
+	if expanded.Load() != prior+1 {
+		t.Fatal("lost or duplicated reservation on shutdown")
+	}
+	if _, ok := memory(c); ok {
+		t.Fatal("read counters on a closed descriptor")
+	}
+}
+
 func TestMonitorAccountsForOnlyItsOwnSocket(t *testing.T) {
 	var out bytes.Buffer
 	log := slog.New(slog.NewTextHandler(&out, nil))
