@@ -272,23 +272,27 @@ route points back into this same adapter and rolls back startup. A later
 status check only reports the problem. The counts describe local routing,
 not the reachability of the remote service.
 
-#### Latency in a full tunnel: `ping` does not measure it
+#### Measuring full-tunnel latency
 
-While a full tunnel is up, `ping` to any address answers in 0.1-1 ms, including
-addresses that do not exist: the ICMP echo is answered by the network stack
-inside `tun2socks` and never enters the tunnel, and SOCKS5 carries no ICMP. Seen
-on `tun2socks` 2.7.0 on Linux; the Windows build was not checked. An
-application that picks a region or a server by ICMP sees every choice equally
-close and picks at random.
+An ICMP echo routed into tun2socks can get a local reply even when the
+destination is unreachable. This was observed on Linux with v2.7.0. In an
+[isolated Windows test](../benchmarks/windows-client-2026-12-22.md#which-stack-answers-ping),
+the same version's network stack answered all nine IPv4 and three IPv6
+requests without a network uplink. The standard CLI has no switch to
+suppress these replies. Check the route first. A local reply cannot
+distinguish a nearby region from a distant one.
 
-What does measure the path:
-
-- the time to the first byte through the tunnel: `curl -o /dev/null -s -w '%{time_starttransfer}\n' https://host/` (it has to come from the target; the TCP handshake with the application may be completed locally by `tun2socks`, so the connect time is not a measure either);
-- the server's session journal: `dial_ms` is the server's own connect to the
-  target, `first_byte_ms` the wait for its first answer
-  ([observability policy](../design/observability-policy.md));
-- `ping` to the server's own address, which the script pins outside the
-  tunnel, gives the path to the server and nothing past it.
+- For an HTTPS endpoint you control, use a small known response. In
+  PowerShell, `curl.exe -fsS -w '\n%{time_starttransfer}\n' https://host/`
+  prints the body and time to first byte in seconds. Check the body.
+  The local stack can complete the TCP handshake before the remote host
+  responds. Time to first byte also includes server processing.
+- In the [server journal](../design/observability-policy.md), compare
+  `dial_ms` for the server-to-target connection with `first_byte_ms` for
+  the first reply.
+- A ping to an ingress pinned outside the tunnel measures only that leg.
+  For UDP, use a timestamped application echo through the same route as
+  the game and count missed deadlines as well as loss.
 
 For intermittent failures see [collecting a network incident](network-incidents.md).
 
