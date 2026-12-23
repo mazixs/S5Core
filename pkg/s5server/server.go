@@ -699,7 +699,7 @@ func (s *Server) Start(ctx context.Context) (err error) {
 	if err := s.openJournal(); err != nil {
 		return err
 	}
-	udpbuf.Report(s.logger)
+	udpbuf.ReportServer(s.logger)
 	if s.cfg.UDPPort != "" {
 		addr := s.listenAddr(s.cfg.UDPPort)
 		hub, err := nativeudp.Listen(addr, s.logger)

@@ -630,7 +630,7 @@ func Listen(addr string, logger *slog.Logger) (*Hub, error) {
 	if err != nil {
 		return nil, err
 	}
-	c, err := udpbuf.ListenUDP("udp", a)
+	c, err := udpbuf.ListenServerUDP("udp", a)
 	if err != nil {
 		return nil, err
 	}

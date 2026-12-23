@@ -4,7 +4,7 @@ import (
 	"log/slog"
 	"net"
 	"sync"
-	"sync/atomic"
+
 	"time"
 	"unsafe"
 
@@ -15,13 +15,13 @@ import (
 // Monitor attributes kernel drops to one receive socket. The reader calls
 // Read after a successful receive. Finish can run concurrently with Read.
 type Monitor struct {
-	log          *slog.Logger
-	role         string
-	reads        uint8 // only the reader touches this
-	mu           sync.Mutex
-	done, raised bool
-	last, peak   uint32
-	reported     time.Time
+	log        *slog.Logger
+	role       string
+	reads      uint8 // only the reader touches this
+	mu         sync.Mutex
+	done       bool
+	last, peak uint32
+	reported   time.Time
 }
 
 // NewMonitor does not allocate any additional receive memory.
@@ -69,9 +69,6 @@ func (m *Monitor) sample(c *net.UDPConn, final bool) {
 	}
 	if final {
 		m.done = true
-		if m.raised {
-			expanded.Add(-1)
-		}
 	}
 	mem, ok := memory(c)
 	if !ok {
@@ -84,38 +81,10 @@ func (m *Monitor) sample(c *net.UDPConn, final bool) {
 		m.mu.Unlock()
 		return
 	}
-	size := mem.capacity
-	if !final && !m.raised && mem.capacity == 2*Want && m.peak >= mem.capacity*3/4 {
-		size, m.raised = expand(c, mem.capacity)
-	}
 	peak := m.peak
 	m.last, m.peak, m.reported = mem.drops, 0, time.Now()
 	m.mu.Unlock()
 	if m.log != nil {
-		m.log.Warn("UDP socket dropped datagrams", "role", m.role, "drops", delta, "peak_queue_bytes", peak, "buffer_bytes", mem.capacity, "new_buffer_bytes", size)
+		m.log.Warn("UDP socket dropped datagrams", "role", m.role, "drops", delta, "peak_queue_bytes", peak, "buffer_bytes", mem.capacity)
 	}
-}
-
-// Up to two busy sockets can borrow another 4 MiB each (Linux reports
-// doubled sizes). Leave small system limits and idle associations alone.
-var expanded atomic.Int32
-
-func expand(c *net.UDPConn, size uint32) (uint32, bool) {
-	if expanded.Add(1) > 2 {
-		expanded.Add(-1)
-		return size, false
-	}
-	if limit() >= 2*Want && c.SetReadBuffer(2*Want) == nil {
-		if after, ok := memory(c); ok {
-			if after.capacity > size {
-				return after.capacity, true
-			}
-			size = after.capacity
-		} else {
-			// Keep the reservation until close if readback failed.
-			return 0, true
-		}
-	}
-	expanded.Add(-1)
-	return size, false
 }

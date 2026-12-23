@@ -163,7 +163,7 @@ func (a *plainAssociation) bind(conn conn, client net.Conn) error {
 	if bindAddr.IP == nil {
 		bindAddr.IP = net.IPv4zero
 	}
-	clientConn, err := udpbuf.ListenUDP("udp", bindAddr)
+	clientConn, err := udpbuf.ListenServerUDP("udp", bindAddr)
 	if err != nil {
 		if err := sendReply(conn, serverFailure, nil); err != nil {
 			return fmt.Errorf("failed to send reply: %w", err)

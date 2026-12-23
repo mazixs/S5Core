@@ -526,9 +526,9 @@ tunnel.
 > that path stops answering, the same association uses the encrypted TCP
 > tunnel (`0x83`). A server without native UDP carries the association by `0x83`,
 > on the same connection for a 2.3 node and on a new one for 2.2. See the [local game-loss results](../benchmarks/nativeudp-game-loss-2026-09-25.md).
-> Every relay UDP socket asks for a 2 MiB receive buffer, and both binaries
+> Linux servers request 4 MiB per UDP socket (8 MiB reported). Clients request 2 MiB. Both binaries
 > log at startup what the kernel gave. A server without `CAP_NET_ADMIN` needs
-> `net.core.rmem_max` of at least 2097152 on the host, or bursts of game
+> `net.core.rmem_max` of at least 4194304 on the host, or bursts of game
 > answers overflow the buffer ([Docker guide](docker.md#game-udp-loses-answers-in-bursts)).
 > While an association carries traffic, the client writes `UDP Tunnel running`
 > once a minute by default with its age and totals so far (`sent`, `sent_bytes`,

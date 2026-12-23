@@ -318,25 +318,25 @@ every burst, 5% of what a match sent, on a path that lost nothing. The
 host's counters did not show it: the drops happen in the container's network
 namespace.
 
-Every UDP socket the server relays through asks for 2 MiB: the sockets of
+Every UDP socket the Linux server relays through requests 4 MiB, including the sockets of
 `0x03` and `0x83` associations and the native UDP socket. Memory is taken as
 datagrams arrive, so a quiet socket costs nothing more. Without
 `CAP_NET_ADMIN`, which the base file drops, the kernel caps the request at
 `net.core.rmem_max`, usually 212 992 as well. The server says at startup
 which one it got, in the kernel's accounting, which is twice the request and
-what `ss -uam` shows as `rb`: 4 MiB when full, and 425 984 with the usual
+what `ss -uam` shows as `rb`: 8 MiB when full, and 425 984 with the usual
 ceiling, about 185 datagrams, twice the default but short of a burst:
 
 ```text
-level=INFO msg="UDP receive buffer" bytes=4194304
-level=WARN msg="UDP receive buffer below what answer bursts need, set net.core.rmem_max=2097152 on the host" bytes=425984 rmem_max=212992
+level=INFO msg="UDP receive buffer" bytes=8388608
+level=WARN msg="UDP receive buffer below what answer bursts need, set net.core.rmem_max=4194304 on the host" bytes=425984 rmem_max=212992
 ```
 
 Raise the ceiling on the host and restart the container, because a socket
 takes its size when it opens:
 
 ```bash
-echo 'net.core.rmem_max = 2097152' | sudo tee /etc/sysctl.d/60-s5core-udp.conf
+echo 'net.core.rmem_max = 4194304' | sudo tee /etc/sysctl.d/60-s5core-udp.conf
 sudo sysctl --system
 docker compose restart s5core
 ```
@@ -349,7 +349,7 @@ permission denied`. Datagrams dropped on a full buffer are counted in
 container's namespace: a number that grows with the game is this, and one
 that stays at zero while the game loses answers points to the path.
 
-The client asks for the same 2 MiB on its UDP sockets and logs the same line.
+The client still requests 2 MiB (4 MiB reported on Linux).
 Run as root, it gets them regardless of `rmem_max`.
 
 ### TCP Fast Open

@@ -9,29 +9,43 @@ import (
 	"testing"
 )
 
-func TestExpansionRespectsTheProcessLimitAndClosedSockets(t *testing.T) {
-	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+func TestServerQueuesStartAtEightMiBOrKernelLimit(t *testing.T) {
+	if serverWant != 4<<20 {
+		t.Fatalf("unexpected request %d", serverWant)
+	}
+	initial, err := probe(serverWant)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
-	// Model the two busy associations which already hold the budget.
-	prior := expanded.Add(2) - 2
-	defer expanded.Store(prior)
-	size, raised := expand(c, 2*Want)
-	if raised || size != 2*Want || expanded.Load() != prior+2 {
-		t.Fatal("third socket took a reservation")
+	// Keep a third socket open to cover the former two-socket expansion limit.
+	for _, listen := range []func(string, *net.UDPAddr) (*net.UDPConn, error){ListenServerUDP, ListenUnicast, ListenUnicast} {
+		c, err := listen("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		mem, ok := memory(c)
+		if !ok {
+			t.Skip("socket memory accounting unavailable")
+		}
+		if int(mem.capacity) != initial.Bytes || (initial.Bytes != 8<<20 && initial.Bytes != 2*min(serverWant, initial.Limit)) {
+			t.Fatalf("initial capacity %d, probe %+v", mem.capacity, initial)
+		}
+		t.Logf("initial capacity %d, queued %d", mem.capacity, mem.queued)
+	}
+}
+
+func TestMonitorFinishOnClosedSocket(t *testing.T) {
+	c, err := ListenUnicast("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
 	}
 	m := NewMonitor(nil, "target")
-	m.raised = true
 	if err := c.Close(); err != nil {
 		t.Fatal(err)
 	}
 	m.Finish(c)
 	m.Finish(c)
-	if expanded.Load() != prior+1 {
-		t.Fatal("lost or duplicated reservation on shutdown")
-	}
 	if _, ok := memory(c); ok {
 		t.Fatal("read counters on a closed descriptor")
 	}
@@ -86,7 +100,7 @@ func TestMonitorAccountsForOnlyItsOwnSocket(t *testing.T) {
 	m.Finish(sink)
 	got := out.String()
 	if strings.Contains(got, "native_ingress") || strings.Contains(got, "127.0.") || strings.Count(got, "role=target") != 2 ||
-		!strings.Contains(got, fmt.Sprintf("drops=%d ", first.drops)) || !strings.Contains(got, fmt.Sprintf("drops=%d ", second.drops-first.drops)) || m.raised {
+		!strings.Contains(got, fmt.Sprintf("drops=%d ", first.drops)) || !strings.Contains(got, fmt.Sprintf("drops=%d ", second.drops-first.drops)) {
 		t.Fatalf("unexpected socket reports: %s", got)
 	}
 }
