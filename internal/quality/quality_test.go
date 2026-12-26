@@ -127,6 +127,37 @@ func TestLiveEventsAndCooldownLeaveMinutePeaksIntact(t *testing.T) {
 	})
 }
 
+func TestSimultaneousMinuteReportsDoNotCrowdOutWarnings(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var m Monitor
+		start := time.Now()
+		events := make(chan Event, 32)
+		for i := range 25 {
+			defer m.Watch(Link{Leg: "native_udp", UDP: func() UDP {
+				u := UDP{Up: 1, Down: 1}
+				if i == 24 && time.Since(start) >= time.Minute {
+					u.Lost = 1
+				}
+				return u
+			}, Emit: func(e Event) { events <- e }})()
+		}
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if len(events) != 25 {
+			t.Fatalf("got %d simultaneous reports, want 25", len(events))
+		}
+		n := 0
+		for range 25 {
+			if (<-events).Reason == Loss {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Fatalf("got %d loss warnings, want one", n)
+		}
+	})
+}
+
 func TestUnknownCountersAndMissingUDPProbesAreNotZeroLatency(t *testing.T) {
 	var d detector
 	d.tcp(time.Now(), tcptune.Counters{RTT: time.Second})

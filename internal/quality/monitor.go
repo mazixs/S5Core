@@ -161,18 +161,22 @@ func (m *Monitor) run(done <-chan struct{}) {
 			slog.Warn("Link quality sampling limited", "event", "quality_limited", "omitted_legs", omitted, "suppressed_events", suppressed)
 			suppressed = 0
 		}
-		// Bound bursts even if many connections share the same broken link.
+		// Bound warning bursts on a shared broken link. Summaries are
+		// already limited to one per tracked leg per minute. After a
+		// restart many are due together and must not consume this budget.
 		budget := 16
 		for _, t := range work {
 			e, ok := t.poll(time.Now())
 			if !ok {
 				continue
 			}
-			if budget == 0 {
-				suppressed++
-				continue
+			if e.Reason != Summary {
+				if budget == 0 {
+					suppressed++
+					continue
+				}
+				budget--
 			}
-			budget--
 			t.Emit(e)
 		}
 		clear(work)
