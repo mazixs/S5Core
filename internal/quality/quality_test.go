@@ -8,6 +8,18 @@ import (
 	"github.com/mazixs/S5Core/internal/tcptune"
 )
 
+func TestFirstRTTAndCooldownBoundaries(t *testing.T) {
+	start := time.Unix(1, 0)
+	var d detector
+	if got := d.sample(start, 500*time.Millisecond); got != HighRTT {
+		t.Errorf("first 500 ms sample = %v, want HighRTT", got)
+	}
+	d.lastEvent[HighRTT] = start
+	if d.due(start.Add(warningCooldown-time.Nanosecond), HighRTT) || !d.due(start.Add(warningCooldown), HighRTT) {
+		t.Fatal("warning should become eligible exactly at the cooldown boundary")
+	}
+}
+
 func TestSingleSpikeAndZeroLossJitter(t *testing.T) {
 	start := time.Now()
 	var d detector

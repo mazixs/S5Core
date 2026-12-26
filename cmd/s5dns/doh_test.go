@@ -59,6 +59,12 @@ func TestDoHRecoveryAfterHTTP2Timeout(t *testing.T) {
 				}
 				w.Write(answer)
 			}))
+			var sockets atomic.Int32
+			srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+				if state == http.StateNew {
+					sockets.Add(1)
+				}
+			}
 			srv.EnableHTTP2 = true
 			srv.StartTLS()
 			defer srv.Close()
@@ -107,6 +113,9 @@ func TestDoHRecoveryAfterHTTP2Timeout(t *testing.T) {
 			r := resolver{primary: u.exchange, generation: 1}
 			r.probe(ctx)
 			r.probe(ctx)
+			if n := sockets.Load(); n != 2 {
+				t.Fatalf("opened %d connections, want one stalled and one reused after recovery", n)
+			}
 			if r.generation != 2 {
 				t.Fatal("health probes did not recover on a new connection")
 			}

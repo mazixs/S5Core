@@ -21,7 +21,7 @@ func (halfClosedService) Read([]byte) (int, error) { return 0, io.EOF }
 func (halfClosedService) CloseWrite() error        { return nil }
 
 func TestReverseTCPDrain(t *testing.T) {
-	for _, action := range []string{"read", "revoke", "timeout"} {
+	for _, action := range []string{"read", "revoke", "timeout", "idle"} {
 		t.Run(action, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				c, s, route := pair(t)
@@ -47,16 +47,24 @@ func TestReverseTCPDrain(t *testing.T) {
 				if _, err = st.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
 					t.Fatalf("expected service FIN, got %v", err)
 				}
-				if _, err = st.Write([]byte("final")); err != nil {
-					t.Fatal(err)
-				}
-				if err = st.CloseWrite(); err != nil {
-					t.Fatal(err)
+				// An idle peer leaves the remaining copy blocked on Read.
+				// Sending the last bytes instead blocks it on the service Write.
+				if action != "idle" {
+					if _, err = st.Write([]byte("final")); err != nil {
+						t.Fatal(err)
+					}
+					if err = st.CloseWrite(); err != nil {
+						t.Fatal(err)
+					}
 				}
 				synctest.Wait()
+				if action == "timeout" || action == "idle" {
+					time.Sleep(29 * time.Second)
+					synctest.Wait()
+				}
 				select {
 				case <-done:
-					t.Fatal("wire FIN interrupted the pending write")
+					t.Fatal("bridge closed before the drain deadline")
 				default:
 				}
 				switch action {
@@ -67,8 +75,8 @@ func TestReverseTCPDrain(t *testing.T) {
 					}
 				case "revoke":
 					revoke()
-				case "timeout":
-					time.Sleep(31 * time.Second)
+				case "timeout", "idle":
+					time.Sleep(2 * time.Second)
 				}
 				synctest.Wait()
 				select {
@@ -132,6 +140,14 @@ func TestReverseTCPPropagatesTargetReset(t *testing.T) {
 }
 
 func TestReverseSOCKSRevokeAfterFIN(t *testing.T) {
+	testReverseRevokeAfterFIN(t, true)
+}
+
+func TestReverseTCPRevokeAfterFIN(t *testing.T) {
+	testReverseRevokeAfterFIN(t, false)
+}
+
+func testReverseRevokeAfterFIN(t *testing.T, socks bool) {
 	c, s, route := pair(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -143,31 +159,50 @@ func TestReverseSOCKSRevokeAfterFIN(t *testing.T) {
 	deadline, _ := ctx.Deadline()
 	_ = ln.SetDeadline(deadline)
 	target := ln.Addr().(*net.TCPAddr).AddrPort()
-	revoke, err := c.AllowExit(target)
+	publish := func() (func(), error) {
+		if socks {
+			return c.AllowExit(target)
+		}
+		return c.PublishTCP("service", target)
+	}
+	revoke, err := publish()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err = c.Connect(ctx, route); err != nil {
 		t.Fatal(err)
 	}
-	via, err := ListenSOCKS(ctx, netip.MustParseAddrPort("127.0.0.1:0"),
-		func(user, pass string) bool { return user == "a" && pass == "test" },
-		func(_ string, dst netip.AddrPort) *Session {
-			if dst != target {
-				return nil
-			}
-			return s
-		})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer via.Close()
-	d, err := proxy.SOCKS5("tcp", via.Addr().String(), &proxy.Auth{User: "a", Password: "test"}, proxy.Direct)
-	if err != nil {
-		t.Fatal(err)
-	}
-	dial := func() (net.Conn, error) {
-		return d.(proxy.ContextDialer).DialContext(ctx, "tcp", target.String())
+	bind := netip.MustParseAddrPort("127.0.0.1:0")
+	var dial func() (net.Conn, error)
+	if socks {
+		via, err := ListenSOCKS(ctx, bind,
+			func(user, pass string) bool { return user == "a" && pass == "test" },
+			func(_ string, dst netip.AddrPort) *Session {
+				if dst != target {
+					return nil
+				}
+				return s
+			})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer via.Close()
+		d, err := proxy.SOCKS5("tcp", via.Addr().String(), &proxy.Auth{User: "a", Password: "test"}, proxy.Direct)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dial = func() (net.Conn, error) {
+			return d.(proxy.ContextDialer).DialContext(ctx, "tcp", target.String())
+		}
+	} else {
+		via, err := s.ForwardTCP(ctx, bind, "service")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer via.Close()
+		dial = func() (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", via.Addr().String())
+		}
 	}
 	// Every local reader has seen EOF but can still send more data.
 	for range slots / 2 {
@@ -190,17 +225,33 @@ func TestReverseSOCKSRevokeAfterFIN(t *testing.T) {
 		}
 	}
 	revoke()
-	if _, err = c.AllowExit(target); err != nil {
+	if _, err = publish(); err != nil {
 		t.Fatal(err)
 	}
+	// A local TCP handshake can succeed even when all forward slots are
+	// occupied. Require a byte from the newly published target.
+	go func() {
+		tcp, err := ln.AcceptTCP()
+		if err != nil {
+			return
+		}
+		defer tcp.Close()
+		_ = tcp.SetWriteDeadline(deadline)
+		_, _ = tcp.Write([]byte("!"))
+	}()
 	for {
 		app, err := dial()
 		if err == nil {
+			_ = app.SetReadDeadline(deadline)
+			var b [1]byte
+			_, err = io.ReadFull(app, b[:])
 			app.Close()
-			return
+			if err == nil && b[0] == '!' {
+				return
+			}
 		}
 		if ctx.Err() != nil {
-			t.Fatalf("SOCKS slots still busy after revoke: %v", err)
+			t.Fatalf("no response from target after revoke: %v", err)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
