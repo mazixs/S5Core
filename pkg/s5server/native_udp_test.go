@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mazixs/S5Core/internal/quality"
 	"github.com/mazixs/S5Core/internal/socks5"
 	"github.com/mazixs/S5Core/pkg/nativeudp"
 	"github.com/mazixs/S5Core/pkg/obfs"
@@ -595,10 +596,8 @@ func TestTheEndOfANativeAssociationSaysWhatThePathLost(t *testing.T) {
 	}
 }
 
-// The relay takes the answers to TCP for good only when the path is gone
-// (decision 18 of docs/plan/native-udp-review.md): a session with no peer
-// yet, a removed one, a closed hub. One failed write is not that.
-func TestANativeSendSaysWhenThePathIsGone(t *testing.T) {
+func nativePeerPair(t *testing.T) (*nativeAssociation, *nativeudp.Session, *net.UDPConn) {
+	t.Helper()
 	psk, secret := bytes.Repeat([]byte{7}, 32), []byte("secret")
 	serverKeys, err := veil.DeriveDatagram(psk, secret, veil.Context{}, veil.RoleServer)
 	if err != nil {
@@ -612,8 +611,85 @@ func TestANativeSendSaysWhenThePathIsGone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer hub.Close()
+	t.Cleanup(func() { _ = hub.Close() })
 	a := &nativeAssociation{hub: hub, session: hub.RegisterPeer(serverKeys, netip.MustParseAddr("127.0.0.1"))}
+	t.Cleanup(a.Close)
+	udp, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: hub.Port()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = udp.Close() })
+	_ = udp.SetDeadline(time.Now().Add(3 * time.Second))
+	return a, nativeudp.NewSession(clientKeys), udp
+}
+
+func TestNativeInputQueueDropsReachLiveQualityAndAssociationEnd(t *testing.T) {
+	a, client, udp := nativePeerPair(t)
+	target, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	body := socksDatagram(&socks5.AddrSpec{IP: net.IPv4(127, 0, 0, 1), Port: target.LocalAddr().(*net.UDPAddr).Port}, []byte("tick"))
+	// Fill the real queue before starting the relay so no scheduler timing
+	// determines how many packets are discarded.
+	capacity := cap(a.session.Packets())
+	for range capacity + 3 {
+		if err := client.SealWrite(nativeudp.KindData, body, func(b []byte) error { _, err := udp.Write(b); return err }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for until := time.Now().Add(3 * time.Second); a.hub.ExtendedStats().DataQueueDrops != 3; {
+		if time.Now().After(until) {
+			t.Fatalf("native input: %+v", a.hub.ExtendedStats())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	var live quality.UDP
+	ended := make(chan *socks5.ConnEnd, 1)
+	relay, err := socks5.New(&socks5.Config{
+		NativeUDP: func(net.Conn) (socks5.NativeAssociation, error) { return a, nil },
+		WatchRelay: func(_ net.Conn, _ *socks5.ConnEnd, link quality.Link) func() {
+			if link.UDP != nil {
+				live = link.UDP()
+			}
+			return func() {}
+		},
+		OnConnEnd: func(_ net.Conn, end *socks5.ConnEnd) { ended <- end },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, peer := net.Pipe()
+	defer conn.Close()
+	go func() { _ = relay.ServeConnContext(t.Context(), peer) }()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	if code := socksOver(t, conn, socks5.UDPNativeCommand, []byte{1, 0, 0, 0, 0, 0, 0}); code != 0 {
+		t.Fatalf("native reply code %d", code)
+	}
+	_ = target.SetReadDeadline(time.Now().Add(3 * time.Second))
+	var b [16]byte
+	for range capacity {
+		if n, _, err := target.ReadFromUDPAddrPort(b[:]); err != nil || string(b[:n]) != "tick" {
+			t.Fatalf("target received %q: %v", b[:n], err)
+		}
+	}
+	_ = conn.Close()
+	select {
+	case e := <-ended:
+		if live.Drops != 3 || live.Lost != 0 || e.NativeQueueDrops != 3 || e.NativeLost != 0 || e.TunnelDrops != 0 || e.UDPRelay.Drops != 0 {
+			t.Fatalf("live=%+v queue=%d lost=%d tunnel=%d relay=%d", live, e.NativeQueueDrops, e.NativeLost, e.TunnelDrops, e.UDPRelay.Drops)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("association did not close")
+	}
+}
+
+// The relay takes the answers to TCP for good only when the path is gone
+// (decision 18 of docs/plan/native-udp-review.md): a session with no peer
+// yet, a removed one, a closed hub. One failed write is not that.
+func TestANativeSendSaysWhenThePathIsGone(t *testing.T) {
+	a, client, udp := nativePeerPair(t)
 	gone := func(stage string, err error, cause error) {
 		t.Helper()
 		if !errors.Is(err, socks5.ErrNativePathGone) || !errors.Is(err, cause) {
@@ -622,13 +698,6 @@ func TestANativeSendSaysWhenThePathIsGone(t *testing.T) {
 	}
 	gone("no peer yet", a.Send([]byte("x")), nativeudp.ErrPacket)
 
-	udp, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: hub.Port()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer udp.Close()
-	_ = udp.SetDeadline(time.Now().Add(3 * time.Second))
-	client := nativeudp.NewSession(clientKeys)
 	wire, err := client.Seal(nil, nativeudp.KindProbe, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -644,7 +713,7 @@ func TestANativeSendSaysWhenThePathIsGone(t *testing.T) {
 		t.Fatalf("a session with a peer: %v", err)
 	}
 
-	_ = hub.Close()
+	_ = a.hub.Close()
 	gone("closed hub", a.Send([]byte("x")), net.ErrClosed)
 	a.Close()
 	gone("removed session", a.Send([]byte("x")), nativeudp.ErrPacket)

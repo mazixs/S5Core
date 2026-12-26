@@ -56,6 +56,39 @@ func TestTCPOnlyCountsActiveSocketsAndOutstandingData(t *testing.T) {
 	}
 }
 
+func TestSendStallNeedsEvidenceOfNoACKProgress(t *testing.T) {
+	start := time.Now()
+	const windows = tcptune.CounterInFlightBytes | tcptune.CounterBytesSent
+	c := tcptune.Counters{Has: windows}
+	var d detector
+	for i := range 3 {
+		c.BytesSent += 100
+		c.InFlightBytes += 100
+		got := d.tcp(start.Add(time.Duration(i)*interval), c)
+		if (got == SendStall) != (i == 2) {
+			t.Fatalf("tick %d, every new byte still in flight: %v", i, got)
+		}
+	}
+	// ACKs can arrive even while the outstanding byte count grows.
+	for i, flight := range []uint32{350, 350, 400, 50, 0} {
+		c.BytesSent += 100
+		c.InFlightBytes = flight
+		if d.tcp(start.Add(time.Duration(i+3)*interval), c) == SendStall {
+			t.Fatalf("ACK progress with %d bytes still in flight counted as a stall", flight)
+		}
+	}
+	// Neither packets outstanding alone (older Linux) nor bytes outstanding
+	// alone can distinguish a full, flowing pipe from one that stalled.
+	for _, field := range []tcptune.CounterField{tcptune.CounterUnacked, tcptune.CounterInFlightBytes} {
+		var partial detector
+		c := tcptune.Counters{Has: field, Unacked: 1, InFlightBytes: 100}
+		partial.tcp(start, c)
+		if partial.tcp(start.Add(time.Second), c) == SendStall {
+			t.Fatalf("inferred a stall from field %v alone", field)
+		}
+	}
+}
+
 func TestUDPGapNeedsTwoWayTrafficAndContinuedInput(t *testing.T) {
 	d := detector{}
 	start := time.Now()
@@ -84,6 +117,35 @@ func TestUDPGapNeedsTwoWayTrafficAndContinuedInput(t *testing.T) {
 		if got := d.udp(start.Add(10*time.Second), v.u); got != v.signal {
 			t.Fatalf("counter delta %v: got %d", v.u, got)
 		}
+	}
+}
+
+func TestGapCooldownDoesNotSilenceNewSymptoms(t *testing.T) {
+	start := time.Now()
+	var u UDP
+	var probes Probes
+	tr := track{Link: Link{UDP: func() UDP { return u }, Probes: &probes}, d: detector{start: start}}
+	for i, want := range []Signal{Summary, Summary, Summary, Summary, ReplyGap, Fallback, ProbeGap, Loss, Summary} {
+		u.Up++
+		if i < 3 {
+			u.Down++
+		}
+		if i == 5 {
+			u.Fallbacks++
+		}
+		if i >= 6 {
+			probes.Waiting(time.Duration(i-4) * interval)
+		}
+		if i == 7 {
+			u.Lost++
+		}
+		e, ok := tr.poll(start.Add(time.Duration(i) * interval))
+		if ok != (want != Summary) || e.Reason != want {
+			t.Fatalf("tick %d: emitted %v, reason %s, want %s", i, ok, reasons[e.Reason], reasons[want])
+		}
+	}
+	if tr.d.w.longest != 3*time.Second || tr.d.w.wait != 2*time.Second {
+		t.Fatal("cooldown lost the continuing gap durations")
 	}
 }
 
@@ -128,34 +190,40 @@ func TestLiveEventsAndCooldownLeaveMinutePeaksIntact(t *testing.T) {
 }
 
 func TestSimultaneousMinuteReportsDoNotCrowdOutWarnings(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		var m Monitor
-		start := time.Now()
-		events := make(chan Event, 32)
-		for i := range 25 {
-			defer m.Watch(Link{Leg: "native_udp", UDP: func() UDP {
-				u := UDP{Up: 1, Down: 1}
-				if i == 24 && time.Since(start) >= time.Minute {
-					u.Lost = 1
-				}
-				return u
-			}, Emit: func(e Event) { events <- e }})()
-		}
-		time.Sleep(time.Minute)
-		synctest.Wait()
-		if len(events) != 25 {
-			t.Fatalf("got %d simultaneous reports, want 25", len(events))
-		}
-		n := 0
-		for range 25 {
-			if (<-events).Reason == Loss {
-				n++
+	for _, affected := range []int{1, 25} {
+		synctest.Test(t, func(t *testing.T) {
+			var m Monitor
+			start := time.Now()
+			events := make(chan Event, 32)
+			for i := range 25 {
+				defer m.Watch(Link{Leg: "native_udp", UDP: func() UDP {
+					u := UDP{Up: 1, Down: 1}
+					if i < affected && time.Since(start) >= time.Minute {
+						u.Lost = 1
+					}
+					return u
+				}, Emit: func(e Event) { events <- e }})()
 			}
-		}
-		if n != 1 {
-			t.Fatalf("got %d loss warnings, want one", n)
-		}
-	})
+			time.Sleep(time.Minute)
+			synctest.Wait()
+			if len(events) != 25 {
+				t.Fatalf("got %d simultaneous reports, want 25", len(events))
+			}
+			var warnings, losses int
+			for range 25 {
+				e := <-events
+				if e.Reason == Loss {
+					warnings++
+				}
+				if e.udp.Lost == 1 {
+					losses++
+				}
+			}
+			if warnings != min(affected, 16) || losses != affected {
+				t.Fatalf("%d affected legs: got %d warnings and %d windows with loss", affected, warnings, losses)
+			}
+		})
+	}
 }
 
 func TestUnknownCountersAndMissingUDPProbesAreNotZeroLatency(t *testing.T) {

@@ -58,6 +58,9 @@ func TestDataQueueDropsAreCountedAndTheQueueRecovers(t *testing.T) {
 	defer hub.Close()
 	s := hub.RegisterPeer(server.keys, netip.MustParseAddr("127.0.0.1"))
 	defer hub.Remove(s)
+	_, other := pairOf(t, 11)
+	quiet := hub.RegisterPeer(other.keys, netip.MustParseAddr("127.0.0.1"))
+	defer hub.Remove(quiet)
 	c := dialHub(t, hub)
 	send := func() {
 		t.Helper()
@@ -73,6 +76,9 @@ func TestDataQueueDropsAreCountedAndTheQueueRecovers(t *testing.T) {
 	if st.Accepted != 128 || st.DataEnqueued != 64 || st.DataQueueDrops != 64 || st.ProbeACKQueueDrops != 0 || len(s.packets) != 64 {
 		t.Fatalf("full queue: %+v, pending=%d", st, len(s.packets))
 	}
+	if s.DataQueueDrops() != 64 || quiet.DataQueueDrops() != 0 || s.Loss() != (Loss{}) {
+		t.Fatalf("queue drops by session: busy=%d quiet=%d, path loss=%+v", s.DataQueueDrops(), quiet.DataQueueDrops(), s.Loss())
+	}
 	for range 64 {
 		p := <-s.Packets()
 		p.Release()
@@ -83,6 +89,13 @@ func TestDataQueueDropsAreCountedAndTheQueueRecovers(t *testing.T) {
 	defer p.Release()
 	if string(p.Data) != "game" || hub.ExtendedStats().DataQueueDrops != 64 {
 		t.Fatal("the queue did not recover after being drained")
+	}
+	hub.Remove(s)
+	// A packet already settled by the reader can reach the overflow
+	// accounting step after Remove. Neither final count may move.
+	hub.recordDataQueueDrop(s)
+	if s.DataQueueDrops() != 64 || hub.ExtendedStats().DataQueueDrops != 64 || s.FinalLoss() != (Loss{}) {
+		t.Fatalf("after removal: drops=%d hub=%+v loss=%+v", s.DataQueueDrops(), hub.ExtendedStats(), s.FinalLoss())
 	}
 }
 

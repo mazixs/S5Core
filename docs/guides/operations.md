@@ -250,8 +250,9 @@ no URL, destination, credentials, payload or persistent connection ID.
 
 The client and server emit `event=link_quality` during a relay. Warnings are enabled at
 `warn` and above in verbosity. At `info` the monitor also reports nonempty one-minute
-windows. With `SESSION_LOG=abnormal` or `all` the private journal includes the account
-and, for CONNECT when destination logging is allowed, the port. Match the 12-digit
+windows. The private journal records link warnings in `SESSION_LOG=abnormal` and adds
+minute summaries in `all`. These entries include the account and, for CONNECT when
+destination logging is allowed, the port. Match the 12-digit
 hexadecimal `conn` across normal service logs and the journal. Minimal logging omits
 this identifier. No new packets, destination lookups or protocol changes are needed.
 
@@ -295,6 +296,32 @@ Use `scripts/journal_report.py sessions.jsonl --client-log s5client.log` to see 
 peaks alongside closed connections. For sampled flows with the recorder enabled,
 latency spikes, stalls, probe gaps and retransmission timeouts request an automatic
 incident under the usual cooldown and disk budget.
+
+### Locating a reset or a dropped datagram
+
+For CONNECT with `end=reset`, the server journal records the first failed
+copy as `relay_direction` (`client_to_target` or `target_to_client`).
+When available, `relay_op=read` points to the source socket and
+`relay_op=write` to the destination of that copy. `relay_error` distinguishes
+`reset`, `broken_pipe`, `unexpected_eof`, `short_write` and `closed`.
+These fields describe the observation on the relay. They cannot establish
+which network element originally interrupted the connection.
+
+Use the final `assoc_end` on the server and `UDP Tunnel closed` on the client
+for per-association totals. An older log without a breakdown cannot assign
+a cause to a particular drop.
+
+| Counter | Where it is counted |
+|---|---|
+| `native_lost`, `native_late` | Native sequence gaps and reordering in the receiving direction, including probes. |
+| `native_queue_drops` | Verified data packets refused by the server's full per-association queue before reassembly and relay. |
+| `tunnel_queue_drops` | Outgoing fallback frames rejected at admission by the frame or queue limits. |
+| `tunnel_age_drops` | Queued frames that expired before the stream writer could send them. |
+| `tunnel_drops` | Sum of the previous two fallback counters on that sender. |
+
+Keep the two directions and these stages separate. A native packet can
+carry only part of a datagram. A zero socket receive-drop count does not
+rule out a full application queue.
 
 ## Latency diagnostics
 

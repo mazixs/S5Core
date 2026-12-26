@@ -19,7 +19,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   provides revocable bidirectional services, loopback TCP forwarding
   and authenticated reverse SOCKS. It supports shared and isolated
   streams, path renewal, migration and short in-memory recovery.
-  It requires mutual TLS at dedicated endpoints.
+  It requires mutual TLS at dedicated endpoints. The
+  [reverse TCP example](examples/reverse-tcp) connects two hosts without
+  exposing the forwarded port beyond loopback.
+- Live relay diagnostics report RTT, jitter, stalls and UDP path changes.
+  Closing records distinguish native input queue drops, fallback queue
+  limits and expired frames. CONNECT resets include the direction of
+  the failed copy and the socket operation when available.
 - Debug logs can show complete early WebSocket frames per connection.
   Optional TCP wait reports and Linux per-socket UDP drop counts help
   distinguish a slow reader from network or queue delays.
@@ -35,13 +41,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Use the existing spare connection for predictable UDP socket changes
   while two-way traffic continues. Ten-second health checks alone no
   longer trigger extra TCP or TLS handshakes on standby transports.
-- A busy Linux UDP socket can request more receive capacity after
-  observed drops. The process limits growth to two socket allowances.
+- Linux servers request a 4 MiB UDP receive buffer before the first
+  burst (8 MiB as reported by Linux). Clients still request 2 MiB.
 - Update the Go toolchain and keep the pinned ohmyGO development
   checks outside the runtime module graph.
 
 ### Fixed
 
+- Drain the last reverse TCP write after FIN, propagate resets, and free
+  half-closed forwards and reverse SOCKS connections on revocation.
+- Recheck intermediate ingresses after failed setup without replaying a
+  pipelined CONNECT. Canceled requests can leave a shared check running.
+  A DoH timeout triggers cleanup of idle connections before the next request.
+- Keep healthy link summaries out of the abnormal journal. Preserve minute
+  counters during simultaneous warnings and detect stalled acknowledgments
+  when Windows continues to queue data.
 - Bound incomplete SOCKS handshakes and half-closed transfers, preserve
   late UDP replies during an early port retry and retain diagnostic
   evidence of unclean shutdowns.

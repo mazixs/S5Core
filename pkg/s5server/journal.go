@@ -494,6 +494,15 @@ func (j *sessionJournal) connEnd(id, transport, client string, e *socks5.ConnEnd
 			l.Str("stage", e.Stage)
 		}
 		l.Str("end", e.End())
+		if reset := e.Reset; reset != nil && e.Command == socks5.CmdConnect && e.ClosedBy == socks5.ClosedByReset {
+			l.Str("relay_direction", reset.Direction)
+			if reset.Op != "" {
+				l.Str("relay_op", reset.Op)
+			}
+			if reset.Kind != "" {
+				l.Str("relay_error", reset.Kind)
+			}
+		}
 		if e.DialTries > 0 {
 			l.Ms("dial_ms", e.DialTime)
 			l.Int("dial_tries", int64(e.DialTries))
@@ -526,8 +535,11 @@ func (j *sessionJournal) connEnd(id, transport, client string, e *socks5.ConnEnd
 				l.Int("native_down", e.NativeDown)
 				l.Int("path_moves", e.PathMoves)
 				l.Int("tunnel_drops", e.TunnelDrops)
+				l.Int("tunnel_queue_drops", e.TunnelQueueDrops)
+				l.Int("tunnel_age_drops", e.TunnelAgeDrops)
 				l.Int("native_lost", e.NativeLost)
 				l.Int("native_late", e.NativeLate)
+				l.Int("native_queue_drops", e.NativeQueueDrops)
 			}
 		}
 		if tcp != nil && silentEnd(e.End()) {
@@ -578,7 +590,7 @@ func (s *Server) watchRelay(c net.Conn, end *socks5.ConnEnd, l quality.Link) fun
 			flow.QualitySpike()
 		}
 		e.Log(s.logger, id, transport)
-		if j := s.journal.Load(); j != nil {
+		if j := s.journal.Load(); j != nil && (j.all || e.Reason != quality.Summary) {
 			attrs := e.Attrs()
 			j.Write(e.Level().String(), "link_quality", func(line *logging.Line) {
 				line.Str("conn", id)

@@ -94,6 +94,7 @@ func minimalAttr(groups []string, a slog.Attr) slog.Attr {
 		"count", "up", "down", "setup_ms", "dur_ms", "tcp_closed", "udp_closed", "open",
 		"sent", "sent_bytes", "received", "received_bytes", "native_sent", "native_received",
 		"tcp_sent", "tcp_received", "tcp_sent_oversize", "tcp_sent_other", "tunnel_drops",
+		"tunnel_queue_drops", "tunnel_age_drops",
 		"unanswered_probes", "native_probes_sent", "native_limit", "setup_failed",
 		"prewarm_used", "prewarm_wasted", "uptime_s", "conns", "assocs", "server_timeouts",
 		"dial", "greeting", "auth", "auth_rejected", "connect", "connect_reply", "early_upgrade",

@@ -336,25 +336,29 @@ type nativeStats struct {
 // logStats is the native half of the association's line. The closing line is
 // final: what the server sent and has not come by then is lost.
 func (n *nativeClient) logStats(final bool) []any {
-	var dropped uint64
+	var queue, age uint64
 	if n.writer != nil {
-		dropped = n.writer.Dropped()
+		queue, age = n.writer.DropCounts()
 	}
 	loss := n.session.Loss()
 	if final {
 		loss = n.session.FinalLoss()
 	}
-	return []any{"native_sent", n.stats.sent.Load(), "tcp_sent_oversize", n.stats.sentOversize.Load(),
+	attrs := []any{"native_sent", n.stats.sent.Load(), "tcp_sent_oversize", n.stats.sentOversize.Load(),
 		"native_probes_sent", n.stats.probesSent.Load(), "native_probe_write_errors", n.stats.probeWriteErrors.Load(),
 		"size_probes_sent", n.stats.sizeProbesSent.Load(), "size_probe_too_big", n.stats.sizeProbeTooBig.Load(),
 		"native_up", n.up.Load(), "native_heard", n.hears(n.clock(time.Now())),
 		"native_data_write_errors", n.stats.dataWriteErrors.Load(), "native_read_errors", n.stats.readErrors.Load(),
 		"native_rejected_packets", n.stats.rejectedPackets.Load(),
 		"tcp_sent_other", n.stats.sentTCP.Load(), "native_received", n.stats.received.Load(),
-		"tcp_received", n.stats.receivedTCP.Load(), "tunnel_drops", dropped,
+		"tcp_received", n.stats.receivedTCP.Load(), "tunnel_drops", queue + age,
 		"native_limit", n.session.Limit(), "size_probes", n.stats.sizeProbes.Load(),
 		"native_lost", loss.Lost, "native_late", loss.Late,
 		"native_route_candidates", n.stats.routeCandidates.Load(), "native_route_moved", n.stats.routeMoved.Load()}
+	if final {
+		attrs = append(attrs, "tunnel_queue_drops", queue, "tunnel_age_drops", age)
+	}
+	return attrs
 }
 
 var heardProbe = []byte{nativeudp.ProbeHeard}

@@ -47,18 +47,18 @@ func (p *Probes) Waiting(elapsed time.Duration) {
 	p.mu.Unlock()
 }
 
-func (p *Probes) drain(d *detector) Signal {
+func (p *Probes) drain(now time.Time, d *detector) Signal {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	var why Signal
 	for _, s := range p.pending[:p.n] {
-		if r := d.sample(s.at, s.rtt); r != Summary && why != RTT {
+		if r := d.sample(s.at, s.rtt); why != RTT && d.due(now, r) {
 			why = r
 		}
 	}
 	p.n = 0
 	d.w.wait = max(d.w.wait, p.wait)
-	if p.wait >= time.Second {
+	if p.wait >= time.Second && d.due(now, ProbeGap) {
 		why = ProbeGap
 	}
 	p.wait = 0
@@ -171,11 +171,17 @@ func (m *Monitor) run(done <-chan struct{}) {
 				continue
 			}
 			if e.Reason != Summary {
-				if budget == 0 {
+				if budget > 0 {
+					budget--
+				} else {
 					suppressed++
-					continue
+					if e.elapsed < time.Minute {
+						continue
+					}
+					// poll has closed the window. Keep its counters even
+					// when a simultaneous warning is over budget.
+					e.Reason = Summary
 				}
-				budget--
 			}
 			t.Emit(e)
 		}
@@ -196,15 +202,12 @@ func (t *track) poll(now time.Time) (Event, bool) {
 	if t.UDP != nil {
 		why = d.udp(now, t.UDP())
 		if t.Probes != nil {
-			if r := t.Probes.drain(d); r != Summary {
+			if r := t.Probes.drain(now, d); r != Summary {
 				why = r
 			}
 		}
 	} else if c, err := tcptune.CountersOf(t.TCP); err == nil {
 		why = d.tcp(now, c)
-	}
-	if why != Summary && !d.lastEvent[why].IsZero() && now.Sub(d.lastEvent[why]) < warningCooldown {
-		why = Summary
 	}
 	elapsed := now.Sub(d.start)
 	e := Event{Reason: why, Leg: t.Leg, window: d.w, elapsed: elapsed, base: d.base}
@@ -224,6 +227,12 @@ func (t *track) poll(now time.Time) (Event, bool) {
 // Log carries only a session log ID, transport and numeric observations.
 // Account names are restricted to the private session journal.
 func (e Event) Log(logger *slog.Logger, id, transport string) {
-	attrs := []slog.Attr{slog.String("event", "link_quality"), slog.String("conn", id), slog.String("transport", transport)}
-	logger.LogAttrs(context.Background(), e.Level(), "Link quality", append(attrs, e.Attrs()...)...)
+	ctx := context.Background()
+	if !logger.Enabled(ctx, e.Level()) {
+		return
+	}
+	fields := e.Attrs()
+	attrs := make([]slog.Attr, 0, 3+len(fields))
+	attrs = append(attrs, slog.String("event", "link_quality"), slog.String("conn", id), slog.String("transport", transport))
+	logger.LogAttrs(ctx, e.Level(), "Link quality", append(attrs, fields...)...)
 }

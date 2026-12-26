@@ -2,6 +2,7 @@ package s5client
 
 import (
 	"encoding/binary"
+	"io"
 	"maps"
 	"sync"
 	"sync/atomic"
@@ -9,6 +10,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/mazixs/S5Core/internal/socks5"
 	"github.com/mazixs/S5Core/pkg/nativeudp"
 )
 
@@ -287,12 +289,44 @@ func TestTheClosingLineSaysWhichPathTheDatagramsTook(t *testing.T) {
 			"native_up": false, "native_heard": false,
 			"native_data_write_errors": uint64(0), "native_read_errors": uint64(0), "native_rejected_packets": uint64(0),
 			"native_received": uint64(1), "tcp_received": uint64(1), "tunnel_drops": uint64(0),
+			"tunnel_queue_drops": uint64(0), "tunnel_age_drops": uint64(0),
 			"native_limit": nativeudp.MaxWire, "size_probes": uint64(0),
 			"native_lost": uint64(0), "native_late": uint64(0),
 			"native_route_candidates": uint64(0), "native_route_moved": false}
 		if !maps.Equal(got, want) {
 			t.Fatalf("closing line %v, want %v", got, want)
 		}
+	})
+}
+
+func TestUDPClosingLineSeparatesRejectedFramesFromExpiredFrames(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logs := captureLogs(t)
+		l := startLiveness(t, nil)
+		w := socks5.NewTunnelWriter(io.Discard, nil, nil)
+		l.client.writer = w
+		for range 2 {
+			if w.Submit(nil, make([]byte, 65538), 0) {
+				t.Fatal("oversized frame accepted")
+			}
+		}
+		if !w.Submit(nil, []byte("late"), 4) {
+			t.Fatal("small frame rejected")
+		}
+		time.Sleep(time.Second)
+		done := make(chan error, 1)
+		go func() { done <- w.Run() }()
+		synctest.Wait()
+		w.Stop()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		logAssocClosed(assocEnd{by: endApplication}, l.start, assocTotals{}, l.client.logStats(true))
+		lines := linesOf(logs.String(), "UDP Tunnel closed")
+		if len(lines) != 1 {
+			t.Fatalf("closing lines %q", lines)
+		}
+		wantFields(t, lines[0], "tunnel_drops=3", "tunnel_queue_drops=2", "tunnel_age_drops=1")
 	})
 }
 

@@ -102,6 +102,8 @@ type Session struct {
 	loss    Loss
 	gotTop  uint64
 	answers atomic.Pointer[route]
+	// Data packets discarded after reception, protected by recvMu.
+	dataQueueDrops uint64
 	// Only the hub reader changes this bounded return-path proof state.
 	candidate        route
 	routeToken       [16]byte
@@ -496,6 +498,15 @@ func (s *Session) missing() uint64 {
 }
 
 func (s *Session) Packets() <-chan Packet { return s.packets }
+
+// DataQueueDrops counts verified data packets refused by this session's full
+// input queue. They arrived, so they are not part of Loss. Hub.Remove freezes
+// the count.
+func (s *Session) DataQueueDrops() uint64 {
+	s.recvMu.Lock()
+	defer s.recvMu.Unlock()
+	return s.dataQueueDrops
+}
 
 // Heard receives when a probe says the client hears the server natively.
 // Probes that come while one is pending add nothing to it but their counter:
@@ -893,6 +904,17 @@ func (s *Session) follow(h *Hub, peer netip.AddrPort, from netip.Addr, probe Ext
 	return false
 }
 
+// Remove can run between settle and the nonblocking send. Serialize just
+// the overflow case with Remove so both counters stop at the same boundary.
+func (h *Hub) recordDataQueueDrop(s *Session) {
+	s.recvMu.Lock()
+	defer s.recvMu.Unlock()
+	if !s.closed.Load() {
+		s.dataQueueDrops++
+		h.dataQueueDrops.Add(1)
+	}
+}
+
 // read ends only when the socket is closed. Any other error is about one
 // datagram or a passing shortage, and stopping would leave every client of
 // the node without native while the port is still announced.
@@ -995,7 +1017,7 @@ func (h *Hub) read() {
 		case s.packets <- packet:
 			h.dataEnqueued.Add(1)
 		default:
-			h.dataQueueDrops.Add(1)
+			h.recordDataQueueDrop(s)
 			packet.Release()
 		}
 	}

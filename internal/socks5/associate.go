@@ -609,11 +609,10 @@ func (s *Server) handleUDPTcpmux(ctx context.Context, conn conn, req *Request) e
 		return err
 	}
 	if nativeSession != nil {
-		// Loss is read after Close: the window moves no more, and the record
-		// gets the count the server's totals got.
+		// Close settles the receive window and freezes queue drops.
 		defer func() {
 			nativeSession.Close()
-			req.end.nativeLoss(nativeSession.Loss())
+			req.end.nativeEnded(nativeSession)
 		}()
 	}
 
@@ -819,7 +818,8 @@ func (s *Server) handleUDPTcpmux(ctx context.Context, conn conn, req *Request) e
 	t.stop(err)
 	halves.Wait()
 	if nativeSession != nil {
-		req.end.pathEnded(t.path.moves.Load(), t.fallback.Dropped())
+		queue, age := t.fallback.DropCounts()
+		req.end.pathEnded(t.path.moves.Load(), queue, age)
 	}
 	s.associationEnded(req, kind, err, egress)
 	return err
@@ -877,9 +877,18 @@ type udpTunnel struct {
 	warnings   udpWarningBudget
 }
 
+func nativeQueueDrops(a NativeAssociation) uint64 {
+	if q, ok := a.(interface{ DataQueueDrops() uint64 }); ok {
+		return q.DataQueueDrops()
+	}
+	return 0
+}
+
 func (t *udpTunnel) qualitySnapshot() quality.UDP {
 	a := t.req.end.udp.Snapshot()
 	u := quality.UDP{Up: a.TargetOut, Down: a.TargetIn, Drops: a.Drops, Fallbacks: uint64(t.path.moves.Load())}
+	// The native input queue sits before frame reassembly and relay counters.
+	u.Drops += nativeQueueDrops(t.native)
 	if t.fallback != nil {
 		u.Drops += t.fallback.Dropped()
 	}

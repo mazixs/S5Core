@@ -167,8 +167,17 @@ func (t *TunnelWriter) Control() {
 	}
 }
 
+// DropCounts separates frames refused on submission (size or queue limit)
+// from frames that expired in the queue. It leaves the recorder's samples intact.
+func (t *TunnelWriter) DropCounts() (queue, age uint64) {
+	return t.drops.Queue.Load(), t.drops.Age.Load()
+}
+
 // Dropped is how many frames were not written: past the queue, or too old.
-func (t *TunnelWriter) Dropped() uint64 { return t.drops.Queue.Load() + t.drops.Age.Load() }
+func (t *TunnelWriter) Dropped() uint64 {
+	queue, age := t.DropCounts()
+	return queue + age
+}
 
 // Stop ends Run, which returns nil. Frames still queued are not written.
 func (t *TunnelWriter) Stop() {

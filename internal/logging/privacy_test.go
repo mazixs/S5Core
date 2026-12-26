@@ -22,7 +22,8 @@ func TestMinimalServiceLog(t *testing.T) {
 					"error", fmt.Errorf("dial %s: %w", marker, context.DeadlineExceeded))
 				logger.Info("Minute summary", "event", "minute", slog.Group("failed_phase", "dial", 2, "user", marker))
 				logger.WithGroup(marker).Error(marker, "phase", marker, "up", 100)
-				logger.Error("UDP Tunnel closed", "reason", fmt.Errorf("read from %s", marker))
+				logger.Error("UDP Tunnel closed", "reason", fmt.Errorf("read from %s", marker),
+					"tunnel_queue_drops", uint64(2), "tunnel_age_drops", uint64(1))
 				logger.Info("S5Client stopped", "event", "process_stop")
 				logger.Warn("Link quality", "event", "link_quality", "conn", marker, "leg", "native_udp",
 					"reason", "rtt_spike", "rtt_max_ms", 1200, "jitter_ms", 35)
@@ -34,7 +35,8 @@ func TestMinimalServiceLog(t *testing.T) {
 						t.Fatalf("unexpected %q in %s", unsafe, log)
 					}
 				}
-				for _, want := range []string{"TCP Tunnel closed", "down", "closed_by", "dial", "timeout", "failed_phase", "process_stop", "link_quality", "rtt_spike", "native_udp", "rtt_max_ms", "jitter_ms"} {
+				for _, want := range []string{"TCP Tunnel closed", "down", "closed_by", "dial", "timeout", "failed_phase", "process_stop", "link_quality", "rtt_spike", "native_udp", "rtt_max_ms", "jitter_ms",
+					"tunnel_queue_drops", "tunnel_age_drops"} {
 					if !strings.Contains(log, want) {
 						t.Fatalf("missing %q in %s", want, log)
 					}

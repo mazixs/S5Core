@@ -3,6 +3,7 @@ package socks5
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -132,6 +133,8 @@ type ConnEnd struct {
 	Result   string
 	Stage    string
 	ClosedBy string
+	// Reset describes the first half to end on a failed CONNECT relay.
+	Reset *RelayReset
 
 	// Dst is the address dialled, or for an association its first target.
 	// DstName says the client asked for a name rather than an address.
@@ -162,6 +165,9 @@ type ConnEnd struct {
 	NativeUp, NativeDown   int64
 	PathMoves              int64
 	TunnelDrops            int64
+	TunnelQueueDrops       int64
+	TunnelAgeDrops         int64
+	NativeQueueDrops       int64 // Received data discarded before the relay.
 	NativeLost, NativeLate int64
 	// UDPRelay describes relay stages, not reception at the remote application.
 	UDPRelay UDPRelaySnapshot
@@ -194,20 +200,23 @@ func (e *ConnEnd) nativeDatagram(down bool) {
 
 // pathEnded records what the stream and the answers' path did over the
 // association.
-func (e *ConnEnd) pathEnded(moves int64, drops uint64) {
+func (e *ConnEnd) pathEnded(moves int64, queue, age uint64) {
 	if e == nil {
 		return
 	}
 	e.PathMoves = moves
-	e.TunnelDrops = int64(drops)
+	e.TunnelQueueDrops, e.TunnelAgeDrops = int64(queue), int64(age)
+	e.TunnelDrops = e.TunnelQueueDrops + e.TunnelAgeDrops
 }
 
-// nativeLoss records the final Loss of the association's native path.
-func (e *ConnEnd) nativeLoss(lost, late uint64) {
+// nativeEnded keeps local input queue overflow separate from path loss.
+func (e *ConnEnd) nativeEnded(a NativeAssociation) {
 	if e == nil {
 		return
 	}
+	lost, late := a.Loss()
 	e.NativeLost, e.NativeLate = int64(lost), int64(late)
+	e.NativeQueueDrops = int64(nativeQueueDrops(a))
 }
 
 // assocTotals is filled by the meters of an association as they flush, so a
@@ -434,6 +443,43 @@ func relayClosedBy(r relay.Result, grace, canceled bool) string {
 		return ClosedByServerTimeout
 	}
 	return ClosedByReset
+}
+
+// RelayReset describes the observed copy failure. Direction alone cannot
+// distinguish a read from the source from a write to the destination.
+type RelayReset struct {
+	Direction string
+	Op        string
+	Kind      string
+}
+
+func describeReset(r relay.Result) *RelayReset {
+	d := &RelayReset{Direction: "target_to_client"}
+	if r.ToDestination {
+		d.Direction = "client_to_target"
+	}
+	// A custom dialer can supply arbitrary text in net.OpError.Op.
+	var op *net.OpError
+	if errors.As(r.Err, &op) && (op.Op == "read" || op.Op == "write") {
+		d.Op = op.Op
+	}
+	switch {
+	case errors.Is(r.Err, io.ErrUnexpectedEOF):
+		d.Kind = "unexpected_eof"
+	case errors.Is(r.Err, io.ErrShortWrite):
+		d.Kind = "short_write"
+	case errors.Is(r.Err, net.ErrClosed), errors.Is(r.Err, io.ErrClosedPipe):
+		d.Kind = "closed"
+	case sockerr.Is(r.Err, syscall.ECONNRESET):
+		d.Kind = "reset"
+		// Winsock's WSAECONNABORTED matches both classes.
+		if sockerr.Is(r.Err, syscall.EPIPE) {
+			d.Kind = "closed"
+		}
+	case sockerr.Is(r.Err, syscall.EPIPE):
+		d.Kind = "broken_pipe"
+	}
+	return d
 }
 
 // dialRecorder watches the sockets of one dial through the dial function it

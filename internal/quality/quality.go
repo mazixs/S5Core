@@ -64,6 +64,13 @@ type detector struct {
 	lastEvent                         [signalCount]time.Time
 }
 
+// Check each candidate before it can displace a different warning. A gap
+// can last many polls while a fallback or loss is visible in just one.
+func (d *detector) due(now time.Time, s Signal) bool {
+	last := d.lastEvent[s]
+	return s != Summary && (last.IsZero() || now.Sub(last) >= warningCooldown)
+}
+
 // A probe's round trip and the kernel's smoothed TCP RTT are different
 // series. Never compare two legs or bridge an idle period for jitter.
 func (d *detector) sample(now time.Time, rtt time.Duration) Signal {
@@ -114,7 +121,9 @@ func (d *detector) tcp(now time.Time, c tcptune.Counters) Signal {
 		c.Known(tcptune.CounterBytesSent) && c.BytesSent != p.BytesSent ||
 		c.Known(tcptune.CounterBytesAcked) && c.BytesAcked != p.BytesAcked ||
 		c.Known(tcptune.CounterBytesReceived) && c.BytesReceived != p.BytesReceived) {
-		why = d.sample(now, c.RTT)
+		if r := d.sample(now, c.RTT); d.due(now, r) {
+			why = r
+		}
 	}
 	if known&tcptune.CounterTotalRetrans != 0 {
 		d.w.retransmits += uint64(c.TotalRetrans - p.TotalRetrans)
@@ -125,14 +134,11 @@ func (d *detector) tcp(now time.Time, c tcptune.Counters) Signal {
 	if c.Known(tcptune.CounterRetransmits) && c.Retransmits > p.Retransmits ||
 		known&tcptune.CounterTimeoutEpisodes != 0 && c.TimeoutEpisodes > p.TimeoutEpisodes {
 		d.w.timeouts++
-		why = RetransmitTimeout
+		if d.due(now, RetransmitTimeout) {
+			why = RetransmitTimeout
+		}
 	}
-	// No ACK progress with data in flight. On Windows the sent and
-	// in-flight byte counts supply the equivalent progress test.
-	pending := c.Known(tcptune.CounterUnacked) && c.Unacked > 0 ||
-		c.Known(tcptune.CounterInFlightBytes) && c.InFlightBytes > 0
-	progress := c.Known(tcptune.CounterBytesAcked) && c.BytesAcked != p.BytesAcked ||
-		c.Known(tcptune.CounterInFlightBytes) && (c.InFlightBytes < p.InFlightBytes || c.BytesSent != p.BytesSent)
+	pending, progress := ackState(&c, &p)
 	switch {
 	case !pending:
 		d.blocked = time.Time{}
@@ -140,9 +146,28 @@ func (d *detector) tcp(now time.Time, c tcptune.Counters) Signal {
 		d.blocked = now
 	case now.Sub(d.blocked) >= time.Second:
 		d.w.longest = max(d.w.longest, now.Sub(d.blocked))
-		why = SendStall
+		if d.due(now, SendStall) {
+			why = SendStall
+		}
 	}
 	return why
+}
+
+// Linux counts acknowledged bytes directly. Windows reports BytesOut and
+// BytesInFlight: if every new byte is still outstanding, sending more has
+// made no ACK progress. A queue depth alone cannot establish a stall.
+func ackState(c, p *tcptune.Counters) (pending, progress bool) {
+	const linux = tcptune.CounterUnacked | tcptune.CounterBytesAcked
+	const windows = tcptune.CounterInFlightBytes | tcptune.CounterBytesSent
+	switch {
+	case c.Known(linux):
+		return c.Unacked > 0, !p.Known(linux) || c.BytesAcked != p.BytesAcked
+	case c.Known(windows):
+		return c.InFlightBytes > 0, !p.Known(windows) || c.InFlightBytes < p.InFlightBytes ||
+			c.BytesSent-p.BytesSent != uint64(c.InFlightBytes-p.InFlightBytes)
+	default:
+		return false, false
+	}
 }
 
 func (d *detector) udp(now time.Time, u UDP) Signal {
@@ -160,18 +185,20 @@ func (d *detector) udp(now time.Time, u UDP) Signal {
 		d.quiet = now
 	case d.busy >= 3 && !d.quiet.IsZero() && now.Sub(d.quiet) >= time.Second:
 		d.w.longest = max(d.w.longest, now.Sub(d.quiet))
-		return ReplyGap
+		if d.due(now, ReplyGap) {
+			return ReplyGap
+		}
 	}
 	switch {
-	case delta.Fallbacks > 0:
+	case delta.Fallbacks > 0 && d.due(now, Fallback):
 		return Fallback
-	case delta.Drops > 0:
+	case delta.Drops > 0 && d.due(now, Dropped):
 		return Dropped
-	case delta.Lost > 0:
+	case delta.Lost > 0 && d.due(now, Loss):
 		return Loss
-	case delta.ProbeTimeouts > 0:
+	case delta.ProbeTimeouts > 0 && d.due(now, ProbeTimeout):
 		return ProbeTimeout
-	case delta.Late >= 3:
+	case delta.Late >= 3 && d.due(now, Reordering):
 		return Reordering
 	}
 	return Summary

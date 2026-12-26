@@ -85,8 +85,8 @@ func TestATunnelWriterDropsWhatItsQueueCannotHold(t *testing.T) {
 		if tw.Submit([]byte("past"), nil, 4) {
 			t.Fatal("a frame past the queue was taken")
 		}
-		if got := tw.Dropped(); got != 1 {
-			t.Fatalf("dropped %d, want 1", got)
+		if queue, age := tw.DropCounts(); queue != 1 || age != 0 || tw.Dropped() != 1 {
+			t.Fatalf("queue=%d age=%d total=%d, want 1/0/1", queue, age, tw.Dropped())
 		}
 	})
 }
@@ -131,8 +131,11 @@ func TestATunnelWriterDropsAFrameThatWaitedTooLong(t *testing.T) {
 		if len(got) != 2 || string(got[0]) != "first" || string(got[1]) != "fresh" {
 			t.Fatalf("written %q, want first and fresh", got)
 		}
-		if tw.Dropped() != 1 {
-			t.Fatalf("dropped %d, want the stale frame", tw.Dropped())
+		queue, age := tw.DropCounts()
+		var end ConnEnd
+		end.pathEnded(0, queue, age)
+		if end.TunnelDrops != 1 || end.TunnelQueueDrops != 0 || end.TunnelAgeDrops != 1 {
+			t.Fatalf("queue=%d age=%d total=%d, want 0/1/1", end.TunnelQueueDrops, end.TunnelAgeDrops, end.TunnelDrops)
 		}
 	})
 }

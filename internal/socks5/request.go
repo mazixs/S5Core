@@ -496,6 +496,9 @@ func (s *Server) relayConnect(ctx context.Context, conn conn, req *Request, targ
 			pending--
 			if closedBy == "" && (endedFirst.Load() == toDestination) == r.ToDestination {
 				closedBy = relayClosedBy(r, sess.InGrace(), false)
+				if closedBy == ClosedByReset && req.end != nil {
+					req.end.Reset = describeReset(r)
+				}
 			}
 			switch {
 			case sess.InGrace():

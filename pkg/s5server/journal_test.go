@@ -44,13 +44,15 @@ var journalFields = map[string]bool{
 	"reload": true, "failed": true, "dropped": true,
 	"conn": true, "account": true, "auth": true, "transport": true, "client": true, "cmd": true,
 	"dst_net": true, "dst_port": true, "dst_kind": true, "result": true, "stage": true,
+	"relay_direction": true, "relay_op": true, "relay_error": true,
 	"end": true, "server_timeouts": true, "resets": true, "dial_ms": true, "dial_tries": true, "dial_backups": true,
 	"dial_backup_won": true, "first_byte_ms": true, "dur_ms": true, "up": true, "down": true,
 	"dgram_up": true, "dgram_down": true, "rotations": true, "answered": true,
 	"udp_client_in": true, "udp_target_out": true, "udp_target_in": true, "udp_client_out": true,
 	"udp_drops": true, "target_write_errors": true,
 	"native_up": true, "native_down": true, "path_moves": true, "tunnel_drops": true,
-	"native_lost": true, "native_late": true,
+	"tunnel_queue_drops": true, "tunnel_age_drops": true,
+	"native_lost": true, "native_late": true, "native_queue_drops": true,
 	"assocs": true, "rcvbuf_drops": true,
 	"probe_wait_ms": true,
 	"leg":           true, "reason": true, "window_ms": true, "samples": true, "rtt_ms": true, "baseline_ms": true,
@@ -86,6 +88,43 @@ func TestLiveQualityCorrelatesWithPrivateJournalWithoutPublishingAccount(t *test
 	}
 	if end.LogID == "" || !strings.Contains(log.String(), end.LogID) || strings.Contains(log.String(), end.Account) || strings.Contains(log.String(), "rtt_ms") {
 		t.Fatalf("service log %s", log.String())
+	}
+}
+
+func TestHealthyLinkSummariesRequireFullJournal(t *testing.T) {
+	for _, mode := range []string{SessionLogAbnormal, SessionLogAll} {
+		t.Run(mode, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "sessions.jsonl")
+			var log lockedBuffer
+			s := &Server{logger: slog.New(slog.NewJSONHandler(&log, nil))}
+			j, err := openSessionJournal(Config{SessionLog: mode, SessionLogFile: path}, "abcd1234")
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.journal.Store(j)
+			c, peer := net.Pipe()
+			defer c.Close()
+			defer peer.Close()
+			end := &socks5.ConnEnd{Account: "private-user", Command: socks5.AssociationNative}
+			synctest.Test(t, func(t *testing.T) {
+				stop := s.watchRelay(c, end, quality.Link{Leg: "native_udp", UDP: func() quality.UDP { return quality.UDP{Up: 5, Down: 4} }})
+				defer stop()
+				time.Sleep(61 * time.Second)
+				synctest.Wait()
+			})
+			j.close()
+			if !strings.Contains(log.String(), `"reason":"summary"`) || strings.Contains(log.String(), end.Account) {
+				t.Fatalf("unexpected service log %s", log.String())
+			}
+			rows := eventsOf(readJournal(t, path), "link_quality")
+			if mode == SessionLogAbnormal {
+				if len(rows) != 0 {
+					t.Fatalf("healthy connection in abnormal journal %v", rows)
+				}
+			} else if len(rows) != 1 || rows[0]["reason"] != "summary" || rows[0]["account"] != end.Account {
+				t.Fatalf("missing full journal summary %v", rows)
+			}
+		})
 	}
 }
 
@@ -620,6 +659,33 @@ func TestEveryEndOfASessionIsNamedInOneField(t *testing.T) {
 	}
 }
 
+func TestOnlyAConnectResetCarriesRelayDetails(t *testing.T) {
+	file := &failingFile{}
+	j := &sessionJournal{Journal: logging.NewJournal(file, "b00710ad"), all: true}
+	details := &socks5.RelayReset{Direction: "target_to_client", Op: "read", Kind: "reset"}
+	for _, e := range []*socks5.ConnEnd{
+		{Command: socks5.CmdConnect, ClosedBy: socks5.ClosedByReset, Reset: details},
+		{Command: socks5.CmdConnect, ClosedBy: socks5.ClosedByReset, Reset: &socks5.RelayReset{Direction: "client_to_target"}},
+		{Command: socks5.CmdConnect, ClosedBy: socks5.ClosedByTarget, Reset: details},
+		{Command: socks5.AssociationNative, ClosedBy: socks5.EndedByReset, Reset: details},
+	} {
+		j.connEnd("0123456789ab", "ws", "", e, nil)
+	}
+	j.Flush()
+	file.mu.Lock()
+	defer file.mu.Unlock()
+	dec := json.NewDecoder(&file.buf)
+	for i, want := range [][3]any{{"target_to_client", "read", "reset"}, {"client_to_target", nil, nil}, {}, {}} {
+		var line map[string]any
+		if err := dec.Decode(&line); err != nil {
+			t.Fatal(err)
+		}
+		if got := [3]any{line["relay_direction"], line["relay_op"], line["relay_error"]}; got != want {
+			t.Errorf("line %d: got %v, want %v", i, got, want)
+		}
+	}
+}
+
 // What the kernel says of the socket answers the one question a closed-for-
 // silence connection leaves: was the path dead or the client quiet. The state
 // is written for the ends that ask it and for no other, so an ordinary line
@@ -673,7 +739,7 @@ func TestOnlyANativeAssociationReportsItsPath(t *testing.T) {
 	j.connEnd("0123456789ab", "obfs", "", &socks5.ConnEnd{
 		Command: socks5.AssociationNative, Result: socks5.ResultOK, ClosedBy: socks5.EndedByClient,
 		DatagramsUp: 30, DatagramsDown: 40, NativeUp: 25, NativeDown: 31, PathMoves: 2, TunnelDrops: 3,
-		NativeLost: 4, NativeLate: 5,
+		TunnelQueueDrops: 1, TunnelAgeDrops: 2, NativeLost: 4, NativeLate: 5, NativeQueueDrops: 6,
 	}, nil)
 	j.connEnd("0123456789ac", "obfs", "", &socks5.ConnEnd{
 		Command: socks5.AssociationTunnel, Result: socks5.ResultOK, ClosedBy: socks5.EndedByClient,
@@ -694,7 +760,7 @@ func TestOnlyANativeAssociationReportsItsPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	for field, want := range map[string]float64{"native_up": 25, "native_down": 31, "path_moves": 2, "tunnel_drops": 3,
-		"native_lost": 4, "native_late": 5} {
+		"tunnel_queue_drops": 1, "tunnel_age_drops": 2, "native_lost": 4, "native_late": 5, "native_queue_drops": 6} {
 		if native[field] != want {
 			t.Errorf("%s = %v, want %v: %s", field, native[field], want, lines[0])
 		}
