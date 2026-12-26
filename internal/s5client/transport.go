@@ -379,6 +379,11 @@ func dialAttempt(attempt clientParams, connectReq []byte) (net.Conn, clientParam
 		setupStart = time.Now()
 	}
 	conn, err := dialObfsTunnel(attempt, connectReq)
+	// Canceling an outer dial closes the nested socket. Its blocked greeting
+	// can return a closed-pipe error even though the path is healthy.
+	if err != nil && attempt.retryDialCtx != nil && errors.Is(attempt.retryDialCtx.Err(), context.Canceled) {
+		return nil, attempt, context.Canceled
+	}
 	if attempt.ingress != nil && err != nil {
 		conn, attempt, err = attempt.ingress.retryDial(attempt, connectReq, err, setupStart)
 	}
@@ -428,6 +433,15 @@ func (p *ingressPool) retryDial(cfg clientParams, req []byte, original error, st
 	}
 	ctx, cancel := context.WithDeadline(p.ctx, deadline)
 	defer cancel()
+	// A nested CONNECT can have a much shorter lifetime than this hop.
+	// Cancel only this caller's wait and offer. The shared probe uses p.ctx.
+	if cfg.sessionCtx != nil {
+		if cfg.sessionCtx.Err() != nil {
+			return nil, cfg, original
+		}
+		stop := context.AfterFunc(cfg.sessionCtx, cancel)
+		defer stop()
+	}
 	var next clientParams
 	var offer checkedIngress
 	if p.rotate {

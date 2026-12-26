@@ -98,6 +98,15 @@ func (cfg clientParams) dialNext(ctx context.Context, network, address string) (
 	if err != nil {
 		stop()
 		cancel()
+		// Intermediate hops have no local SOCKS handler to report failures.
+		// Check the route for future requests even when this CONNECT may
+		// already have reached the server. Rotation is handled by dialAttempt.
+		if used.ingress != nil && !used.ingress.rotate && !errors.Is(ctx.Err(), context.Canceled) {
+			used.ingress.notify(used, err)
+		}
+		if cause := ctx.Err(); cause != nil {
+			return nil, cause
+		}
 		return nil, err
 	}
 	reply, err := readSOCKSReply(c)
@@ -108,8 +117,8 @@ func (cfg clientParams) dialNext(ctx context.Context, network, address string) (
 		err = c.SetDeadline(time.Time{})
 	}
 	stop()
-	if err == nil {
-		err = ctx.Err()
+	if cause := ctx.Err(); cause != nil {
+		err = cause
 	}
 	if err != nil {
 		cancel()

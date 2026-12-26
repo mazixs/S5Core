@@ -29,6 +29,7 @@ const (
 type upstream struct {
 	url       string
 	transport *http.Transport
+	refresh   atomic.Bool
 }
 
 // Keep the HTTPS authority for TLS verification. The dialer only receives
@@ -99,13 +100,24 @@ func alternateRelay(a, b exchange) exchange {
 	}
 }
 
-func (u *upstream) exchange(ctx context.Context, wire []byte, question dns.Question) ([]byte, error) {
+func (u *upstream) exchange(ctx context.Context, wire []byte, question dns.Question) (reply []byte, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.url, bytes.NewReader(wire))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Accept", mediaType)
 	req.Header.Set("Content-Type", mediaType)
+	// A timed-out HTTP/2 stream can leave a stale connection in the pool.
+	// Stream cancellation is asynchronous, so discard idle sockets just
+	// before the next request. Other in-flight queries keep their streams.
+	if u.refresh.Swap(false) {
+		u.transport.CloseIdleConnections()
+	}
+	defer func() {
+		if errors.Is(err, context.DeadlineExceeded) {
+			u.refresh.Store(true)
+		}
+	}()
 	resp, err := u.transport.RoundTrip(req)
 	if err != nil {
 		return nil, err
