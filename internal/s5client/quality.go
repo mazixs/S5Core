@@ -10,7 +10,13 @@ import (
 )
 
 func (cfg clientParams) watchTCP(c net.Conn, leg string) func() {
-	return cfg.watchLink(c, quality.Link{TCP: c, Leg: leg})
+	l := quality.Link{TCP: c, Leg: leg}
+	// Only a direct CONNECT owns the TCP socket being measured. A chain
+	// observes the first hop, and a UDP control stream has its own policy.
+	if leg == "tunnel_tcp" && cfg.via == nil {
+		l.AckTimeout = cfg.TunnelDeadTimeout
+	}
+	return cfg.watchLink(c, l)
 }
 
 func (cfg clientParams) watchUDP(c net.Conn, s *assocStats, n *nativeClient) func() {

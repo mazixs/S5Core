@@ -211,6 +211,14 @@ type Event struct {
 	Leg    string
 	window
 	elapsed, base time.Duration
+	ack           *ackSnapshot
+}
+
+// Unlike the reporting window, these values describe the current TCP
+// sample. The timeout is the client's configured limit, not a getsockopt.
+type ackSnapshot struct {
+	tcptune.Counters
+	timeout time.Duration
 }
 
 // Incident selects anomalies worth saving the much larger flight recording for.
@@ -243,6 +251,21 @@ func (e Event) Attrs() []slog.Attr {
 	}
 	if e.longest > 0 {
 		ms("stall_ms", e.longest)
+	}
+	if c := e.ack; c != nil && e.Reason != Summary {
+		ms("ack_timeout_ms", c.timeout)
+		if c.Known(tcptune.CounterSinceAck) {
+			ms("since_ack_ms", c.SinceAck)
+		}
+		if c.Known(tcptune.CounterRTO) {
+			ms("rto_ms", c.RTO)
+		}
+		if c.Known(tcptune.CounterUnacked) {
+			a = append(a, slog.Uint64("unacked_segments", uint64(c.Unacked)))
+		}
+		if c.Known(tcptune.CounterSendWindow) {
+			a = append(a, slog.Uint64("send_window_bytes", uint64(c.SendWindow)))
+		}
 	}
 	if e.wait > 0 {
 		ms("probe_wait_ms", e.wait)

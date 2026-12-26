@@ -73,6 +73,9 @@ type Link struct {
 	UDP    func() UDP
 	Probes *Probes
 	Emit   func(Event)
+	// AckTimeout opts an established TCP relay into a fallback for a late
+	// kernel user timeout. Zero keeps this link observation-only.
+	AckTimeout time.Duration
 }
 
 type track struct {
@@ -206,11 +209,14 @@ func (t *track) poll(now time.Time) (Event, bool) {
 				why = r
 			}
 		}
-	} else if c, err := tcptune.CountersOf(t.TCP); err == nil {
-		why = d.tcp(now, c)
+	} else {
+		why = t.pollTCP(now, tcptune.CountersOf)
 	}
 	elapsed := now.Sub(d.start)
 	e := Event{Reason: why, Leg: t.Leg, window: d.w, elapsed: elapsed, base: d.base}
+	if t.AckTimeout > 0 && (why == SendStall || why == RetransmitTimeout) {
+		e.ack = &ackSnapshot{Counters: d.prior, timeout: t.AckTimeout}
+	}
 	if elapsed >= time.Minute {
 		d.start, d.beginUDP, d.w = now, d.lastUDP, window{}
 		if why == Summary {
@@ -222,6 +228,42 @@ func (t *track) poll(now time.Time) (Event, bool) {
 	}
 	d.lastEvent[why] = now
 	return e, true
+}
+
+// Check the live stall independently of the warning cooldown, log budget
+// and reporting window. A window's longest stall may have ended long ago.
+func (t *track) pollTCP(now time.Time, counters func(net.Conn) (tcptune.Counters, error)) Signal {
+	c, err := counters(t.TCP)
+	if err != nil {
+		if t.AckTimeout > 0 {
+			t.d.blocked = time.Time{}
+		}
+		return Summary
+	}
+	why := t.d.tcp(now, c)
+	timeout := t.AckTimeout
+	if timeout <= 0 || t.d.blocked.IsZero() || now.Sub(t.d.blocked) < timeout || !silentRTO(&c, timeout) {
+		return why
+	}
+	// An ACK or incoming data could have arrived since the sample. Recheck
+	// the socket immediately before waking the relay with a timeout.
+	fresh, err := counters(t.TCP)
+	if err != nil {
+		t.d.blocked = time.Time{}
+	} else if fresh.BytesAcked == c.BytesAcked && silentRTO(&fresh, timeout) {
+		_ = t.TCP.SetDeadline(now)
+	}
+	return why
+}
+
+// Require both a retransmission timeout and peer silence. Leave idle,
+// half-closed and flow-controlled sockets to the kernel.
+func silentRTO(c *tcptune.Counters, timeout time.Duration) bool {
+	const fields = tcptune.CounterState | tcptune.CounterUnacked | tcptune.CounterBytesAcked |
+		tcptune.CounterRetransmits | tcptune.CounterSinceAck | tcptune.CounterSinceData
+	return c.Known(fields) && c.State == tcptune.StateEstablished &&
+		c.Unacked > 0 && c.Retransmits > 0 && c.SinceAck >= timeout && c.SinceData >= timeout &&
+		(!c.Known(tcptune.CounterSendWindow) || c.SendWindow > 0)
 }
 
 // Log carries only a session log ID, transport and numeric observations.

@@ -90,6 +90,7 @@ func minimalAttr(groups []string, a slog.Attr) slog.Attr {
 		}
 	case "window_ms", "samples", "rtt_ms", "baseline_ms", "rtt_min_ms", "rtt_avg_ms", "rtt_max_ms", "jitter_ms", "jitter_max_ms", "probe_wait_ms",
 		"stall_ms", "retransmits", "retrans_bytes", "rto_events", "up_packets", "down_packets", "native_lost", "native_late",
+		"ack_timeout_ms", "since_ack_ms", "rto_ms", "unacked_segments", "send_window_bytes",
 		"udp_drops", "path_fallbacks", "overdue_probes", "omitted_legs", "suppressed_events",
 		"count", "up", "down", "setup_ms", "dur_ms", "tcp_closed", "udp_closed", "open",
 		"sent", "sent_bytes", "received", "received_bytes", "native_sent", "native_received",

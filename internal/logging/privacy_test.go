@@ -27,7 +27,10 @@ func TestMinimalServiceLog(t *testing.T) {
 				logger.Info("S5Client stopped", "event", "process_stop")
 				logger.Warn("Link quality", "event", "link_quality", "conn", marker, "leg", "native_udp",
 					"reason", "rtt_spike", "rtt_max_ms", 1200, "jitter_ms", 35)
-				logger.Warn("Link quality", "leg", marker, "reason", marker, "rtt_ms", marker)
+				logger.Warn("Link quality", "leg", "tunnel_tcp", "reason", "send_stall",
+					"ack_timeout_ms", 45000, "since_ack_ms", 2000, "rto_ms", 400, "unacked_segments", uint64(1), "send_window_bytes", uint64(0))
+				logger.Warn("Link quality", "leg", marker, "reason", marker, "rtt_ms", marker,
+					"ack_timeout_ms", marker, "since_ack_ms", marker, "rto_ms", marker, "unacked_segments", marker, "send_window_bytes", marker)
 			}
 			for _, log := range []string{file.String(), console.String(), service.String()} {
 				for _, unsafe := range []string{marker, "192.0.2.1", "account", "dest", "conn"} {
@@ -36,7 +39,7 @@ func TestMinimalServiceLog(t *testing.T) {
 					}
 				}
 				for _, want := range []string{"TCP Tunnel closed", "down", "closed_by", "dial", "timeout", "failed_phase", "process_stop", "link_quality", "rtt_spike", "native_udp", "rtt_max_ms", "jitter_ms",
-					"tunnel_queue_drops", "tunnel_age_drops"} {
+					"tunnel_queue_drops", "tunnel_age_drops", "ack_timeout_ms", "since_ack_ms", "rto_ms", "unacked_segments", "send_window_bytes"} {
 					if !strings.Contains(log, want) {
 						t.Fatalf("missing %q in %s", want, log)
 					}
