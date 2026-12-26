@@ -1233,6 +1233,11 @@ func dialTransport(ctx context.Context, cfg clientParams) (net.Conn, error) {
 // that waits for the 101; with a deferred greeting the tunnel is a
 // replayConn, which does the same where the greeting is read.
 func dialObfsTunnel(cfg clientParams, connectReq []byte) (net.Conn, error) {
+	if cfg.requestNativeExtensions {
+		if c := cfg.state().spares.takeUDP(cfg, connectReq); c != nil {
+			return c, nil
+		}
+	}
 	// Reserve time for checking backup IPs and retrying a silent dial.
 	// Only the first attempt uses this local limit.
 	if cfg.ingress != nil && !cfg.ingress.rotate {

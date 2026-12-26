@@ -103,7 +103,7 @@ func minimalAttr(groups []string, a slog.Attr) slog.Attr {
 		if a.Value.Kind() == slog.KindInt64 || a.Value.Kind() == slog.KindUint64 {
 			return a
 		}
-	case "saved", "native_up", "native_heard":
+	case "saved", "native_up", "native_heard", "transport_spare", "udp_handoff":
 		if a.Value.Kind() == slog.KindBool {
 			return a
 		}

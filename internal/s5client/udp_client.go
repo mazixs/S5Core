@@ -164,6 +164,8 @@ const (
 // attempt, which an application that leaves closes. Its lock is taken per
 // datagram during setup only.
 type udpSetup struct {
+	handoffReply []byte // successful 0x84 reply, owned by the setup goroutine
+
 	mu         sync.Mutex
 	closed     bool
 	retry      bool // the request may be refused and asked again by 0x83
@@ -380,6 +382,7 @@ func handleUDPAssociate(clientConn net.Conn, dest string, attempt clientParams, 
 }
 
 func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []byte, dial tunnelDial) {
+	setupStart := time.Now()
 	defer func() { _ = clientConn.Close() }()
 	requestedNative := len(wireReq) > 1 && wireReq[1] == socks5.UDPNativeCommand
 	command := socks5.UDPTunnelCommand
@@ -566,10 +569,12 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 	}
 	obfsConn = conn
 	defer func() { _ = obfsConn.Close() }()
-	serverReply, err := readSOCKSReply(obfsConn)
-	if err != nil {
-		failed(&tunnelError{phase: phaseConnectReply, err: err})
-		return
+	serverReply := setup.handoffReply
+	if serverReply == nil {
+		if serverReply, err = readSOCKSReply(obfsConn); err != nil {
+			failed(&tunnelError{phase: phaseConnectReply, err: err})
+			return
+		}
 	}
 	if requestedNative && mayPredateNative(serverReply[1]) {
 		// A server that predates 0x84 refuses it: S5Core 2.2 by its command
@@ -650,12 +655,15 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 	}
 
 	id := obfs.LogIDOf(obfsConn)
-	established := []any{"conn", id, "local_udp", boundAddr.String()}
+	setupMS := time.Since(setupStart).Milliseconds()
+	transportSpare, handoff := takenFromSpare(obfsConn), setup.handoffReply != nil
+	established := []any{"conn", id, "local_udp", boundAddr.String(), "setup_ms", setupMS,
+		"transport_spare", transportSpare, "udp_handoff", handoff}
 	if early.taken > 0 {
 		established = append(established, "early_datagrams", early.taken, "early_dropped", early.lost)
 	}
 	slog.Info("UDP Tunnel established", established...)
-	cfg.state().spares.observeUDP(cfg, &stats)
+	defer cfg.state().spares.observeUDP(cfg, &stats, native != nil && canHandoff(cfg, wireReq))()
 	opened := time.Now()
 	defer cfg.watchTCP(obfsConn, "stream_tcp")()
 	defer cfg.watchUDP(obfsConn, &stats, native)()
@@ -752,6 +760,9 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 
 	extra := func(final bool) []any {
 		attrs := []any{"conn", id}
+		if final {
+			attrs = append(attrs, "setup_ms", setupMS, "transport_spare", transportSpare, "udp_handoff", handoff)
+		}
 		attrs = append(attrs, stats.diagnostics().attrs()...)
 		if native != nil {
 			attrs = append(attrs, native.logStats(final)...)
@@ -768,15 +779,19 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 	// being written to it would fail on a closed one and count as an error.
 	_ = udpConn.SetReadDeadline(time.Now())
 	if end.by == endApplication && errors.Is(end.err, io.EOF) {
-		// Tell the server the application left using Veil's authenticated FIN.
-		// Bound the write even if a pending datagram already holds the writer.
-		const finBudget = 150 * time.Millisecond
-		if err := obfsConn.SetWriteDeadline(time.Now().Add(finBudget)); err == nil {
-			endWrite(obfsConn)
-		}
+		finishUDP(obfsConn)
 	}
 	_ = obfsConn.Close()
 	relays.Wait()
 	cfg.state().minutes.udp.Add(1)
 	logAssocClosed(end, opened, stats.totals(), extra(true))
+}
+
+// End an accepted association with Veil's authenticated FIN, including one
+// prepared for a handoff that never happened. Bound even a blocked writer.
+func finishUDP(c net.Conn) {
+	const finBudget = 150 * time.Millisecond
+	if err := c.SetWriteDeadline(time.Now().Add(finBudget)); err == nil {
+		endWrite(c)
+	}
 }

@@ -46,9 +46,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   queues automatically on shared tunnels. Current peers negotiate
   two-packet delivery for oversized UDP payloads. Older peers keep
   stream fallback. No game-specific configuration is required.
-- Use the existing spare connection for predictable UDP socket changes
-  while two-way traffic continues. Ten-second health checks alone no
-  longer trigger extra TCP or TLS handshakes on standby transports.
+- Prepare a separate, server-confirmed native UDP association for
+  predictable socket changes during sustained two-way traffic. A TCP
+  request can still use the ordinary spare. Ten-second health checks
+  alone no longer trigger extra handshakes on standby transports.
 - Linux servers request a 4 MiB UDP receive buffer before the first
   burst (8 MiB as reported by Linux). Clients still request 2 MiB.
 - Update the Go toolchain and keep the pinned ohmyGO development

@@ -75,7 +75,7 @@ the overlap. A transport change does not guarantee delivery order on
 a variable-delay link. In a separate password-authenticated WSS run
 seven replies arrived after a newer tick, even though all arrived.
 
-## When the client prepares a connection
+## Transport preparation in the original benchmark
 
 The existing `PREWARM` pool retains one recent UDP interval per client.
 Three successful opens on the same transport, address and WebSocket
@@ -95,3 +95,36 @@ association opens. The [clock-controlled regression](../../internal/s5client/pre
 checks silence, irregular timing, a new node, cancellation, disabled
 prewarming and a missed prediction. A user who ends activity just after
 a prediction can still pay for one unused dial.
+
+## Follow-up with concurrent TCP traffic
+
+The original spare saved the transport handshake, but a concurrent TCP
+request could take it before the predicted change. Short UDP lookups
+also disrupted the timing history. With `PREWARM` enabled, a client can
+now reserve one separate native UDP association. The server must accept
+the exact `0x84` request for `0.0.0.0:0`. The client sends no application
+data or native probes on that association until a local request claims it.
+
+Three active opens must show two matching intervals as above. Each must
+carry at least 20 datagrams in each direction during its first two seconds.
+The last association must also pass the same activity check from four to
+two seconds before the expected switch. The reservation lasts at most
+three seconds including setup. A matching request can claim it from
+one second before the prediction until one second after it. Another
+application with the same request in that window can take the reservation.
+Each request still has its own local socket, authentication and port checks.
+
+Chains, ingress rotation and optimistic replies skip this reservation.
+If the server refuses, the route changes or the reply is still pending,
+the request follows the normal setup path without waiting for the prediction.
+The client logs `setup_ms`, `transport_spare` and `udp_handoff` at open and
+close. Minute counters include used and discarded reservations.
+
+In an isolated 50 Hz replay with a 48 ms proxy RTT, another 10 ms to the
+echo service, 30 TCP requests and two short UDP exchanges per minute, the
+last two first echoes fell from 132 and 113 ms to 79 and 64 ms. Misses of
+the 100 ms deadline in those two windows fell from 7 to 1 out of 500 ticks.
+The first two changes still took about 113 ms. TCP setup p95 was 49 ms in
+both runs. These are synthetic results for regular, overlapping sockets.
+See the [mixed-traffic and authentication tests](../../internal/s5client/udp_handoff_test.go)
+and the [expired reservation test](../../internal/s5client/udp_handoff_expiry_test.go).

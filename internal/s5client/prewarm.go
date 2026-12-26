@@ -24,7 +24,8 @@ import (
 //     prewarmActivity of the one before it. At the midpoint of the age
 //     range half of the spares would expire before a similar next gap;
 //   - a regular replacement of an active UDP association can order the same
-//     single spare just ahead of the next replacement (observeUDP);
+//     spare. A confirmed native handoff instead reserves one accepted 0x84
+//     separately, so a CONNECT cannot consume it (udp_handoff.go);
 //   - a spare that reaches its age is closed and not replaced; the age is
 //     drawn from [prewarmAgeMin, prewarmAgeMax) and stays well inside the
 //     server's 15 s handshake budget, which starts at the server's accept;
@@ -37,17 +38,19 @@ const (
 )
 
 type prewarmPool struct {
-	mu      sync.Mutex
-	ctx     context.Context
-	counts  *minuteCounts
-	on      bool
-	gen     uint64 // bumped by stop, so a fill that outlives it closes its conn
-	dialing bool
-	spare   *spareConn
-	lastKey string // the key of the last new tunnel
-	lastAt  stamp
-	udp     udpCadence
-	now     func() time.Time // the wall clock: time.Now unless a test sets it
+	mu        sync.Mutex
+	ctx       context.Context
+	counts    *minuteCounts
+	on        bool
+	gen       uint64 // bumped by stop, so a fill that outlives it closes its conn
+	dialing   bool
+	spare     *spareConn
+	lastKey   string // the key of the last new tunnel
+	lastAt    stamp
+	udp       udpCadence
+	activeUDP udpCadence
+	handoff   *udpHandoff
+	now       func() time.Time // the wall clock: time.Now unless a test sets it
 }
 
 // stamp is a moment by both clocks: the monotonic one stands still while a
@@ -104,11 +107,14 @@ func (p *prewarmPool) stop() {
 	p.mu.Lock()
 	p.on = false
 	p.gen++
-	p.lastKey, p.lastAt, p.udp = "", stamp{}, udpCadence{}
+	p.lastKey, p.lastAt, p.udp, p.activeUDP = "", stamp{}, udpCadence{}, udpCadence{}
 	s := p.spare
 	p.spare = nil
+	h := p.handoff
+	p.handoff = nil
 	p.mu.Unlock()
 	p.discard(s)
+	h.discard()
 }
 
 // take is dialServer for a new tunnel: the spare when there is a fitting one,
@@ -150,6 +156,7 @@ func (p *prewarmPool) take(cfg clientParams) (conn net.Conn, spare bool, err err
 func forSpare(ctx context.Context, cfg clientParams) clientParams {
 	cfg.sessionCtx, cfg.retryDialCtx = ctx, nil
 	cfg.setup, cfg.requestSent, cfg.probeOffer = nil, nil, nil
+	cfg.localUDPPort = 0
 	return cfg
 }
 
@@ -159,37 +166,57 @@ type udpCadence struct {
 	gap time.Duration
 }
 
+const (
+	udpGapTolerance  = time.Second
+	udpSampleWindow  = 2 * time.Second
+	udpSampleMinimum = 20
+)
+
 // Observe successful opens only. Three associations must show two matching
-// intervals. There is one record per client, with no application addresses.
-// A quiet poll cannot start a second connection.
-func (p *prewarmPool) observeUDP(cfg clientParams, stats *assocStats) {
+// intervals. A short UDP lookup must not reset an active stream's history.
+func (p *prewarmPool) observeUDP(cfg clientParams, stats *assocStats, native bool) func() {
 	if !cfg.Prewarm || cfg.sessionCtx == nil || cfg.via != nil || cfg.IngressRotation {
-		return
+		return func() {}
 	}
+	now := p.stamp()
+	if native {
+		ctx := cfg.sessionCtx
+		cfg = forSpare(ctx, cfg)
+		t := time.AfterFunc(udpSampleWindow, func() {
+			if totals := stats.totals(); totals.sent >= udpSampleMinimum && totals.received >= udpSampleMinimum && ctx.Err() == nil {
+				p.recordUDP(cfg, stats, now, &p.activeUDP)
+			}
+		})
+		return func() { t.Stop() }
+	}
+	p.recordUDP(cfg, stats, now, &p.udp)
+	return func() {}
+}
+
+func (p *prewarmPool) recordUDP(cfg clientParams, stats *assocStats, now stamp, history *udpCadence) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if !p.on {
 		return
 	}
 	key := spareKey(cfg)
-	now := p.stamp()
-	prev := p.udp
-	p.udp = udpCadence{key: key, at: now}
+	prev := *history
+	*history = udpCadence{key: key, at: now}
 	gap := prev.at.since(now)
 	if prev.key != key || gap < 30*time.Second || gap > 2*time.Minute {
 		return
 	}
-	p.udp.gap = gap
-	if gap-prev.gap > time.Second || prev.gap-gap > time.Second {
+	history.gap = gap
+	if gap-prev.gap > udpGapTolerance || prev.gap-gap > udpGapTolerance {
 		return
 	}
-	go p.beforeUDP(cfg.sessionCtx, forSpare(p.ctx, cfg), stats, p.udp)
+	go p.beforeUDP(cfg.sessionCtx, forSpare(p.ctx, cfg), stats, history, *history)
 }
 
-func (p *prewarmPool) beforeUDP(ctx context.Context, cfg clientParams, stats *assocStats, next udpCadence) {
+func (p *prewarmPool) beforeUDP(ctx context.Context, cfg clientParams, stats *assocStats, history *udpCadence, next udpCadence) {
 	// Sample the previous two seconds just before the expected handoff.
 	// No timers or extra counters run on the packet path.
-	t := time.NewTimer(next.gap - 4*time.Second)
+	t := time.NewTimer(next.gap - 2*udpSampleWindow - next.at.since(p.stamp()))
 	defer t.Stop()
 	wait := func() bool {
 		select {
@@ -205,18 +232,29 @@ func (p *prewarmPool) beforeUDP(ctx context.Context, cfg clientParams, stats *as
 		return
 	}
 	start := stats.totals()
-	t.Reset(2 * time.Second)
+	t.Reset(udpSampleWindow)
 	if !wait() {
 		return
 	}
 	recent := stats.totals().minus(start)
-	if recent.sent < 20 || recent.received < 20 || spareKey(cfg.attempt()) != next.key {
+	if recent.sent < udpSampleMinimum || recent.received < udpSampleMinimum {
+		return
+	}
+	cfg = cfg.attempt()
+	if spareKey(cfg) != next.key {
 		return
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !p.on || p.udp != next || p.lastKey != next.key || p.spare != nil || p.dialing ||
+	if !p.on || *history != next || p.lastKey != next.key ||
 		ctx.Err() != nil || next.at.since(p.stamp()) >= next.gap {
+		return
+	}
+	if history == &p.activeUDP {
+		p.prepareUDP(ctx, cfg, next)
+		return
+	}
+	if p.spare != nil || p.dialing {
 		return
 	}
 	p.dialing = true

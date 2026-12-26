@@ -262,7 +262,7 @@ func TestRepeatedUDPHandoffUsesOneSpareOnlyWithLiveTraffic(t *testing.T) {
 					if _, spare := tunnel(t, &p, cfg); spare {
 						t.Fatal("predicted a handoff without two matching intervals")
 					}
-					p.observeUDP(cfg, &stats)
+					p.observeUDP(cfg, &stats, false)
 					if i < 2 {
 						time.Sleep(time.Minute - prewarmRTT)
 						if i == 0 && scenario == "irregular" {
