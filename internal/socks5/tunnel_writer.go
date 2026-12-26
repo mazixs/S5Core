@@ -41,6 +41,7 @@ type tunnelFrame struct {
 	buf     []byte
 	payload int
 	at      time.Time
+	next    *tunnelFrame
 }
 
 var (
@@ -63,11 +64,17 @@ func releaseTunnelFrame(f *tunnelFrame) {
 // signal of a client, the server's answer to it) goes ahead of the queue and
 // is built when it is written, so a pending one covers the next.
 type TunnelWriter struct {
-	w          io.Writer
-	control    func() []byte
-	written    func(payload int) error
-	frames     chan *tunnelFrame
-	queued     atomic.Int64
+	w       io.Writer
+	control func() []byte
+	written func(payload int) error
+	// Only the links, occupancy and age policy are protected. A blocked
+	// Write must never hold this lock or pin expired frames in the queue.
+	mu         sync.Mutex
+	head, tail *tunnelFrame
+	frames     int
+	queued     int
+	depth      atomic.Uint64 // frames (upper half) and buffer bytes for the recorder
+	recovering bool
 	pending    atomic.Bool
 	wake       chan struct{}
 	stop       chan struct{}
@@ -91,7 +98,7 @@ type TunnelWriter struct {
 // writer.
 func NewTunnelWriter(w io.Writer, control func() []byte, written func(payload int) error) *TunnelWriter {
 	return &TunnelWriter{w: w, control: control, written: written,
-		frames: make(chan *tunnelFrame, tunnelQueueFrames), wake: make(chan struct{}, 1), stop: make(chan struct{})}
+		wake: make(chan struct{}, 1), stop: make(chan struct{})}
 }
 
 // RecoverAfterStall shortens the queue only after the normal deadline
@@ -117,28 +124,60 @@ func (t *TunnelWriter) Submit(head, body []byte, payload int) bool {
 		pool = &smallTunnelFrames
 	}
 	f := pool.Get().(*tunnelFrame)
-	if t.queued.Add(int64(cap(f.buf))) > tunnelQueueBytes {
-		t.queued.Add(-int64(cap(f.buf)))
-		pool.Put(f)
-		t.drop(&t.drops.Queue)
-		return false
-	}
 	f.buf = append(append(f.buf[:0], head...), body...)
-	f.payload, f.at = payload, time.Now()
-	select {
-	case t.frames <- f:
-		// Stop may have raced the copy and the writer's final drain
-		// may already have finished. Each receive owns exactly one frame.
-		if t.stopped.Load() {
-			t.drain()
-		}
-		return true
-	default:
-		t.queued.Add(-int64(cap(f.buf)))
+	f.payload = payload
+	t.mu.Lock()
+	if t.stopped.Load() {
+		t.mu.Unlock()
 		pool.Put(f)
-		t.drop(&t.drops.Queue)
 		return false
 	}
+	f.at = time.Now()
+	// A stalled write cannot consume the head. On pressure reclaim only
+	// frames already past their normal deadline, never a deliverable one.
+	for t.frames == tunnelQueueFrames || t.queued+cap(f.buf) > tunnelQueueBytes {
+		if f.at.Sub(t.head.at) <= tunnelFrameAge {
+			t.unlockQueue()
+			pool.Put(f)
+			t.drop(&t.drops.Queue)
+			return false
+		}
+		t.recovering = true
+		t.drop(&t.drops.Age)
+		releaseTunnelFrame(t.pop())
+	}
+	empty := t.head == nil
+	if empty {
+		t.head = f
+	} else {
+		t.tail.next = f
+	}
+	t.tail = f
+	t.frames++
+	t.queued += cap(f.buf)
+	t.unlockQueue()
+	if empty {
+		t.notify()
+	}
+	return true
+}
+
+// Publish both counts together. The diagnostics sampler never takes mu.
+func (t *TunnelWriter) unlockQueue() {
+	t.depth.Store(uint64(t.frames)<<32 | uint64(t.queued))
+	t.mu.Unlock()
+}
+
+// pop unlinks a nonempty queue's first frame while holding mu.
+func (t *TunnelWriter) pop() *tunnelFrame {
+	f := t.head
+	t.head, f.next = f.next, nil
+	if t.head == nil {
+		t.tail = nil
+	}
+	t.frames--
+	t.queued -= cap(f.buf)
+	return f
 }
 
 // Count adds the writer's drops to shared as well. It is called before Run
@@ -161,6 +200,10 @@ func (t *TunnelWriter) drop(own *atomic.Uint64) {
 // one.
 func (t *TunnelWriter) Control() {
 	t.pending.Store(true)
+	t.notify()
+}
+
+func (t *TunnelWriter) notify() {
 	select {
 	case t.wake <- struct{}{}:
 	default:
@@ -203,7 +246,6 @@ func (t *TunnelWriter) Run() error {
 func (t *TunnelWriter) run(watched bool) error {
 	defer t.drain()
 	defer t.Stop()
-	limit := tunnelFrameAge
 	if watched {
 		// QueueState reads it only once writing, stored after it, says a
 		// write began.
@@ -222,45 +264,48 @@ func (t *TunnelWriter) run(watched bool) error {
 			}
 			continue
 		}
-		select {
-		case <-t.stop:
-			return nil
-		case <-t.wake:
-		case f := <-t.frames:
-			t.queued.Add(-int64(cap(f.buf)))
-			if t.stopped.Load() {
-				releaseTunnelFrame(f)
+		t.mu.Lock()
+		if t.head == nil {
+			t.mu.Unlock()
+			select {
+			case <-t.stop:
 				return nil
-			}
-			waited := time.Since(f.at)
-			if waited > limit {
-				// Give an ordinary burst the full queue budget. Only
-				// after a frame would expire anyway, skip stale replies
-				// until the writer reaches a recent update.
-				if t.recoverAge > 0 {
-					limit = t.recoverAge
-				}
-				t.drop(&t.drops.Age)
-				releaseTunnelFrame(f)
+			case <-t.wake:
 				continue
 			}
-			limit = tunnelFrameAge
-			var err error
-			if watched {
-				t.noteWait(waited)
-				err = t.writeWatched(f.buf, f.at.Sub(t.epoch)+waited)
-			} else {
-				err = t.write(f.buf)
-			}
-			payload := f.payload
+		}
+		f := t.pop()
+		waited := time.Since(f.at)
+		limit := tunnelFrameAge
+		if t.recovering && t.recoverAge > 0 {
+			limit = t.recoverAge
+		}
+		t.recovering = waited > limit
+		t.unlockQueue()
+		if t.stopped.Load() {
 			releaseTunnelFrame(f)
-			if err != nil {
-				return fmt.Errorf("tunnel write: %w", err)
-			}
-			if t.written != nil {
-				if err := t.written(payload); err != nil {
-					return err
-				}
+			return nil
+		}
+		if waited > limit {
+			t.drop(&t.drops.Age)
+			releaseTunnelFrame(f)
+			continue
+		}
+		var err error
+		if watched {
+			t.noteWait(waited)
+			err = t.writeWatched(f.buf, f.at.Sub(t.epoch)+waited)
+		} else {
+			err = t.write(f.buf)
+		}
+		payload := f.payload
+		releaseTunnelFrame(f)
+		if err != nil {
+			return fmt.Errorf("tunnel write: %w", err)
+		}
+		if t.written != nil {
+			if err := t.written(payload); err != nil {
+				return err
 			}
 		}
 	}
@@ -293,12 +338,12 @@ func (t *TunnelWriter) noteWait(d time.Duration) {
 	}
 }
 
-// QueueState is the queue as the latency recorder samples it. It never
-// waits: it reads atomics and the length of the queue. It takes the longest
+// QueueState reads only atomics. It takes the longest
 // wait since the call before.
 func (t *TunnelWriter) QueueState() diagnostics.QueueState {
+	depth := t.depth.Load()
 	st := diagnostics.QueueState{
-		Frames: len(t.frames), Bytes: t.queued.Load(),
+		Frames: int(depth >> 32), Bytes: int64(uint32(depth)),
 		DroppedFull: t.drops.Queue.Load(), DroppedAge: t.drops.Age.Load(),
 		WaitMax: time.Duration(t.waitMax.Swap(0)),
 	}
@@ -310,13 +355,14 @@ func (t *TunnelWriter) QueueState() diagnostics.QueueState {
 }
 
 func (t *TunnelWriter) drain() {
-	for {
-		select {
-		case f := <-t.frames:
-			t.queued.Add(-int64(cap(f.buf)))
-			releaseTunnelFrame(f)
-		default:
-			return
-		}
+	t.mu.Lock()
+	f := t.head
+	t.head, t.tail, t.frames, t.queued = nil, nil, 0, 0
+	t.unlockQueue()
+	for f != nil {
+		next := f.next
+		f.next = nil
+		releaseTunnelFrame(f)
+		f = next
 	}
 }

@@ -58,7 +58,7 @@ func TestDataQueueDropsAreCountedAndTheQueueRecovers(t *testing.T) {
 	defer hub.Close()
 	s := hub.RegisterPeer(server.keys, netip.MustParseAddr("127.0.0.1"))
 	defer hub.Remove(s)
-	_, other := pairOf(t, 11)
+	control, other := pairOf(t, 11)
 	quiet := hub.RegisterPeer(other.keys, netip.MustParseAddr("127.0.0.1"))
 	defer hub.Remove(quiet)
 	c := dialHub(t, hub)
@@ -68,33 +68,77 @@ func TestDataQueueDropsAreCountedAndTheQueueRecovers(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for range 128 {
+	// No reader on this association during the wave. The hub must accept
+	// the first 128, report every excess packet, and still serve a peer.
+	for range 192 {
 		send()
 	}
-	waitForExtendedStats(t, hub, func(st ExtendedStats) bool { return st.DataEnqueued+st.DataQueueDrops == 128 })
+	waitForExtendedStats(t, hub, func(st ExtendedStats) bool { return st.DataEnqueued+st.DataQueueDrops == 192 })
 	st := hub.ExtendedStats()
-	if st.Accepted != 128 || st.DataEnqueued != 64 || st.DataQueueDrops != 64 || st.ProbeACKQueueDrops != 0 || len(s.packets) != 64 {
+	if st.Accepted != 192 || st.DataEnqueued != 128 || st.DataQueueDrops != 64 || st.ProbeACKQueueDrops != 0 || len(s.packets) != 128 {
 		t.Fatalf("full queue: %+v, pending=%d", st, len(s.packets))
 	}
 	if s.DataQueueDrops() != 64 || quiet.DataQueueDrops() != 0 || s.Loss() != (Loss{}) {
 		t.Fatalf("queue drops by session: busy=%d quiet=%d, path loss=%+v", s.DataQueueDrops(), quiet.DataQueueDrops(), s.Loss())
 	}
-	for range 64 {
-		p := <-s.Packets()
+	if err := control.SealWrite(KindData, []byte("control"), func(wire []byte) error { _, err := c.Write(wire); return err }); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case p := <-quiet.Packets():
+		if string(p.Data) != "control" {
+			t.Fatal("data crossed associations")
+		}
 		p.Release()
+	case <-time.After(time.Second):
+		t.Fatal("a full input queue blocked a different association")
+	}
+	// A continuously overloaded reader gets no new burst allowance until
+	// it catches up. At 64 outstanding, one more must be refused.
+	for range 64 {
+		(<-s.Packets()).Release()
 	}
 	send()
-	waitForExtendedStats(t, hub, func(st ExtendedStats) bool { return st.DataEnqueued == 65 })
-	p := <-s.Packets()
-	defer p.Release()
-	if string(p.Data) != "game" || hub.ExtendedStats().DataQueueDrops != 64 {
-		t.Fatal("the queue did not recover after being drained")
+	waitForExtendedStats(t, hub, func(st ExtendedStats) bool { return st.DataQueueDrops == 65 })
+	(<-s.Packets()).Release()
+	send()
+	waitForExtendedStats(t, hub, func(st ExtendedStats) bool { return st.DataEnqueued == 130 })
+	if len(s.packets) != 64 {
+		t.Fatalf("steady backlog=%d, want 64", len(s.packets))
+	}
+	for range 64 {
+		(<-s.Packets()).Release()
+	}
+	// A smaller wave never filled the reserve. Once it starts draining,
+	// refilling the reserve on each read would still prolong a backlog.
+	for range 80 {
+		send()
+	}
+	waitForExtendedStats(t, hub, func(st ExtendedStats) bool { return st.DataEnqueued == 210 })
+	for range 16 {
+		(<-s.Packets()).Release()
+	}
+	send()
+	waitForExtendedStats(t, hub, func(st ExtendedStats) bool { return st.DataQueueDrops == 66 })
+	for range 64 {
+		(<-s.Packets()).Release()
+	}
+	for range 128 {
+		send()
+	}
+	waitForExtendedStats(t, hub, func(st ExtendedStats) bool { return st.DataEnqueued == 338 })
+	for range 128 {
+		p := <-s.Packets()
+		if string(p.Data) != "game" {
+			t.Fatal("wrong payload after recovery")
+		}
+		p.Release()
 	}
 	hub.Remove(s)
 	// A packet already settled by the reader can reach the overflow
 	// accounting step after Remove. Neither final count may move.
 	hub.recordDataQueueDrop(s)
-	if s.DataQueueDrops() != 64 || hub.ExtendedStats().DataQueueDrops != 64 || s.FinalLoss() != (Loss{}) {
+	if s.DataQueueDrops() != 66 || hub.ExtendedStats().DataQueueDrops != 66 || s.FinalLoss() != (Loss{}) {
 		t.Fatalf("after removal: drops=%d hub=%+v loss=%+v", s.DataQueueDrops(), hub.ExtendedStats(), s.FinalLoss())
 	}
 }

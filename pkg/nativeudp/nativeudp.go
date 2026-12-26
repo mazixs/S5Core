@@ -48,6 +48,14 @@ const (
 	window = lookAhead + lookBehind
 )
 
+// A 128-packet wave can arrive in a millisecond. Allow one such wave on
+// the server. Once the receiver starts draining the reserve, don't refill
+// it until that association catches up. Buffers are borrowed on demand.
+const (
+	dataQueueSteady = 64
+	dataQueueBurst  = 128
+)
+
 var ErrPacket = errors.New("nativeudp: invalid or replayed datagram")
 
 // ErrPayloadTooLarge leaves the association usable. A concurrent limit
@@ -111,6 +119,7 @@ type Session struct {
 	routeChallengeAt time.Time
 	legacyPeer       netip.Addr
 	packets          chan Packet
+	burstHigh        int // highest depth in the burst reserve, hub reader only
 	heard            chan struct{}
 	// heardTop is the highest counter of a heard probe plus one: probes that
 	// come while one is pending share one wake, and the newest must survive.
@@ -125,7 +134,11 @@ type Session struct {
 }
 
 func NewSession(keys veil.DatagramKeys) *Session {
-	s := &Session{keys: keys, recvTop: lookAhead, recvTags: make(map[[8]byte]uint64, window), packets: make(chan Packet, 64), heard: make(chan struct{}, 1)}
+	return newSession(keys, dataQueueSteady)
+}
+
+func newSession(keys veil.DatagramKeys, queue int) *Session {
+	s := &Session{keys: keys, recvTop: lookAhead, recvTags: make(map[[8]byte]uint64, window), packets: make(chan Packet, queue), heard: make(chan struct{}, 1)}
 	s.sendTag = newTagger(keys.SendTag)
 	s.recvTag = newTagger(keys.RecvTag)
 	for i := uint64(0); i < lookAhead; i++ {
@@ -721,7 +734,7 @@ func (h *Hub) Register(keys veil.DatagramKeys) *Session {
 // TCP peer's IP. An unknown peer requires proof. A legacy client reconnects
 // or uses TCP fallback after its mapping changes; it cannot migrate a route.
 func (h *Hub) RegisterPeer(keys veil.DatagramKeys, peer netip.Addr) *Session {
-	s := NewSession(keys)
+	s := newSession(keys, dataQueueBurst)
 	s.legacyPeer = peer.Unmap()
 	h.mu.Lock()
 	h.sessions[s] = struct{}{}
@@ -1011,10 +1024,23 @@ func (h *Hub) read() {
 		if p.Kind != KindData {
 			continue
 		}
+		// Only this goroutine enqueues. A drop in depth means the receiver
+		// has made progress. Let it return to the steady backlog instead
+		// of permanently adding a burst's worth of delay under overload.
+		pending := len(s.packets)
+		if pending == 0 {
+			s.burstHigh = 0
+		} else if pending >= dataQueueSteady && pending < s.burstHigh {
+			h.recordDataQueueDrop(s)
+			continue
+		}
 		buf := wirePool.Get().(*[MaxWire]byte)
 		packet := Packet{Kind: KindData, Data: buf[:copy(buf[:], p.Data)], Counter: counter, buf: buf}
 		select {
 		case s.packets <- packet:
+			if pending >= dataQueueSteady {
+				s.burstHigh = pending + 1
+			}
 			h.dataEnqueued.Add(1)
 		default:
 			h.recordDataQueueDrop(s)
