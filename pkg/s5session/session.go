@@ -173,7 +173,7 @@ func validName(name string) bool {
 // Publish permits this peer to open one exact service. The returned
 // revocation function rejects future opens and aborts ongoing calls.
 func (s *Session) Publish(name string, handler Handler) (revoke func(), err error) {
-	if strings.HasPrefix(name, "tcp/") {
+	if strings.HasPrefix(name, "tcp/") || strings.HasPrefix(name, "udp/") {
 		return nil, ErrDenied
 	}
 	return s.publish(name, handler)
