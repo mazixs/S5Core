@@ -123,10 +123,10 @@ func TestTheProbeAsksForTheOptionTheDialSets(t *testing.T) {
 }
 
 // The first connection to an address fetches the cookie, the second puts its
-// first write in the SYN, and both ends say so. The namespace is new, so the
-// kernel holds no cookie from before.
+// first write in the SYN, and both ends say so. Even when Fast Open is
+// already enabled, a previous test may have warmed the loopback cookie.
 func TestTheSecondConnectionCarriesDataInItsSYN(t *testing.T) {
-	if !netnstest.FastOpen(t) {
+	if !netnstest.Namespace(t) {
 		return
 	}
 	l, err := (&net.ListenConfig{Control: ListenFastOpen(skipRefused(t))}).Listen(context.Background(), "tcp", "127.0.0.1:0")
