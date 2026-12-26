@@ -207,10 +207,10 @@ func (w *wire) receive(r record) bool {
 			s.last[slot] = r.id
 			if h := s.services[string(r.data)]; h != nil && s.handlers < slots/2 && (!w.path.exclusive || !w.path.used) {
 				st = s.newStream(r.id, string(r.data), h, w)
-				ctx, cancel := context.WithCancel(s.ctx)
-				st.cancel = cancel
+				ctx, cancel := context.WithCancel(h.ctx)
+				st.onAbort = cancel
 				s.handlers++
-				go st.serve(ctx)
+				go st.serve(ctx, cancel)
 				return true
 			}
 		}
@@ -236,7 +236,8 @@ func (st *Stream) permits(w *wire) bool {
 	return !w.path.exclusive
 }
 
-func (st *Stream) serve(ctx context.Context) {
+func (st *Stream) serve(ctx context.Context, cancel context.CancelFunc) {
+	defer cancel()
 	defer func() {
 		closeEndpoint(st)
 		st.s.mu.Lock()

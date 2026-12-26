@@ -29,6 +29,21 @@ same work delays recovery. The [controlled measurements](../benchmarks/bidirecti
 cover queueing, interruption, reconnect and source address changes.
 They cannot predict a particular WAN setup time.
 
+## Running a reverse port forward
+
+The [two-host example](../../examples/reverse-tcp) keeps one identity and
+one service per process. The service owner fixes its local target before
+connecting. The other peer binds a loopback port. This keeps session
+credentials and listener lifetimes separate from ordinary proxy accounts.
+Publishing a public port, routing a subnet and recovering application
+sockets across process restarts remain outside this example.
+
+An orderly stream end acknowledges bytes consumed by the local reader.
+The bridge may still be writing those bytes to a service. Its context
+therefore lasts until the handler returns, the service is revoked or the
+session is canceled. A reset aborts both directions. The remaining copy
+after a FIN has one deadline covering both read and write.
+
 ## Conditions for a change to the original opening
 
 A change on ordinary listeners still needs a versioned specification,

@@ -18,6 +18,15 @@ import (
 
 // Generate creates a temporary self-signed ECDSA certificate and key.
 func Generate(dir string) (certFile, keyFile string, err error) {
+	return generate(dir, x509.ExtKeyUsageServerAuth)
+}
+
+// GenerateClient creates a client-only identity for mutual TLS tests.
+func GenerateClient(dir string) (certFile, keyFile string, err error) {
+	return generate(dir, x509.ExtKeyUsageClientAuth)
+}
+
+func generate(dir string, usage x509.ExtKeyUsage) (certFile, keyFile string, err error) {
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return "", "", err
@@ -29,7 +38,7 @@ func Generate(dir string) (certFile, keyFile string, err error) {
 		NotBefore:    time.Now(),
 		NotAfter:     time.Now().Add(time.Hour),
 		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		ExtKeyUsage:  []x509.ExtKeyUsage{usage},
 		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
 	}
 

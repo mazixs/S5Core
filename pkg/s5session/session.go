@@ -50,7 +50,10 @@ type Route func(context.Context) (net.Conn, error)
 // the stream. Honor cancellation when a service is revoked.
 type Handler func(context.Context, net.Conn)
 
-type service struct{ run Handler }
+type service struct {
+	ctx context.Context
+	run Handler
+}
 
 // Session never opens a listener. Connect and Accept take ownership of
 // each path, including a failed authentication attempt.
@@ -188,9 +191,13 @@ func (s *Session) publish(name string, handler Handler) (revoke func(), err erro
 	if s.services[name] != nil {
 		return nil, ErrDenied
 	}
-	entry := &service{run: handler}
+	// A handler may still be draining bytes to its local service after both
+	// protocol directions finished and the stream slot was reused.
+	ctx, cancel := context.WithCancel(s.ctx)
+	entry := &service{ctx: ctx, run: handler}
 	s.services[name] = entry
 	return func() {
+		cancel()
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if s.services[name] != entry {

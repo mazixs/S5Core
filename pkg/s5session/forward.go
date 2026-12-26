@@ -62,21 +62,49 @@ func (s *Session) DialTCP(ctx context.Context, name string) (*Stream, error) {
 	return st, nil
 }
 
+// A peer can reset a dialed stream after its FIN. At that point the only
+// remaining copy may be blocked reading the local socket. Never do socket
+// I/O under the session lock.
+func (st *Stream) interruptLocalOnAbort(local net.Conn) error {
+	st.s.mu.Lock()
+	defer st.s.mu.Unlock()
+	if st.err != nil {
+		return st.err
+	}
+	st.onAbort = func() { go relay.Abort(local) }
+	return nil
+}
+
+func abortEndpoint(c net.Conn) {
+	if st, ok := c.(*Stream); ok {
+		st.Reset()
+		return
+	}
+	relay.Abort(c)
+}
+
 func bridge(ctx context.Context, a, b net.Conn) {
-	closeBoth := func() { closeEndpoint(a); closeEndpoint(b) }
-	stop := context.AfterFunc(ctx, closeBoth)
+	abort := sync.OnceFunc(func() { abortEndpoint(a); abortEndpoint(b) })
+	stop := context.AfterFunc(ctx, abort)
 	defer stop()
 	var wg sync.WaitGroup
 	transfer := func(to, from net.Conn) {
 		if _, err := io.Copy(to, from); err != nil {
-			closeBoth()
+			abort()
 			return
 		}
-		relay.HalfClose(to, nil)
-		// Give the other side time to finish its reply after EOF.
-		if err := to.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
-			closeBoth()
+		// Bound both operations of the remaining copy, including a write
+		// already blocked on a slow receiver when this EOF arrived.
+		deadline := time.Now().Add(30 * time.Second)
+		if to.SetReadDeadline(deadline) != nil || from.SetWriteDeadline(deadline) != nil {
+			abort()
+			return
 		}
+		relay.HalfClose(to, func(err error) {
+			if err != nil {
+				abort()
+			}
+		})
 	}
 	wg.Go(func() { transfer(a, b) })
 	transfer(b, a)
@@ -106,6 +134,10 @@ func (s *Session) ForwardTCP(ctx context.Context, bind netip.AddrPort, name stri
 			return
 		}
 		defer closeEndpoint(st)
+		if err := st.interruptLocalOnAbort(c); err != nil {
+			relay.Abort(c)
+			return
+		}
 		bridge(ctx, c, st)
 	})
 }
@@ -227,6 +259,9 @@ func ListenSOCKS(ctx context.Context, bind netip.AddrPort, verify func(user, pas
 			}
 			if err = local.SetDeadline(time.Time{}); err != nil {
 				st.Reset()
+				return nil, err
+			}
+			if err = st.interruptLocalOnAbort(local); err != nil {
 				return nil, err
 			}
 			return exitStream{st}, nil

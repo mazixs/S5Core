@@ -7,6 +7,10 @@
 /s5core
 /s5client
 /s5dns
+/reverse-tcp
+/examples/reverse-tcp/reverse-tcp
+/examples/reverse-tcp/*.crt
+/examples/reverse-tcp/*.key
 /idleprobe
 /httpsprobe
 /udpprobe

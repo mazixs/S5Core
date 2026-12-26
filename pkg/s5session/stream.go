@@ -18,7 +18,7 @@ type Stream struct {
 	id            uint64
 	name          string
 	handler       *service
-	cancel        context.CancelFunc
+	onAbort       func()
 	path          *Path
 	w             *wire
 	private       bool
@@ -106,11 +106,13 @@ func (st *Stream) finish(err error) {
 	}
 	st.err = err
 	if errors.Is(err, io.EOF) {
+		// ACK covers the bytes read from the stream. Their final write to
+		// a slow local socket may still be in progress.
 		st.s.finished[st.id%slots] = st.id
+	} else if st.onAbort != nil {
+		st.onAbort()
 	}
-	if st.cancel != nil {
-		st.cancel()
-	}
+	st.onAbort = nil
 	st.s.streams[st.id%slots] = nil
 	st.tx, st.rx = nil, nil
 	if st.w != nil {

@@ -245,6 +245,11 @@ disconnect. Ordinary SOCKS connections keep their existing transport and
 cost. This SDK extension requires a dedicated endpoint at both ends.
 It adds no listeners to the server or client CLI.
 
+For two hosts, build the [standalone reverse TCP example](../../examples/reverse-tcp).
+The host with the private service dials the host running the consuming
+application. Each side fixes its own loopback address. Only the dedicated
+session port needs to be reachable between hosts.
+
 Prepare a fresh session per account, peer and routing policy. Configure
 the initiator's `tls.Config` with its certificate, RootCAs and ServerName.
 Configure the acceptor's with its certificate and ClientCAs. Provision the
@@ -290,6 +295,11 @@ The function returned by `PublishTCP` revokes the grant and interrupts
 current streams. For application protocols use `Publish` and `Open` on
 either peer. Grant nothing by default. Keep handlers responsive to context
 cancellation.
+
+The TCP forward gives the remaining direction 30 seconds to drain after
+a half-close, including time blocked on the final socket write. A target
+reset interrupts the stream. Treat a partial response followed by an error
+as incomplete. Revoking a grant also interrupts a pending drain.
 
 For per-user reverse SOCKS, call `client.AllowExit(target)` for each
 permitted numeric TCP endpoint. Run `s5session.ListenSOCKS` on loopback
