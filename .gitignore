@@ -7,6 +7,13 @@
 /s5core
 /s5client
 /s5dns
+/s5reverse
+/cmd/s5reverse/s5reverse
+/cmd/s5reverse/*.crt
+/cmd/s5reverse/*.key
+/self.key
+/self.crt
+/peer.crt
 /reverse-tcp
 /examples/reverse-tcp/reverse-tcp
 /examples/reverse-tcp/*.crt

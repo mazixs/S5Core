@@ -4,6 +4,9 @@ Use this standalone [s5session](../../docs/guides/sdk.md#bidirectional-sessions)
 example when host B can dial host A and an application on A needs to reach a
 service on B. Both hosts run the same binary with different flags.
 
+For multiple TCP or UDP services and automatic reconnection after a
+restart, see [s5reverse](../../cmd/s5reverse/README.md).
+
 ```text
 session setup    B  --------------------->  A 192.0.2.10:7443
 service request  A  127.0.0.1:18080  ---->  B 127.0.0.1:8080

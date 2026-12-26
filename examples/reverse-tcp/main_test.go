@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mazixs/S5Core/internal/reversepeer"
 	"github.com/mazixs/S5Core/internal/testcert"
 	"github.com/mazixs/S5Core/pkg/s5session"
 )
@@ -24,14 +25,14 @@ func TestTwoPeersForwardOnlyThePublishedService(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := credentials(a, ak, a); err == nil {
+	if _, _, err := reversepeer.Load(a, ak, a); err == nil {
 		t.Fatal("accepted the same identity on both ends")
 	}
-	server, clientPin, err := credentials(a, ak, b)
+	server, clientPin, err := reversepeer.Load(a, ak, b)
 	if err != nil {
 		t.Fatal(err)
 	}
-	client, serverPin, err := credentials(b, bk, a)
+	client, serverPin, err := reversepeer.Load(b, bk, a)
 	if err != nil {
 		t.Fatal(err)
 	}

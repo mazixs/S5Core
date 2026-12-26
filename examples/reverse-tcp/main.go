@@ -3,11 +3,8 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
-	"crypto/x509"
-	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
@@ -20,6 +17,7 @@ import (
 	"sync"
 	"syscall"
 
+	"github.com/mazixs/S5Core/internal/reversepeer"
 	"github.com/mazixs/S5Core/pkg/s5session"
 )
 
@@ -42,7 +40,7 @@ func main() {
 	if flag.NArg() != 0 || (!accept && !publish) {
 		log.Fatal("use -listen with -forward or -connect with -target")
 	}
-	cfg, pin, err := credentials(*cert, *key, *peer)
+	cfg, pin, err := reversepeer.Load(*cert, *key, *peer)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -56,32 +54,6 @@ func main() {
 	if err != nil && ctx.Err() == nil {
 		log.Fatal(err)
 	}
-}
-
-func credentials(cert, key, peer string) (*tls.Config, s5session.Peer, error) {
-	var none s5session.Peer
-	self, err := tls.LoadX509KeyPair(cert, key)
-	if err != nil {
-		return nil, none, err
-	}
-	data, err := os.ReadFile(peer)
-	if err != nil {
-		return nil, none, err
-	}
-	block, rest := pem.Decode(data)
-	if block == nil || block.Type != "CERTIFICATE" || len(bytes.TrimSpace(rest)) != 0 {
-		return nil, none, errors.New("expected one peer certificate")
-	}
-	leaf, err := x509.ParseCertificate(block.Bytes)
-	if err != nil {
-		return nil, none, err
-	}
-	if bytes.Equal(self.Certificate[0], leaf.Raw) {
-		return nil, none, errors.New("use a distinct identity on each host")
-	}
-	roots := x509.NewCertPool()
-	roots.AddCert(leaf)
-	return &tls.Config{Certificates: []tls.Certificate{self}, RootCAs: roots, ClientCAs: roots}, s5session.Identity(leaf), nil
 }
 
 func run(ctx context.Context, cfg *tls.Config, pin s5session.Peer, server bool, endpoint, local string) error {
