@@ -63,10 +63,9 @@ func TestBothEndsRecordTheQueueOfANativeStream(t *testing.T) {
 	// An answer comes once the association runs, its writer with it.
 	tick(t, sender, local, echo, 0)
 	tunnel.stalled.Store(true)
-	// Too long for native: at most nativeOversizeDrops of them are dropped,
-	// the rest go by the stream.
+	// Longer than the native path can carry, including the first one.
 	long := socksDatagram(&socks5.AddrSpec{IP: net.ParseIP("127.0.0.1"), Port: echo.LocalAddr().(*net.UDPAddr).Port}, make([]byte, 1500))
-	for range nativeOversizeDrops + 4 {
+	for range 4 {
 		if _, err := sender.WriteToUDP(long, local); err != nil {
 			t.Fatal(err)
 		}

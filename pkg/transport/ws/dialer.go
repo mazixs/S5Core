@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -20,6 +21,14 @@ import (
 type DialOpts struct {
 	// URL is the WebSocket endpoint (e.g. wss://example.com/ws).
 	URL string
+	// ConnectTimeout limits the underlying dial, including name resolution.
+	// Zero uses the caller's deadline. TLS and HTTP retain their own budget.
+	ConnectTimeout time.Duration
+	// Control is passed to the underlying TCP net.Dialer on all TLS paths.
+	Control func(network, address string, c syscall.RawConn) error
+	// DialContext supplies a stream through a previous hop. It is mutually
+	// exclusive with Control, which requires an actual TCP socket.
+	DialContext func(context.Context, string, string) (net.Conn, error)
 	// Host overrides the Host header (optional, for domain fronting).
 	Host string
 	// ServerName is the name sent in SNI and verified against the
@@ -94,6 +103,14 @@ func NewDialer(opts DialOpts) *Dialer {
 		opts.TLSConfig.NextProtos = append([]string(nil), opts.TLSConfig.NextProtos...)
 	}
 	opts.TLSConfig.ClientSessionCache = tls.NewLRUClientSessionCache(16)
+	return &Dialer{opts: opts}
+}
+
+// WithConnectTimeout returns a copy with a different dial limit. It retains
+// the same endpoint, verification settings and TLS session state.
+func (d *Dialer) WithConnectTimeout(timeout time.Duration) *Dialer {
+	opts := d.opts
+	opts.ConnectTimeout = timeout
 	return &Dialer{opts: opts}
 }
 
@@ -194,9 +211,22 @@ func newGorillaDialer(opts DialOpts, ownTLS bool) (*websocket.Dialer, string, ht
 		Subprotocols:     namedSubprotocols(opts.Subprotocols),
 		HandshakeTimeout: wsHandshakeTimeout,
 		WriteBufferSize:  writeBufferSize(opts.WriteBufferSize),
-		NetDialContext:   (&net.Dialer{}).DialContext,
+		NetDialContext:   (&net.Dialer{Timeout: opts.ConnectTimeout, Control: opts.Control}).DialContext,
 	}
 
+	if opts.DialContext != nil {
+		if opts.Control != nil {
+			return nil, "", nil, fmt.Errorf("ws dial: Control and DialContext cannot be combined")
+		}
+		dialer.NetDialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if opts.ConnectTimeout > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, opts.ConnectTimeout)
+				defer cancel()
+			}
+			return opts.DialContext(ctx, network, addr)
+		}
+	}
 	headers := make(http.Header)
 	if opts.Host != "" {
 		headers.Set("Host", opts.Host)
@@ -238,11 +268,13 @@ func newGorillaDialer(opts DialOpts, ownTLS bool) (*websocket.Dialer, string, ht
 		// Gorilla skips its TLS layer when NetDialTLSContext supplies it.
 		dialer.NetDialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return utls.DialContext(ctx, network, addr, utls.Options{
-				ServerName:   serverName,
-				Fingerprint:  opts.TLSFingerprint,
-				RootCAs:      opts.RootCAs,
-				PinSHA256:    opts.PinSHA256,
-				SessionCache: opts.utlsSessionCache,
+				ServerName:     serverName,
+				Fingerprint:    opts.TLSFingerprint,
+				RootCAs:        opts.RootCAs,
+				PinSHA256:      opts.PinSHA256,
+				SessionCache:   opts.utlsSessionCache,
+				ConnectTimeout: opts.ConnectTimeout,
+				DialContext:    dialer.NetDialContext,
 			})
 		}
 	} else {
@@ -284,7 +316,7 @@ func newGorillaDialer(opts DialOpts, ownTLS bool) (*websocket.Dialer, string, ht
 			tlsCfg.VerifyConnection = pinCheck
 		}
 		if ownTLS && u.Scheme == "wss" {
-			dialer.NetDialTLSContext = dialTLS(tlsCfg)
+			dialer.NetDialTLSContext = dialTLS(tlsCfg, dialer.NetDialContext)
 		} else {
 			dialer.TLSClientConfig = tlsCfg
 		}
@@ -295,9 +327,9 @@ func newGorillaDialer(opts DialOpts, ownTLS bool) (*websocket.Dialer, string, ht
 // dialTLS is the handshake gorilla performs itself (client.go,
 // tls_handshake.go): same configuration, same session cache, same
 // ClientHello.
-func dialTLS(cfg *tls.Config) func(context.Context, string, string) (net.Conn, error) {
+func dialTLS(cfg *tls.Config, dial func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		raw, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+		raw, err := dial(ctx, network, addr)
 		if err != nil {
 			return nil, err
 		}

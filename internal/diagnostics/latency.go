@@ -26,9 +26,10 @@ const (
 	// socket are recorded.
 	transportSampleEvery = 512
 	// slowWrite is how long a write takes to be recorded whatever its turn.
-	// A read waits for the peer, so a long one says nothing on its own: the
-	// longest read between two samples goes into the socket sample instead.
 	slowWrite = 25 * time.Millisecond
+	// When requested, retain individual waits for new data as well as
+	// the maximum in each socket sample. Idle reads are not incidents.
+	longRead = 100 * time.Millisecond
 	// maxWrappers bounds the walk down the wrappers of a connection, as in
 	// tcptune.Socket.
 	maxWrappers = 10
@@ -44,6 +45,7 @@ type recorder struct {
 	runID, bootID string
 	budget        int64                 // diskBudget, less in a test
 	flight        *trace.FlightRecorder // nil without S5_DIAGNOSTICS_TRACE=1
+	readWaits     bool                  // immutable after publication
 	cancel        context.CancelFunc
 	done          chan struct{} // closed when the worker is gone
 	// stopped is set when the recorder stops; the wrappers it left on
@@ -61,9 +63,8 @@ type recorder struct {
 	taken     int
 	flows     uint32 // the last flow ID given
 	selection selection
-	// claims are the sockets whose native path was lost since the last tick
-	// (Flow.NativeLost), each an incident to start.
-	claims []*socket
+	// Incidents reported by sockets since the last tick.
+	claims []claim
 
 	// The worker's.
 	sampler    sampler

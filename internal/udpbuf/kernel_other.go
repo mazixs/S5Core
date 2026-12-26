@@ -4,13 +4,15 @@ package udpbuf
 
 import "net"
 
+const serverWant = Want
+
 // Outside Linux the size is given whole or refused, so there is nothing to
 // read back.
-func grow(c *net.UDPConn) (Got, error) {
-	if err := c.SetReadBuffer(Want); err != nil {
+func grow(c *net.UDPConn, want int) (Got, error) {
+	if err := c.SetReadBuffer(want); err != nil {
 		return Got{}, err
 	}
-	return Got{Bytes: Want, Full: true}, nil
+	return Got{Bytes: want, Full: true}, nil
 }
 
 func limit() int { return 0 }

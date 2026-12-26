@@ -2,7 +2,9 @@ package socks5
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"sync"
@@ -69,6 +71,129 @@ func startTunnelWriterAs(t *testing.T, w *gatedWriter, run func(*TunnelWriter) e
 	return tw
 }
 
+// Fill a stalled stream, let that wave expire, then attempt a fresh burst
+// before the first Write returns. Control and fresh datagrams stay ordered.
+func TestStalledTunnelReclaimsOnlyExpiredFrames(t *testing.T) {
+	for _, burst := range []int{450, 2048} {
+		t.Run(fmt.Sprint(burst), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := &gatedWriter{gate: make(chan struct{}, burst+2)}
+				tw := startTunnelWriterAs(t, w, func(tw *TunnelWriter) error {
+					tw.RecoverAfterStall()
+					return tw.run(true)
+				})
+				tw.Submit([]byte("held"), nil, 4)
+				synctest.Wait()
+				var frame [928]byte
+				for range tunnelQueueFrames {
+					tw.Submit(nil, frame[:], len(frame))
+					time.Sleep(10 * time.Microsecond)
+				}
+				if st := tw.QueueState(); st.Bytes != tunnelQueueBytes || st.Frames != tunnelQueueFrames {
+					t.Fatalf("initial wave: %+v", st)
+				}
+				other := &gatedWriter{gate: make(chan struct{}, 16)}
+				peer := startTunnelWriter(t, other)
+				for range 16 {
+					other.gate <- struct{}{}
+					peer.Submit([]byte("other"), nil, 5)
+					time.Sleep(16 * time.Millisecond)
+				}
+				if len(other.frames()) != 16 {
+					t.Fatal("a blocked stream held up a different association")
+				}
+				keep := min(tunnelQueueFrames, burst)
+				for i := range burst {
+					binary.BigEndian.PutUint32(frame[:], uint32(i))
+					if tw.Submit(nil, frame[:], len(frame)) != (i < keep) {
+						t.Fatalf("unexpected admission for frame %d", i)
+					}
+					time.Sleep(10 * time.Microsecond)
+				}
+				if st := tw.QueueState(); st.DroppedAge != uint64(keep) || st.DroppedFull != uint64(burst-keep) ||
+					st.Frames != tunnelQueueFrames || st.Bytes != tunnelQueueBytes || !st.Writing {
+					t.Fatalf("before releasing the writer: %+v", st)
+				}
+				tw.Control()
+				for range burst + 2 {
+					w.gate <- struct{}{}
+				}
+				synctest.Wait()
+				got := w.frames()
+				if len(got) != keep+2 || string(got[0]) != "held" || string(got[1]) != "control" {
+					t.Fatalf("wanted held, control, %d fresh frames; got %d frames", keep, len(got))
+				}
+				for i, b := range got[2:] {
+					if len(b) != len(frame) || binary.BigEndian.Uint32(b) != uint32(i) {
+						t.Fatalf("frame %d corrupted or out of order", i)
+					}
+				}
+				if st := tw.QueueState(); st.DroppedAge != tunnelQueueFrames || st.DroppedFull != uint64(burst-keep) ||
+					st.Frames != 0 || st.Bytes != 0 || st.WaitMax != time.Duration(burst)*10*time.Microsecond {
+					t.Fatalf("after recovery: %+v", st)
+				}
+			})
+		})
+	}
+}
+
+func TestAdmissionExpiryPreservesRecoveryAge(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := &gatedWriter{gate: make(chan struct{}, 2)}
+		tw := startTunnelWriterAs(t, w, func(tw *TunnelWriter) error {
+			tw.RecoverAfterStall()
+			return tw.Run()
+		})
+		tw.Submit([]byte("held"), nil, 4)
+		synctest.Wait()
+		tw.Submit([]byte("expired"), nil, 7)
+		time.Sleep(150 * time.Millisecond)
+		for range tunnelQueueFrames - 1 {
+			tw.Submit([]byte("old"), nil, 3)
+		}
+		time.Sleep(100 * time.Millisecond)
+		if tw.Submit(nil, []byte("at deadline"), 11) {
+			t.Fatal("evicted a frame before its age exceeded the limit")
+		}
+		time.Sleep(20 * time.Millisecond)
+		if !tw.Submit([]byte("new"), nil, 3) {
+			t.Fatal("failed to reclaim an expired frame")
+		}
+		w.gate <- struct{}{}
+		w.gate <- struct{}{}
+		synctest.Wait()
+		got := w.frames()
+		queue, age := tw.DropCounts()
+		if queue != 1 || age != tunnelQueueFrames || len(got) != 2 || string(got[1]) != "new" {
+			t.Fatalf("queue=%d age=%d, wrote %q", queue, age, got)
+		}
+	})
+}
+
+func TestLargeFrameReclaimsOnlyTheBytesItNeeds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tw := NewTunnelWriter(io.Discard, nil, nil)
+		for range tunnelQueueFrames {
+			tw.Submit(nil, []byte("queued"), 6)
+		}
+		time.Sleep(tunnelFrameAge + time.Millisecond)
+		if !tw.Submit(nil, make([]byte, 60000), 60000) {
+			t.Fatal("expired small frames prevented a large frame from fitting")
+		}
+		const large = 2 + 65535
+		const evicted = (large + tunnelSmallFrame - 1) / tunnelSmallFrame
+		st := tw.QueueState()
+		if st.Frames != tunnelQueueFrames-evicted+1 || st.Bytes != tunnelQueueBytes-evicted*tunnelSmallFrame+large ||
+			st.DroppedFull != 0 || st.DroppedAge != evicted {
+			t.Fatalf("wrong byte accounting: %+v", st)
+		}
+		tw.Stop()
+		if err := tw.Run(); err != nil || tw.QueueState().Bytes != 0 {
+			t.Fatalf("queue after shutdown: %+v, %v", tw.QueueState(), err)
+		}
+	})
+}
+
 // A frame past the queue is dropped and counted, and Submit does not wait for
 // the stream.
 func TestATunnelWriterDropsWhatItsQueueCannotHold(t *testing.T) {
@@ -85,8 +210,8 @@ func TestATunnelWriterDropsWhatItsQueueCannotHold(t *testing.T) {
 		if tw.Submit([]byte("past"), nil, 4) {
 			t.Fatal("a frame past the queue was taken")
 		}
-		if got := tw.Dropped(); got != 1 {
-			t.Fatalf("dropped %d, want 1", got)
+		if queue, age := tw.DropCounts(); queue != 1 || age != 0 || tw.Dropped() != 1 {
+			t.Fatalf("queue=%d age=%d total=%d, want 1/0/1", queue, age, tw.Dropped())
 		}
 	})
 }
@@ -131,8 +256,11 @@ func TestATunnelWriterDropsAFrameThatWaitedTooLong(t *testing.T) {
 		if len(got) != 2 || string(got[0]) != "first" || string(got[1]) != "fresh" {
 			t.Fatalf("written %q, want first and fresh", got)
 		}
-		if tw.Dropped() != 1 {
-			t.Fatalf("dropped %d, want the stale frame", tw.Dropped())
+		queue, age := tw.DropCounts()
+		var end ConnEnd
+		end.pathEnded(0, queue, age)
+		if end.TunnelDrops != 1 || end.TunnelQueueDrops != 0 || end.TunnelAgeDrops != 1 {
+			t.Fatalf("queue=%d age=%d total=%d, want 0/1/1", end.TunnelQueueDrops, end.TunnelAgeDrops, end.TunnelDrops)
 		}
 	})
 }
@@ -369,4 +497,81 @@ func TestAnErrorOfWrittenStopsTheTunnelWriter(t *testing.T) {
 	if buf.String() != "ababc" {
 		t.Fatalf("written %q", buf.String())
 	}
+	if tw.Submit([]byte("late"), nil, 4) {
+		t.Fatal("accepted a frame after the writer failed")
+	}
+}
+
+func TestStoppedTunnelWriterDiscardsPendingWork(t *testing.T) {
+	var buf bytes.Buffer
+	tw := NewTunnelWriter(&buf, func() []byte { return []byte("control") }, nil)
+	tw.Submit([]byte("data"), nil, 4)
+	tw.Control()
+	tw.Stop()
+	if err := tw.Run(); err != nil {
+		t.Fatal(err)
+	}
+	if buf.Len() != 0 || tw.Submit([]byte("late"), nil, 4) || tw.QueueState().Bytes != 0 {
+		t.Fatalf("writer after Stop wrote %q, queue %+v", buf.String(), tw.QueueState())
+	}
+}
+
+type shortFrameWriter struct{}
+
+func (shortFrameWriter) Write(p []byte) (int, error) { return len(p) - 1, nil }
+
+func TestTunnelWriterRejectsInvalidFrames(t *testing.T) {
+	tw := NewTunnelWriter(shortFrameWriter{}, nil, nil)
+	if tw.Submit([]byte{0, 0}, make([]byte, 65536), 65536) || tw.QueueState().Bytes != 0 {
+		t.Fatal("reserved a frame beyond the length prefix limit")
+	}
+	tw.Submit([]byte("frame"), nil, 5)
+	if err := tw.Run(); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("partial frame written without stopping the stream: %v", err)
+	}
+}
+
+func TestTunnelWriterAgeLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var buf bytes.Buffer
+		tw := NewTunnelWriter(&buf, nil, nil)
+		tw.RecoverAfterStall()
+		tw.Submit([]byte("stale"), nil, 5)
+		time.Sleep(tunnelFrameAge + time.Millisecond)
+		done := make(chan error, 1)
+		go func() { done <- tw.Run() }()
+		synctest.Wait()
+		tw.Stop()
+		if err := <-done; err != nil || tw.Dropped() != 1 || buf.Len() != 0 {
+			t.Fatalf("stale frame written %q, drops %d, err %v", buf.String(), tw.Dropped(), err)
+		}
+	})
+}
+
+func TestReplyQueueCatchesUpOnlyAfterExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var buf bytes.Buffer
+		tw := NewTunnelWriter(&buf, nil, func(payload int) error {
+			// A second 120 ms wait after recovery must be allowed.
+			if payload == 6 {
+				time.Sleep(120 * time.Millisecond)
+			}
+			return nil
+		})
+		tw.RecoverAfterStall()
+		tw.Submit([]byte("expired"), nil, 7)
+		time.Sleep(150 * time.Millisecond)
+		tw.Submit([]byte("stale"), nil, 5)
+		time.Sleep(120 * time.Millisecond)
+		tw.Submit([]byte("recent"), nil, 6)
+		tw.Submit([]byte("burst"), nil, 5)
+		done := make(chan error, 1)
+		go func() { done <- tw.Run() }()
+		time.Sleep(130 * time.Millisecond)
+		synctest.Wait()
+		tw.Stop()
+		if err := <-done; err != nil || tw.Dropped() != 2 || buf.String() != "recentburst" {
+			t.Fatalf("drops=%d output=%q err=%v", tw.Dropped(), buf.String(), err)
+		}
+	})
 }

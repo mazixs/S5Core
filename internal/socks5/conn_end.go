@@ -3,6 +3,7 @@ package socks5
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -119,6 +120,8 @@ type DialOutcome struct {
 // the destination is the address dialled, and whoever records it decides
 // how much of it to keep.
 type ConnEnd struct {
+	// LogID ties live observations to the final record even on plain SOCKS.
+	LogID string
 	// Spoke is false for a peer that never sent the SOCKS5 version byte: a
 	// probe, not a session.
 	Spoke bool
@@ -130,6 +133,8 @@ type ConnEnd struct {
 	Result   string
 	Stage    string
 	ClosedBy string
+	// Reset describes the first half to end on a failed CONNECT relay.
+	Reset *RelayReset
 
 	// Dst is the address dialled, or for an association its first target.
 	// DstName says the client asked for a name rather than an address.
@@ -160,6 +165,10 @@ type ConnEnd struct {
 	NativeUp, NativeDown   int64
 	PathMoves              int64
 	TunnelDrops            int64
+	TunnelQueueDrops       int64
+	TunnelAgeDrops         int64
+	NativeQueueDrops       int64 // Received data discarded before the relay.
+	NativeIncompletePairs  int64 // Started but never joined on this receiver.
 	NativeLost, NativeLate int64
 	// UDPRelay describes relay stages, not reception at the remote application.
 	UDPRelay UDPRelaySnapshot
@@ -192,20 +201,26 @@ func (e *ConnEnd) nativeDatagram(down bool) {
 
 // pathEnded records what the stream and the answers' path did over the
 // association.
-func (e *ConnEnd) pathEnded(moves int64, drops uint64) {
+func (e *ConnEnd) pathEnded(moves int64, queue, age uint64) {
 	if e == nil {
 		return
 	}
 	e.PathMoves = moves
-	e.TunnelDrops = int64(drops)
+	e.TunnelQueueDrops, e.TunnelAgeDrops = int64(queue), int64(age)
+	e.TunnelDrops = e.TunnelQueueDrops + e.TunnelAgeDrops
 }
 
-// nativeLoss records the final Loss of the association's native path.
-func (e *ConnEnd) nativeLoss(lost, late uint64) {
+// nativeEnded keeps local input queue overflow separate from path loss.
+func (e *ConnEnd) nativeEnded(a NativeAssociation) {
 	if e == nil {
 		return
 	}
+	lost, late := a.Loss()
 	e.NativeLost, e.NativeLate = int64(lost), int64(late)
+	e.NativeQueueDrops = int64(nativeQueueDrops(a))
+	if p, ok := a.(interface{ IncompletePairs() uint64 }); ok {
+		e.NativeIncompletePairs = int64(p.IncompletePairs())
+	}
 }
 
 // assocTotals is filled by the meters of an association as they flush, so a
@@ -432,6 +447,64 @@ func relayClosedBy(r relay.Result, grace, canceled bool) string {
 		return ClosedByServerTimeout
 	}
 	return ClosedByReset
+}
+
+// RelayReset describes the observed copy failure. Direction alone cannot
+// distinguish a read from the source from a write to the destination.
+type RelayReset struct {
+	Direction string
+	Op        string
+	Kind      string
+}
+
+// TruncatedRead marks an incomplete stream reported by a framed transport.
+// Preserve the original error for callers with other protocol semantics.
+type TruncatedRead struct{ Err error }
+
+func (e *TruncatedRead) Error() string { return e.Err.Error() }
+func (e *TruncatedRead) Unwrap() error { return e.Err }
+
+// interruptedRead requires evidence from the source socket. A failed
+// destination write, deadline or untyped copy error is not such evidence.
+func interruptedRead(err error) bool {
+	if _, ok := errors.AsType[*TruncatedRead](err); ok {
+		return true
+	}
+	op, ok := errors.AsType[*net.OpError](err)
+	return ok && op.Op == "read" && sockerr.Is(err, syscall.ECONNRESET) && !sockerr.Is(err, syscall.EPIPE)
+}
+
+func describeReset(r relay.Result) *RelayReset {
+	d := &RelayReset{Direction: "target_to_client"}
+	if r.ToDestination {
+		d.Direction = "client_to_target"
+	}
+	if _, ok := errors.AsType[*TruncatedRead](r.Err); ok {
+		d.Op, d.Kind = "read", "unexpected_eof"
+		return d
+	}
+	// A custom dialer can supply arbitrary text in net.OpError.Op.
+	var op *net.OpError
+	if errors.As(r.Err, &op) && (op.Op == "read" || op.Op == "write") {
+		d.Op = op.Op
+	}
+	switch {
+	case errors.Is(r.Err, io.ErrUnexpectedEOF):
+		d.Kind = "unexpected_eof"
+	case errors.Is(r.Err, io.ErrShortWrite):
+		d.Kind = "short_write"
+	case errors.Is(r.Err, net.ErrClosed), errors.Is(r.Err, io.ErrClosedPipe):
+		d.Kind = "closed"
+	case sockerr.Is(r.Err, syscall.ECONNRESET):
+		d.Kind = "reset"
+		// Winsock's WSAECONNABORTED matches both classes.
+		if sockerr.Is(r.Err, syscall.EPIPE) {
+			d.Kind = "closed"
+		}
+	case sockerr.Is(r.Err, syscall.EPIPE):
+		d.Kind = "broken_pipe"
+	}
+	return d
 }
 
 // dialRecorder watches the sockets of one dial through the dial function it

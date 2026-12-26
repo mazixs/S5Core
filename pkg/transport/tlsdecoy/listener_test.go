@@ -48,6 +48,20 @@ func TestAcceptReturnsUnexpectedServingError(t *testing.T) {
 	}
 }
 
+func TestListenerRequiresTLSOutsideLoopback(t *testing.T) {
+	for _, tc := range []struct{ addr, cert, key string }{
+		{"127.0.0.1:0", "cert", ""}, {"[::1]:0", "", "key"},
+		{"0.0.0.0:0", "", ""}, {"localhost:0", "", ""},
+	} {
+		if err := ValidateEndpoint(tc.addr, tc.cert, tc.key); err == nil {
+			t.Fatalf("accepted unsafe or partial endpoint %+v", tc)
+		}
+	}
+	if err := ValidateEndpoint("[::1]:0", "", ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestListener_DecoyAndWS(t *testing.T) {
 	tmpDir := t.TempDir()
 	certFile, keyFile, err := testcert.Generate(tmpDir)
@@ -68,6 +82,32 @@ func TestListener_DecoyAndWS(t *testing.T) {
 	defer l.Close()
 
 	addr := l.Addr().String()
+
+	for _, tc := range []struct {
+		offer []string
+		want  string
+		fail  bool
+	}{
+		{[]string{"h2", "http/1.1"}, "http/1.1", false},
+		{nil, "", false},
+		{[]string{"h2"}, "", true},
+	} {
+		c, err := tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", addr, &tls.Config{
+			InsecureSkipVerify: true, // self-signed loopback fixture
+			NextProtos:         tc.offer,
+		})
+		if err != nil {
+			if tc.fail {
+				continue
+			}
+			t.Fatal(err)
+		}
+		got := c.ConnectionState().NegotiatedProtocol
+		c.Close()
+		if tc.fail || got != tc.want {
+			t.Fatalf("offer %v negotiated %q", tc.offer, got)
+		}
+	}
 
 	// Test decoy endpoint (skip TLS verification for self-signed cert)
 	tr := &http.Transport{

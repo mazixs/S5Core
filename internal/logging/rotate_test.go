@@ -15,6 +15,26 @@ import (
 	"github.com/mazixs/S5Core/internal/privatefs/privatefstest"
 )
 
+func TestFailedCloseIsReportedAndTheFileReopens(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "run.log")
+	f, err := OpenRotating(FileOptions{Path: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	for _, action := range []func() error{f.Rotate, f.Reopen} {
+		if err := f.f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := action(); err == nil {
+			t.Fatal("close error was lost")
+		}
+		if _, err := f.Write([]byte("live\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestArchiveFailureKeepsAcceptingLogRecords(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "live.log")

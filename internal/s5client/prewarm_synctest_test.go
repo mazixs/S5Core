@@ -183,6 +183,125 @@ func TestAPollOnceAMinuteOpensNoSpare(t *testing.T) {
 	})
 }
 
+func TestSparseWSSPollsSkipSpareUntilTrafficResumes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server := newCountingServer(t)
+		var p prewarmPool
+		cfg := prewarmParams(true)
+		cfg.WSUrl = "wss://198.51.100.3/ws"
+		startPool(t, &p, cfg)
+		for range 4 {
+			tunnel(t, &p, cfg)
+			time.Sleep(prewarmAgeMax + time.Second)
+		}
+		tunnel(t, &p, cfg)
+		synctest.Wait()
+		if got := server.count(); got != 5 {
+			t.Fatalf("sparse WSS polls cost %d dials, want 5", got)
+		}
+		tunnel(t, &p, cfg)
+		spareOf(t, &p)
+		if _, spare := tunnel(t, &p, cfg); !spare {
+			t.Fatal("resumed traffic missed a ready WSS spare")
+		}
+		spareOf(t, &p) // let the replacement dial finish before pool cleanup
+	})
+}
+
+func TestHealthPollsDoNotOrderSpares(t *testing.T) {
+	for _, transport := range []transportKind{transportWS, transportObfs} {
+		t.Run(string(transport), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				server := newCountingServer(t)
+				var p prewarmPool
+				cfg := prewarmParams(true)
+				cfg.transport = transport
+				startPool(t, &p, cfg)
+				tunnel(t, &p, cfg)
+				// A ten-second ticker can be early or late relative to the previous dial.
+				for _, gap := range []time.Duration{9800 * time.Millisecond, 10200 * time.Millisecond, 9999 * time.Millisecond, 10001 * time.Millisecond} {
+					time.Sleep(gap - prewarmRTT)
+					if _, used := tunnel(t, &p, cfg); used {
+						t.Fatal("poll consumed a speculative connection")
+					}
+				}
+				time.Sleep(prewarmAgeMax)
+				synctest.Wait()
+				if got := server.count(); got != 5 {
+					t.Fatalf("five checks cost %d connections", got)
+				}
+				tunnel(t, &p, cfg)
+				tunnel(t, &p, cfg)
+				spareOf(t, &p)
+				if _, used := tunnel(t, &p, cfg); !used {
+					t.Fatal("ordinary burst missed the spare")
+				}
+				spareOf(t, &p) // let the replacement dial finish before leaving the clock
+			})
+		})
+	}
+}
+
+func TestRepeatedUDPHandoffUsesOneSpareOnlyWithLiveTraffic(t *testing.T) {
+	for _, scenario := range []string{"active", "quiet", "irregular", "different node", "closed", "disabled", "unused"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				server := newCountingServer(t)
+				var p prewarmPool
+				cfg := prewarmParams(scenario != "disabled")
+				cfg.WSUrl = "wss://198.51.100.3/ws"
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				cfg.sessionCtx = ctx
+				startPool(t, &p, cfg)
+				var stats assocStats
+				for i := range 3 {
+					if i == 1 && scenario == "different node" {
+						cfg.WSUrl = "wss://198.51.100.4/ws"
+					}
+					if _, spare := tunnel(t, &p, cfg); spare {
+						t.Fatal("predicted a handoff without two matching intervals")
+					}
+					p.observeUDP(cfg, &stats)
+					if i < 2 {
+						time.Sleep(time.Minute - prewarmRTT)
+						if i == 0 && scenario == "irregular" {
+							time.Sleep(7 * time.Second)
+						}
+					}
+				}
+				time.Sleep(57 * time.Second)
+				stats.sent.Add(40)
+				if scenario != "quiet" {
+					stats.received.Add(40)
+				}
+				if scenario == "closed" {
+					cancel()
+				}
+				time.Sleep(3 * time.Second)
+				synctest.Wait()
+				if scenario == "active" {
+					if _, spare := tunnel(t, &p, cfg); !spare {
+						t.Fatal("missed regular handoff")
+					}
+				} else if scenario != "unused" && server.count() != 3 {
+					t.Fatalf("unnecessary dials: %d", server.count())
+				}
+				time.Sleep(3 * time.Minute)
+				synctest.Wait()
+				noSpare(t, &p)
+				want := 3
+				if scenario == "active" || scenario == "unused" {
+					want++
+				}
+				if got := server.count(); got != want {
+					t.Fatalf("dials=%d, want %d", got, want)
+				}
+			})
+		})
+	}
+}
+
 func TestASpareSavesTheDial(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		server := newCountingServer(t)
@@ -191,7 +310,7 @@ func TestASpareSavesTheDial(t *testing.T) {
 		startPool(t, &p, cfg)
 
 		tunnel(t, &p, cfg)
-		tunnel(t, &p, cfg) // the second within 30 s orders a spare
+		tunnel(t, &p, cfg) // the second in a burst orders a spare
 		spare := spareOf(t, &p)
 		if server.count() != 3 {
 			t.Fatalf("%d dials, want two tunnels and one spare", server.count())
@@ -507,7 +626,7 @@ func TestASpareThatCrossedASleepIsNotTaken(t *testing.T) {
 		sleep   time.Duration
 		ordered int // spares ordered by the tunnel after the sleep
 	}{
-		{"past the age of a spare", prewarmAgeMax + time.Second, 1},
+		{"past the age of a short-lived spare", prewarmAgeMin + time.Second, 1},
 		{"past the activity window", prewarmActivity + time.Second, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -521,6 +640,11 @@ func TestASpareThatCrossedASleepIsNotTaken(t *testing.T) {
 				tunnel(t, &p, cfg)
 				tunnel(t, &p, cfg)
 				spare := spareOf(t, &p)
+				// Use the shortest possible lifetime. Only wall time
+				// advances, so the expiry timer cannot fire here.
+				p.mu.Lock()
+				spare.maxAge = prewarmAgeMin
+				p.mu.Unlock()
 				slept.Store(int64(tc.sleep))
 
 				before := server.count()

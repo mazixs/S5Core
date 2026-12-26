@@ -106,6 +106,22 @@ class Files(unittest.TestCase):
 
 
 class Basics(unittest.TestCase):
+    def test_reset_report_limits_fields_to_observed_connect_failures(self):
+        j = analyze([
+            conn_end(at(), "c1", end="reset", relay_direction="target_to_client", relay_op="read", relay_error="reset"),
+            conn_end(at(), "c2", end="reset"),
+            conn_end(at(), "c3", end="reset", relay_op="sensitive", relay_error="private-string"),
+            assoc_end(at(), "udp", end="reset", relay_direction="client_to_target"),
+            conn_end(at(), "c4", end="client", relay_direction="client_to_target"),
+        ])
+        self.assertEqual(j.relay_resets, {("target_to_client", "read", "reset"): 1, ("-", "-", "-"): 2})
+        out = []
+        jr.section_clusters(j, out)
+        body = "\n".join(out)
+        self.assertIn("target_to_client", body)
+        self.assertNotIn("sensitive", body)
+        self.assertNotIn("private-string", body)
+
     def test_times_are_read_in_every_form_slog_and_the_journal_write(self):
         want = datetime(2026, 10, 1, 12, 34, 56, 789000, tzinfo=timezone.utc)
         for s in ("2026-10-01T12:34:56.789Z", "2026-10-01T12:34:56.789000000Z", "2026-10-01T15:34:56.789+03:00",
@@ -128,10 +144,23 @@ class Basics(unittest.TestCase):
             src = f.read()
         block = src[src.index("var journalFields"):]
         block = block[:block.index("\n}\n")]
-        self.assertEqual(set(re.findall(r'"(\w+)": true', block)), set(jr.KNOWN_FIELDS))
+        self.assertEqual(set(re.findall(r'"(\w+)":\s*true', block)), set(jr.KNOWN_FIELDS))
 
 
 class Reading(Files):
+    def test_quality_before_close_keeps_legs_and_never_sums_live_loss(self):
+        fields = dict(conn="ab0123456789", leg="native_udp", native_lost=5)
+        server = line("link_quality", at(), account="alice", reason="native_loss", **fields)
+        client = line("link_quality", at(), reason="rtt_spike", rtt_max_ms=1200, jitter_max_ms=1150,
+                      dest="private.example", account="client-secret", **fields)
+        rc, out = self.run_main(self.write("journal", [server]), "--client-log", self.write("client", [client]))
+        self.assertEqual(0, rc)
+        self.assertIn("1200 | 1150", out)
+        self.assertIn("alice | ab0123456789", out)
+        self.assertNotIn("private.example", out)
+        self.assertNotIn("client-secret", out)
+        self.assertEqual(0, analyze([server]).native["lost"])
+
     def test_an_empty_input_gives_a_report_and_no_error(self):
         empty = self.write("empty.jsonl", [])
         blank = self.write("blank.jsonl", ["", "   ", ""])
@@ -736,6 +765,68 @@ class Udp(Files):
         self.assertIn("`native_lost` всего 3 (ассоциаций, где путь native потерял датаграммы клиента: 1); "
                       "`native_late` всего 0 (ассоциаций, где они пришли не по порядку: 0). Без этих полей 1 из 2: "
                       "сервер, который их записал, потери еще не считал.", out)
+
+    def test_tunnel_drops_are_split_only_for_consistent_closing_rows(self):
+        lines = [
+            assoc_end(at(1), "old", tunnel_drops=3023),
+            assoc_end(at(2), "new", tunnel_drops=5, tunnel_queue_drops=2, tunnel_age_drops=3),
+            assoc_end(at(3), "partial", tunnel_drops=4, tunnel_age_drops=1),
+            assoc_end(at(4), "mismatch", tunnel_drops=2, tunnel_queue_drops=4, tunnel_age_drops=5),
+            assoc_end(at(5), "invalid", tunnel_drops=1, tunnel_queue_drops="1", tunnel_age_drops=0),
+        ]
+        client = [
+            line("UDP Tunnel running", at(), tunnel_drops=999),
+            line("UDP Tunnel closed", at(1), tunnel_drops=6),
+            line("UDP Tunnel closed", at(2), tunnel_drops=5, tunnel_queue_drops=4, tunnel_age_drops=1,
+                 dest="private.test", account="client-secret"),
+        ]
+        j = analyze(lines)
+        self.assertEqual(dict(j.bad), {"tunnel_queue_drops": 1})
+        self.assertFalse(j.unknown)
+        _, out = self.run_main(self.write("journal", lines), "--client-log", self.write("client", client))
+        server = section_of(out, "### Путь native", "## 7.")
+        self.assertIn("`tunnel_drops` всего 3035", server)
+        self.assertIn("(`tunnel_queue_drops`) сброшено 2", server)
+        self.assertIn("(`tunnel_age_drops`) - 3, без разбивки - 3030", server)
+        self.assertIn("| 5 | tunnel_drops | 2/3 |", server)
+        self.assertIn("| 3023 | tunnel_drops | - |", server)
+        local = section_of(out, "## 7.", "## 8.")
+        self.assertIn("`tunnel_drops` всего 11", local)
+        self.assertIn("(`tunnel_queue_drops`) сброшено 4", local)
+        self.assertIn("(`tunnel_age_drops`) - 1, без разбивки - 6", local)
+        self.assertNotIn("private.test", out)
+        self.assertNotIn("client-secret", out)
+
+    def test_native_ingress_queue_is_separate_from_tunnel_drops_and_loss(self):
+        lines = [assoc_end(at(1), "old", tunnel_drops=3),
+                 assoc_end(at(2), "new", native_queue_drops=7),
+                 assoc_end(at(3), "ok", native_queue_drops=0),
+                 assoc_end(at(4), "invalid", native_queue_drops=True),
+                 assoc_end(at(5), "tcp", cmd="tunnel", native_queue_drops=20)]
+        j = analyze(lines)
+        self.assertEqual(dict(j.bad), {"native_queue_drops": 1})
+        self.assertFalse(j.unknown)
+        self.assertEqual([j.native[k] for k in ("native_queue_drops", "native_queue_counted", "drops", "lost")],
+                         [7, 2, 3, 0])
+        self.assertEqual(j.flagged.count, 1)
+        _, out = self.run_main(self.write("journal", lines))
+        section = section_of(out, "### Путь native", "## 7.")
+        self.assertIn("Причины сбросов в этих записях не указаны", section)
+        self.assertIn("Счетчик есть у 2 из 4 ассоциаций", section)
+        self.assertIn("| alice | new | 7 |", section)
+
+    def test_incomplete_pairs_are_per_receiver_and_old_logs_have_no_count(self):
+        lines = [assoc_end(at(1), "old"), assoc_end(at(2), "new", native_incomplete_pairs=2),
+                 assoc_end(at(3), "invalid", native_incomplete_pairs="2")]
+        client = [line("UDP Tunnel closed", at(1), tunnel_drops=0, native_incomplete_pairs=4),
+                  line("UDP Tunnel closed", at(2), tunnel_drops=0, native_incomplete_pairs=0)]
+        j = analyze(lines)
+        self.assertEqual(dict(j.bad), {"native_incomplete_pairs": 1})
+        self.assertFalse(j.unknown)
+        self.assertEqual([j.native[k] for k in ("pair_reports", "incomplete", "drops", "lost")], [1, 2, 0, 0])
+        _, out = self.run_main(self.write("journal", lines), "--client-log", self.write("client", client))
+        self.assertIn("На сервере осталось несобранных пар (`native_incomplete_pairs`) - 2. Записей со счетчиком - 1", out)
+        self.assertIn("На клиенте осталось несобранных пар (`native_incomplete_pairs`) - 4. Записей со счетчиком - 2", out)
 
     def test_no_associations_and_no_native_are_said_plainly(self):
         _, out = self.run_main(self.write("s.jsonl", [conn_end(at(1), "c1")]))

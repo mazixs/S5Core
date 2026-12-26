@@ -161,6 +161,19 @@ type earlyTunnel struct {
 	state    *clientState
 	answered atomic.Bool
 	forget   sync.Once
+	report   sync.Once
+}
+
+func (t *earlyTunnel) Close() error {
+	// Close first so that a blocked writer can release the snapshot lock.
+	err := t.EarlyConn.Close()
+	t.report.Do(func() {
+		counts := t.EarlyStats()
+		slog.Debug("WebSocket early data summary", "frames", counts.Frames,
+			"payload_bytes", counts.PayloadBytes, "frame_bytes", counts.FrameBytes,
+			"upgraded", t.Upgraded(), "answered", t.answered.Load())
+	})
+	return err
 }
 
 func (t *earlyTunnel) Read(b []byte) (int, error) {

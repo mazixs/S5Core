@@ -3,12 +3,151 @@ package s5client
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 )
+
+func TestIngressConnectBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		old := dialOutbound
+		t.Cleanup(func() { dialOutbound = old })
+		var budget time.Duration
+		dialOutbound = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			deadline, _ := ctx.Deadline()
+			budget = time.Until(deadline)
+			return nil, context.DeadlineExceeded
+		}
+		for _, tc := range []struct {
+			cfg            clientParams
+			outer, tcp, ws time.Duration
+		}{
+			{clientParams{}, 10000, 10000, 0},
+			{clientParams{IngressRotation: true, IngressIPs: "192.0.2.2"}, 10000, 10000, 0},
+			{clientParams{IngressFallbacks: "192.0.2.2"}, 10000, 1250, 1250},
+			{clientParams{IngressFallbacks: "192.0.2.2"}, 1000, 1000, 1250},
+			{clientParams{ingressProbe: true}, 1500, 500, 500},
+		} {
+			ctx, cancel := context.WithTimeout(t.Context(), tc.outer*time.Millisecond)
+			_, err := dialTCP(ctx, tc.cfg)
+			cancel()
+			ws := tc.cfg.wsOptions().ConnectTimeout
+			if err == nil || budget != tc.tcp*time.Millisecond || ws != tc.ws*time.Millisecond {
+				t.Fatalf("TCP budget %v, WS connect limit %v, err %v", budget, ws, err)
+			}
+		}
+	})
+}
+
+func TestIngressSilentPrimaryLeavesTimeForSecondBackup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := newIngressPool(t.Context(), []ingressEndpoint{{}, {}, {}})
+		cfg := clientParams{ingress: pool, DialTimeout: 10 * time.Second, HandshakeTimeout: 15 * time.Second}
+		pool.probe = func(_ context.Context, c clientParams) error {
+			if c.ingressIndex == 2 {
+				time.Sleep(600 * time.Millisecond)
+				return nil
+			}
+			time.Sleep(ingressProbeTimeout)
+			return &tunnelError{phase: phaseDial, err: context.DeadlineExceeded}
+		}
+		save := dialServer
+		t.Cleanup(func() { dialServer = save })
+		stop := errors.New("reached live backup")
+		dialServer = func(c clientParams) (net.Conn, error) {
+			if c.ingressIndex == 2 {
+				return nil, stop
+			}
+			time.Sleep(c.DialTimeout)
+			return nil, context.DeadlineExceeded
+		}
+		start := time.Now()
+		_, used, err := dialAttempt(cfg.attempt(), connectRequest())
+		elapsed := time.Since(start)
+		if !errors.Is(err, stop) || used.ingressIndex != 2 || elapsed >= cfg.HandshakeTimeout {
+			pool.refresh(cfg) // let any outstanding shared check finish
+			t.Fatalf("ingress %d after %v: %v", used.ingressIndex, elapsed, err)
+		}
+	})
+}
+
+func TestOrderedIngressBoundsSilentSpare(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		negotiate, optimistic bool
+		timeout, want         time.Duration
+	}{
+		{"unsent", true, false, 15 * time.Second, ingressConnectTimeout},
+		{"pipelined", false, false, 15 * time.Second, ingressConnectTimeout},
+		{"optimistic", false, true, 15 * time.Second, ingressConnectTimeout},
+		{"shorter limit", false, true, 500 * time.Millisecond, 500 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				server := newCountingServer(t)
+				cfg := prewarmParams(true)
+				cfg.ingress = newIngressPool(t.Context(), []ingressEndpoint{{}, {}})
+				cfg.HandshakeTimeout = tc.timeout
+				cfg.deferGreeting = tc.optimistic
+				if tc.negotiate {
+					cfg.ProxyUser = "alice"
+				}
+				spareFrom(t, server, cfg, drain)
+				before, start := server.count(), time.Now()
+				conn, err := dialObfsTunnel(cfg, connectRequest())
+				if err == nil {
+					defer conn.Close()
+					_, err = awaitConnectReply(conn, cfg)
+				}
+				te, ok := errors.AsType[*tunnelError](err)
+				if !ok || !isTimeout(err) || te.phase != phaseGreeting || te.beforeRequest != tc.negotiate || mayRetry(err) {
+					t.Fatalf("greeting failure %+v, unsent request %t", te, tc.negotiate)
+				}
+				if got := time.Since(start); got != tc.want || server.count() != before+1 {
+					t.Fatalf("silent spare took %v, want %v with only a replacement spare, dials %d", got, tc.want, server.count()-before)
+				}
+			})
+		})
+	}
+}
+
+func TestOrderedSpareRestoresDeadlineAfterGreeting(t *testing.T) {
+	for _, optimistic := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			server := newCountingServer(t)
+			cfg := prewarmParams(true)
+			cfg.ingress = newIngressPool(t.Context(), []ingressEndpoint{{}, {}})
+			cfg.deferGreeting = optimistic
+			spareFrom(t, server, cfg, func(raw net.Conn) {
+				c, err := newObfsConnForTest(raw, cfg)
+				if err != nil {
+					return
+				}
+				defer c.Close()
+				if _, err := io.ReadFull(c, make([]byte, 3+len(connectRequest()))); err != nil {
+					return
+				}
+				if _, err := c.Write([]byte{socks5Ver, socks5NoAuth}); err != nil {
+					return
+				}
+				// A slow destination says nothing about the path to the authenticated server.
+				time.Sleep(2 * ingressConnectTimeout)
+				_, _ = c.Write(successReply)
+			})
+			conn, err := dialObfsTunnel(cfg, connectRequest())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if code, err := awaitConnectReply(conn, cfg); err != nil || code != socks5Success {
+				t.Fatalf("deferred=%t, CONNECT reply %d, error %v", optimistic, code, err)
+			}
+		})
+	}
+}
 
 func TestIngressRetryUsesRemainingSetupTime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

@@ -2,11 +2,16 @@
 .git
 .gitignore
 .github
+.agents
+.claude
+.ohmygo
+skills-lock.json
 CLAUDE.md
 
 # Local build artifacts
 /s5core
 /s5client
+/s5dns
 /idleprobe
 /httpsprobe
 /udpprobe

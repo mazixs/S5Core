@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-from pipeline import analysis, cell, plan, report  # noqa: E402
+from pipeline import analysis, cell, degradation, plan, report  # noqa: E402
 from pipeline.util import cpu_list, go_duration, seconds  # noqa: E402
 
 PLANS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "plans")
@@ -102,6 +102,48 @@ class PlanFixture(unittest.TestCase):
 
 
 class Plans(PlanFixture):
+    def test_tick_report_preserves_handoffs_and_compares_latency_to_direct(self):
+        scenario = "game/voice-50hz-120b"
+        p = plan.resolve(raw_plan(series=[{"name": "ticks", "rounds": 1, "transports": ["obfs"],
+                                          "only": ["=" + scenario]}]), ".")
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "plan.json"), "w") as f:
+                json.dump(p, f)
+            for batch in plan.expand(p):
+                for c in batch["cells"]:
+                    path = os.path.join(d, "cells", c["id"])
+                    os.makedirs(path)
+                    extra = {"p95_ms": 3.25, "jitter_ms": .4, "late_tick_pct": 0, "reordered_pct": 0,
+                             "voice_switch_miss100_pct": 0, "voice_steady_miss100_pct": 0}
+                    if c["variant"] == "b":
+                        extra.update(p95_ms=5, jitter_ms=.65, late_tick_pct=.7, reordered_pct=.2,
+                                     voice_switch_miss100_pct=.4, voice_steady_miss100_pct=.025,
+                                     origin_ticks=3499, origin_gap_p99_ms=23, voice_switch_skipped=1)
+                    st = {"n": 3499, "errors": 0, "extra": extra, "marks": {"voice_missed_ticks": [1]}}
+                    with open(os.path.join(path, "run.json"), "w") as f:
+                        json.dump({"status": "ok"}, f)
+                    with open(os.path.join(path, "result.json"), "w") as f:
+                        json.dump({"result": {scenario: st}}, f)
+            cells = degradation.summarize(d)["series"]["ticks"]["r1"]
+            got = cells["b"]
+            self.assertEqual(got["voice_switch_skipped"], 1)
+            self.assertEqual(got["voice_missed_ticks"], [1])
+            self.assertEqual(got["origin_ticks"], 3499)
+            self.assertNotIn("origin_gap_p99_ms", got["vs_direct"])
+            self.assertEqual(got["vs_direct"], {"p95_ms": 1.75, "jitter_ms": .25, "late_tick_pct": .7,
+                                              "reordered_pct": .2, "voice_switch_miss100_pct": .4, "voice_steady_miss100_pct": .025})
+            rows = analysis.analyze(d)["series"][0]["comparisons"][0]["rows"]
+            self.assertEqual({row["metric"] for row in rows}, {"extra." + key for key in got["vs_direct"]})
+            # A tiny sample must not produce a tail percentile comparison.
+            for n in (19, 20):
+                stats = {"n": n, "errors": 0, "extra": {"p95_ms": 3.25}}
+                for batch in plan.expand(p):
+                    for c in batch["cells"]:
+                        with open(os.path.join(d, "cells", c["id"], "result.json"), "w") as f:
+                            json.dump({"result": {scenario: stats}}, f)
+                rows = analysis.analyze(d)["series"][0]["comparisons"][0]["rows"]
+                self.assertEqual([row["metric"] for row in rows], ["extra.p95_ms"] if n == 20 else [])
+
     def test_unavailable_cpu_is_rejected_on_a_small_sparse_topology(self):
         with patch.object(plan.os, "sched_getaffinity", return_value={6, 9}):
             plan.resolve(raw_plan(cpus={"raw": "6", "obfs": ["9"]}), ".")
@@ -410,13 +452,14 @@ class Plans(PlanFixture):
     def test_tcp_info_is_read_per_connection(self):
         out = ("0 0 127.0.0.1:41443 127.0.0.1:50000 \n"
                "\t cubic rto:252 backoff:2 rtt:50.1/3.2 bytes_sent:900 bytes_retrans:300 segs_out:40 data_segs_out:30"
-               " retrans:1/7 lost:1 dsack_dups:2 reordering:4\n"
+               " retrans:1/7 lost:1 dsack_dups:2 reordering:4 busy:7400ms rwnd_limited:7096ms(95.9%) sndbuf_limited:0ms\n"
                "0 0 127.0.0.1:50000 127.0.0.1:41443 \n"
-               "\t cubic rto:251 rtt:50.0/2.9 bytes_sent:500 segs_out:20 data_segs_out:10\n")
+               "\t cubic rto:251 rtt:50.0/2.9 bytes_sent:500 segs_out:20 data_segs_out:10 busy:20us\n")
         socks = cell.parse_ss(out)
         self.assertEqual(socks[("127.0.0.1:41443", "127.0.0.1:50000")],
                          {"rto": 252, "backoff": 2, "bytes_sent": 900, "bytes_retrans": 300, "segs_out": 40,
-                          "data_segs_out": 30, "retrans": 7, "lost": 1, "dsack_dups": 2, "reordering": 4})
+                          "data_segs_out": 30, "retrans": 7, "lost": 1, "dsack_dups": 2, "reordering": 4,
+                          "busy_ms": 7400, "rwnd_limited_ms": 7096, "sndbuf_limited_ms": 0})
         self.assertNotIn("retrans", socks[("127.0.0.1:50000", "127.0.0.1:41443")])
         t = cell.TCPStats(41443)
         t.poll = lambda: None
@@ -425,6 +468,10 @@ class Plans(PlanFixture):
         t.start()
         sides = t.stop()
         self.assertEqual(sides["server"]["retrans"], 7)
+        self.assertEqual(sides["server"]["main_busy_ms"], 7400)
+        self.assertEqual(sides["server"]["main_rwnd_limited_ms"], 7096)
+        self.assertEqual(sides["server"]["main_sndbuf_limited_ms"], 0)
+        self.assertNotIn("main_busy_ms", sides["client"])
         self.assertEqual(sides["client"]["data_segs_out"], 10)
         self.assertEqual(sides["client"]["retrans"], 0)
 

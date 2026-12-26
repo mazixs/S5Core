@@ -17,13 +17,15 @@ import (
 	"github.com/mazixs/S5Core/pkg/s5server"
 )
 
-func TestUDPClosureOverWSS(t *testing.T) {
+func wssClosureFixture(t *testing.T) (clientParams, string) {
+	t.Helper()
 	cert, key, err := testcert.Generate(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	journal := filepath.Join(t.TempDir(), "sessions.jsonl")
 	addr, cfg := startTunnelServerWith(t, func(c *s5server.Config) {
+		c.DenyPrivateDest = false
 		c.UDPPort = strconv.Itoa(freeUDPPort(t))
 		c.WSEnabled, c.WSAddr = true, net.JoinHostPort("127.0.0.1", freeTCPPort(t))
 		c.WSCertFile, c.WSKeyFile, c.WSPath = cert, key, "/ws"
@@ -37,6 +39,12 @@ func TestUDPClosureOverWSS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	freshEarlyData(t, params)
+	return params, journal
+}
+
+func TestUDPClosureOverWSS(t *testing.T) {
+	params, journal := wssClosureFixture(t)
 	echo := udpEcho(t)
 	for _, tc := range []struct{ action, kind, wantEnd, wantResult string }{
 		{"application EOF", socks5.AssociationNative, socks5.EndedByClient, socks5.ResultOK},
@@ -87,7 +95,7 @@ func TestUDPClosureOverWSS(t *testing.T) {
 			if err := closing.Close(); err != nil {
 				t.Fatal(err)
 			}
-			e := awaitWSAssociationEnd(t, journal, id)
+			e := awaitWSEnd(t, journal, id, "assoc_end")
 			if e.Cmd != tc.kind || e.End != tc.wantEnd || e.Result != tc.wantResult {
 				t.Errorf("server reported %s/%s/%s, want %s/%s/%s", e.Cmd, e.End, e.Result, tc.kind, tc.wantEnd, tc.wantResult)
 			}
@@ -98,14 +106,17 @@ func TestUDPClosureOverWSS(t *testing.T) {
 	}
 }
 
-type wsAssociationEnd struct {
+type wsSessionEnd struct {
 	Event, Conn, Cmd, End, Result string
-	NativeUp                      int `json:"native_up"`
-	NativeDown                    int `json:"native_down"`
+	NativeUp                      int    `json:"native_up"`
+	NativeDown                    int    `json:"native_down"`
+	Direction                     string `json:"relay_direction"`
+	Op                            string `json:"relay_op"`
+	Kind                          string `json:"relay_error"`
 }
 
-// The journal flushes asynchronously. Wait for this association before closing the server.
-func awaitWSAssociationEnd(t *testing.T, path, id string) wsAssociationEnd {
+// The journal flushes asynchronously. Wait for this session before closing the server.
+func awaitWSEnd(t *testing.T, path, id, name string) wsSessionEnd {
 	t.Helper()
 	for until := time.Now().Add(5 * time.Second); time.Now().Before(until); time.Sleep(10 * time.Millisecond) {
 		data, err := os.ReadFile(path)
@@ -114,15 +125,15 @@ func awaitWSAssociationEnd(t *testing.T, path, id string) wsAssociationEnd {
 		}
 		// A partially flushed final line will be read on the next pass.
 		for line := range bytes.Lines(data[:bytes.LastIndexByte(data, '\n')+1]) {
-			var event wsAssociationEnd
+			var event wsSessionEnd
 			if err := json.Unmarshal(line, &event); err != nil {
 				t.Fatal(err)
 			}
-			if event.Event == "assoc_end" && event.Conn == id {
+			if event.Event == name && event.Conn == id {
 				return event
 			}
 		}
 	}
-	t.Fatalf("no assoc_end for %s", id)
-	return wsAssociationEnd{}
+	t.Fatalf("no %s for %s", name, id)
+	return wsSessionEnd{}
 }

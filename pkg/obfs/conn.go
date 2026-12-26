@@ -223,6 +223,11 @@ type ConnOptions struct {
 	// OnAdviceDetails is like Config.OnAdvice, with listener capabilities.
 	// If both callbacks are set, both are called with the same recommendation.
 	OnAdviceDetails func(AdviceDetails)
+	// RequestCapabilities opts the client into supported extensions.
+	// RequireCapabilities also refuses a peer missing any named bit.
+	// For required features, send only a greeting until the first reply.
+	RequestCapabilities uint16
+	RequireCapabilities uint16
 }
 
 // conn is the obfuscation wrapper around net.Conn.
@@ -230,6 +235,9 @@ type conn struct {
 	net.Conn
 	cfg             Config
 	onAdviceDetails func(AdviceDetails)
+	localCaps       uint16
+	requiredCaps    uint16
+	negotiated      atomic.Uint32
 
 	// Session state. The two directions have separate keys, derived from the
 	// PSK and the connection's salt, so neither the payload cipher nor the
@@ -285,6 +293,7 @@ type conn struct {
 	pending    *pendingControl
 	helloSeen  bool
 	adviceSeen bool
+	readData   bool
 	// clientBuild is the hello's version, kept for the server's session
 	// journal. Written once, on the read that delivers the hello.
 	clientBuild string
@@ -391,6 +400,9 @@ func NewConnWithOptions(c net.Conn, cfg Config, opts ConnOptions) (net.Conn, err
 	if cfg.Role != RoleClient && cfg.Role != RoleServer {
 		return nil, fmt.Errorf("obfs: Role must be RoleClient or RoleServer; the two ends share a key and must not share a nonce space")
 	}
+	if cfg.Role == RoleServer && opts.RequestCapabilities|opts.RequireCapabilities != 0 {
+		return nil, errors.New("obfs: only clients may request capabilities")
+	}
 
 	if err := ValidateMTU(cfg.MTU); err != nil {
 		return nil, err
@@ -480,11 +492,20 @@ func NewConnWithOptions(c net.Conn, cfg Config, opts ConnOptions) (net.Conn, err
 	// Queued here so that a payload which does not fit the MTU is refused
 	// where the configuration is, not on the first write.
 	switch {
-	case cfg.Role == RoleClient && cfg.Hello != nil:
-		if err := oc.queueControl(kindHello, encodeHello(*cfg.Hello)); err != nil {
+	case cfg.Role == RoleClient && (cfg.Hello != nil || opts.RequestCapabilities|opts.RequireCapabilities != 0):
+		var payload []byte
+		if cfg.Hello != nil {
+			payload = encodeHello(*cfg.Hello)
+		}
+		oc.localCaps = opts.RequestCapabilities | opts.RequireCapabilities
+		oc.requiredCaps = opts.RequireCapabilities
+		offer := capabilityOffer{requested: oc.localCaps, required: oc.requiredCaps}
+		payload = offer.appendTo(payload)
+		if err := oc.queueControl(kindHello, payload); err != nil {
 			return nil, err
 		}
 	case cfg.Role == RoleServer && (cfg.Advice != nil || opts.AdviceCapabilities != 0):
+		oc.localCaps = opts.AdviceCapabilities
 		a := AdviceDetails{Capabilities: opts.AdviceCapabilities}
 		if cfg.Advice != nil {
 			a.Advice = *cfg.Advice
@@ -1188,6 +1209,13 @@ func (c *conn) readFrame(b []byte) (int, error) {
 
 	switch kind {
 	case kindData:
+		if !c.readData {
+			c.readData = true
+			if c.requiredCaps != 0 && !c.adviceSeen {
+				c.readClosed = true
+				return 0, c.fail(ReasonBadControl, ErrRequiredCapability)
+			}
+		}
 	case kindKeepalive:
 		// It went through the same decryption, counter and padding path as
 		// any frame, so nothing about it reached the wire differently; here
@@ -1206,6 +1234,7 @@ func (c *conn) readFrame(b []byte) (int, error) {
 		// speaking a different encoding, and that is a failure of the same
 		// class as an unknown kind.
 		if err := c.deliverControl(kind, plaintext[3:3+payloadLen]); err != nil {
+			c.readClosed = true
 			return 0, c.fail(ReasonBadControl, err)
 		}
 		return 0, errEmptyFrame
@@ -1326,7 +1355,11 @@ func (c *conn) lingerAfterRefusal() {
 	c.lingered = true
 
 	deadline := time.Now().Add(c.cfg.RefuseLinger)
-	_ = c.Conn.SetReadDeadline(deadline)
+	if err := c.Conn.SetReadDeadline(deadline); err != nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, io.ErrClosedPipe) {
+		// A closed transport returns immediately on the final read. On
+		// a live one without deadline support the read could block forever.
+		return
+	}
 	buf := make([]byte, lingerBufferSize)
 	for time.Now().Before(deadline) {
 		if _, err := c.Conn.Read(buf); err != nil {
@@ -1451,6 +1484,15 @@ func ClientBuildOf(c net.Conn) string {
 		return l.ClientBuild()
 	}
 	return ""
+}
+
+// NegotiatedCapabilitiesOf returns the intersection of this connection's
+// client request and server advertisement. A legacy peer selects no bits.
+func NegotiatedCapabilitiesOf(c net.Conn) uint16 {
+	if layer, ok := layerOf[*conn](c); ok {
+		return uint16(layer.negotiated.Load())
+	}
+	return 0
 }
 
 // layerOf is the first layer of c that is a T, looked for through NetConn and

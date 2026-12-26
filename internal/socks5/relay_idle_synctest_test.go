@@ -3,6 +3,7 @@ package socks5
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"sync/atomic"
@@ -19,6 +20,81 @@ func auditRelaySession(sla session.SLA) *session.Session {
 	sess.Enter(session.Dialing)
 	sess.Become(session.Stream)
 	return sess
+}
+
+type noTargetReadDeadline struct{ net.Conn }
+
+func (noTargetReadDeadline) SetReadDeadline(time.Time) error { return errors.ErrUnsupported }
+
+func TestHalfCloseStillBoundsTheRemainingRead(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		noDeadline, revoke bool
+	}{
+		{"unsupported deadline", true, false},
+		{"revocation cannot extend idle", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client, serverSide := net.Pipe()
+				defer client.Close()
+				targetSide, peer := net.Pipe()
+				defer peer.Close()
+				if tc.noDeadline {
+					targetSide = noTargetReadDeadline{targetSide}
+				}
+				target := &drainDest{Conn: targetSide, closed: make(chan struct{})}
+				var revoked atomic.Bool
+				server, err := New(&Config{SessionStatus: func(string) SessionStatus {
+					if revoked.Load() {
+						return SessionExpired
+					}
+					return SessionAllowed
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				done := make(chan error, 1)
+				go func() {
+					defer serverSide.Close()
+					done <- server.relayConnect(ctx, serverSide, &Request{
+						bufConn: bytes.NewReader(nil), AuthContext: &AuthContext{Payload: map[string]string{"Username": "member"}},
+						session: auditRelaySession(session.SLA{ReadIdle: 3 * time.Second, Grace: time.Minute}),
+					}, target)
+				}()
+				defer cancel()
+				<-target.closed
+				// A reply after FIN still gets through and refreshes the idle timer.
+				time.Sleep(2 * time.Second)
+				go func() { _, _ = peer.Write([]byte("ok")) }()
+				buf := make([]byte, 2)
+				if _, err := io.ReadFull(client, buf); err != nil || string(buf) != "ok" {
+					t.Fatalf("reply %q: %v", buf, err)
+				}
+				if tc.revoke {
+					revoked.Store(true)
+				}
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+				select {
+				case <-done:
+					t.Fatal("idle timer was not refreshed")
+				default:
+				}
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+				select {
+				case err := <-done:
+					if err == nil {
+						t.Fatal("silent connection ended cleanly")
+					}
+				default:
+					t.Fatal("remaining read outlived its budget")
+				}
+			})
+		})
+	}
 }
 
 func TestHalfClosedSilentTargetEndsAtReadIdle(t *testing.T) {

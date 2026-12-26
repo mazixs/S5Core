@@ -197,38 +197,57 @@ func TestADatagramFromAnotherAddressIsNotTunnelled(t *testing.T) {
 // is made, and three on the address the answer goes back to, copied on every
 // datagram although it had not changed.
 func TestADatagramCostsNoAllocations(t *testing.T) {
+	if raceEnabled {
+		t.Skip("sync.Pool discards buffers under -race; CI measures allocations without instrumentation")
+	}
+	roundTrip := datagramExchange(t)
+	// Fill the pools before measuring. The budget of one allows for a
+	// changed address or a refill after a garbage collection.
+	roundTrip()
+	if got := testing.AllocsPerRun(100, roundTrip); got > 1 {
+		t.Errorf("one datagram through the client allocates %.1f times, want at most one", got)
+	}
+}
+
+func TestTunnelDatagramRoundTrips(t *testing.T) {
+	roundTrip := datagramExchange(t)
+	for range 100 {
+		roundTrip()
+	}
+}
+
+func datagramExchange(t *testing.T) func() {
+	t.Helper()
 	sender, local, tunnel := udpTunnelUp(t)
 
 	question := datagram("question")
+	want := tunnelFrame(question)
 	answer := tunnelFrame(datagram("answer"))
 	outbound := make([]byte, len(question)+2)
 	inbound := make([]byte, 2048)
 	_ = tunnel.SetReadDeadline(time.Now().Add(30 * time.Second))
 
-	roundTrip := func() {
+	return func() {
 		if _, err := sender.WriteToUDPAddrPort(question, local); err != nil {
 			t.Fatalf("sending a datagram: %v", err)
 		}
 		if _, err := io.ReadFull(tunnel, outbound); err != nil {
 			t.Fatalf("the datagram never reached the server: %v", err)
 		}
+		if !bytes.Equal(outbound, want) {
+			t.Fatalf("request changed in transit: %x", outbound)
+		}
 		if _, err := tunnel.Write(answer); err != nil {
 			t.Fatalf("answering through the tunnel: %v", err)
 		}
 		_ = sender.SetReadDeadline(time.Now().Add(30 * time.Second))
-		if _, _, err := sender.ReadFromUDPAddrPort(inbound); err != nil {
+		n, from, err := sender.ReadFromUDPAddrPort(inbound)
+		if err != nil {
 			t.Fatalf("the answer never reached the application: %v", err)
 		}
-	}
-
-	// One round trip first: the frame buffers come from a pool, and the cost
-	// of filling it is not the cost of a datagram.
-	roundTrip()
-
-	// The budget is one: the address is stored again whenever it changes, and
-	// a pool that a garbage collection emptied fills itself once more.
-	if got := testing.AllocsPerRun(100, roundTrip); got > 1 {
-		t.Errorf("one datagram through the client allocates %.1f times, want at most one", got)
+		if from != local || !bytes.Equal(inbound[:n], answer[2:]) {
+			t.Fatalf("unexpected reply from %s: %x", from, inbound[:n])
+		}
 	}
 }
 

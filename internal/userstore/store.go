@@ -129,19 +129,20 @@ func (s *Store) LoadFromFile(path string) error {
 
 	s.logger.Info("User store loaded", "path", path, "user_count", len(users))
 
-	if len(migrated) > 0 {
-		s.reportMigration(migrated, path)
-	}
-	if len(respelled) > 0 {
+	if respelled > 0 {
 		s.reportHashMigration(respelled)
 	}
-	if len(migrated) > 0 || len(respelled) > 0 {
+	if migrated > 0 || respelled > 0 {
 		// Written back so the keys survive a restart. A failure here is
 		// logged rather than returned: the server runs fine with keys that
 		// live only in memory, it just has to generate them again next time,
 		// and refusing to start over a read-only account file would be a
 		// worse outcome than that.
-		if err := s.saveToFileLocked(path); err != nil {
+		err := s.saveToFileLocked(path)
+		if migrated > 0 {
+			s.reportMigration(migrated, err == nil)
+		}
+		if err != nil {
 			s.logger.Error("Could not write the migrated account file back",
 				"path", path, "error", err)
 		}
@@ -206,10 +207,10 @@ func (s *Store) Reload(path string) error {
 	// the hash it was verified against, and that hash no longer matches.
 	s.verifier.retain(newUsers)
 	s.logger.Info("User store reloaded", "path", path, "user_count", len(newUsers))
-	if len(migrated) > 0 {
-		s.reportMigration(migrated, path)
+	if migrated > 0 {
+		s.reportMigration(migrated, false)
 	}
-	if len(respelled) > 0 {
+	if respelled > 0 {
 		s.reportHashMigration(respelled)
 	}
 	return nil
@@ -623,7 +624,7 @@ func (s *Store) MigratePassword(username, password string) {
 
 	hash, err := s.hashPassword(password)
 	if err != nil {
-		s.logger.Error("Failed to hash password during migration", "user", username, "error", err)
+		s.logger.Error("Failed to hash password during migration", "error", err)
 		return
 	}
 
@@ -633,8 +634,7 @@ func (s *Store) MigratePassword(username, password string) {
 		// account that is there now, and the plaintext login that started the
 		// migration has already been answered. The next login migrates again,
 		// from whatever the file says by then.
-		s.logger.Info("Password migration dropped: the account changed while it was being hashed",
-			"user", username)
+		s.logger.Info("Password migration dropped: the account changed while it was being hashed")
 		return
 	}
 
@@ -642,7 +642,7 @@ func (s *Store) MigratePassword(username, password string) {
 		if err := s.SaveToFile(path); err != nil {
 			s.logger.Error("Failed to save users file after password migration", "error", err)
 		} else {
-			s.logger.Info("Password migrated to Argon2id", "user", username)
+			s.logger.Info("Password migrated to Argon2id")
 		}
 	}
 }
@@ -795,29 +795,29 @@ func validateUsers(users []UserAccount) error {
 			return fmt.Errorf("user at index %d has empty username", i)
 		}
 		if u.ID == "" {
-			return fmt.Errorf("user %q has empty id", u.Username)
+			return fmt.Errorf("user at index %d has empty id", i)
 		}
 		if _, dup := seenUsers[u.Username]; dup {
-			return fmt.Errorf("duplicate username: %q", u.Username)
+			return fmt.Errorf("duplicate username at index %d", i)
 		}
 		seenUsers[u.Username] = struct{}{}
 		if _, dup := seenIDs[u.ID]; dup {
-			return fmt.Errorf("duplicate id: %q", u.ID)
+			return fmt.Errorf("duplicate id at index %d", i)
 		}
 		seenIDs[u.ID] = struct{}{}
 		if u.TunnelKey != "" {
 			key, err := DecodeTunnelKey(u.TunnelKey)
 			if err != nil {
-				return fmt.Errorf("user %q: invalid tunnel key", u.Username)
+				return fmt.Errorf("user at index %d: invalid tunnel key", i)
 			}
 			encoded := string(key)
 			if _, exists := seenKeys[encoded]; exists {
-				return fmt.Errorf("duplicate tunnel key")
+				return fmt.Errorf("duplicate tunnel key at index %d", i)
 			}
 			seenKeys[encoded] = struct{}{}
 		}
 		if _, err := identity.ParseRole(u.Role); err != nil {
-			return fmt.Errorf("user %q: %w", u.Username, err)
+			return fmt.Errorf("user at index %d: invalid role, want user, operator or admin", i)
 		}
 		// A hash is checked when the file is read, not when someone logs in.
 		// Argon2id answers a malformed one with a panic rather than an error
@@ -827,7 +827,8 @@ func validateUsers(users []UserAccount) error {
 		// file.
 		if u.PasswordHash != "" {
 			if err := passwordhash.Validate(u.PasswordHash); err != nil {
-				return fmt.Errorf("user %q: password hash: %w", u.Username, err)
+				// Parser errors can quote parts of the rejected input.
+				return fmt.Errorf("user at index %d: invalid password hash", i)
 			}
 		}
 	}
@@ -912,7 +913,7 @@ func (s *Store) TunnelMembers() []TunnelMember {
 			// Reported once per reload rather than per connection: a
 			// malformed key is an operator's typo, and the account simply
 			// is not a member until it is fixed.
-			s.logger.Error("User has an unusable tunnel key", "username", acc.Username, "error", err)
+			s.logger.Error("User has an unusable tunnel key")
 			continue
 		}
 		members = append(members, TunnelMember{Username: acc.Username, Key: key, Reference: references[i]})

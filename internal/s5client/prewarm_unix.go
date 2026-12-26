@@ -25,11 +25,11 @@ func hungUp(c net.Conn) bool {
 	}
 	raw, err := sc.SyscallConn()
 	if err != nil {
-		return false
+		return errors.Is(err, net.ErrClosed)
 	}
 	var gone bool
 	var buf [1]byte
-	_ = raw.Read(func(fd uintptr) bool {
+	err = raw.Read(func(fd uintptr) bool {
 		n, _, err := syscall.Recvfrom(int(fd), buf[:], syscall.MSG_PEEK|syscall.MSG_DONTWAIT)
 		switch {
 		case err == nil:
@@ -40,5 +40,6 @@ func hungUp(c net.Conn) bool {
 		}
 		return true
 	})
-	return gone
+	// A local close can prevent the callback from running at all.
+	return gone || errors.Is(err, net.ErrClosed)
 }

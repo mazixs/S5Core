@@ -55,8 +55,9 @@ func TestAnAccountFileWithAHashNobodyCanCheckIsRefused(t *testing.T) {
 			if err == nil {
 				t.Fatalf("the store loaded a hash it cannot check: %q", hash)
 			}
-			if !strings.Contains(err.Error(), "alice") {
-				t.Errorf("the refusal does not name the account: %v", err)
+			if !strings.Contains(err.Error(), "index 0") || strings.Contains(err.Error(), "alice") ||
+				strings.Contains(err.Error(), hash) {
+				t.Errorf("the refusal must identify the record without its contents: %v", err)
 			}
 			if got := s.UserCount(); got != 0 {
 				t.Errorf("%d accounts were kept from a file that was refused", got)

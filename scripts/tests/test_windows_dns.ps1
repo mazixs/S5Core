@@ -28,6 +28,27 @@ try {
     if ($_.Exception.Message -notlike 'IPv6 server addresses are not supported*') { throw }
 }
 
+# Use a private test path containing wildcard characters. A literal state
+# filename has to work even when a parent directory looks like a pattern.
+$StateRoot = Join-Path ([IO.Path]::GetTempPath()) ("s5core-[test]-" + [Guid]::NewGuid().ToString("N"))
+$StatePath = Join-Path $StateRoot 'state.clixml'
+try {
+    Export-State ([pscustomobject]@{ ServerPort = 1234 })
+    Export-State ([pscustomobject]@{ ServerPort = 2345 })
+    if ((Import-State).ServerPort -ne 2345) { throw 'Saved state did not survive replacement.' }
+} finally {
+    Remove-State
+    if (Test-Path -LiteralPath $StateRoot) { [IO.Directory]::Delete($StateRoot, $false) }
+}
+
+$listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+try {
+    $listener.Start()
+    Wait-TcpPort -TargetHost '127.0.0.1' -Port $listener.LocalEndpoint.Port -TimeoutSeconds 2
+} finally {
+    $listener.Stop()
+}
+
 # Exercise startup, rollback and status with in-memory routes and no network commands.
 $Config = @{
     ServerHost = '192.0.2.12'; ServerPort = 28479; ClientListenAddr = '127.0.0.1:1080'
@@ -84,6 +105,12 @@ function New-NetRoute($DestinationPrefix, $InterfaceIndex, $NextHop, $RouteMetri
 }
 function Remove-NetRoute { process { $routes.Remove($_.DestinationPrefix) } }
 function Get-NetAdapter {}
+$routeOverride = $null
+function Find-NetRoute($RemoteIPAddress) {
+    [pscustomobject]@{ IPAddress = '192.0.2.90' }
+    if ($routeOverride) { return $routeOverride }
+    $routes["$RemoteIPAddress/32"]
+}
 $saved = $null
 $failedPrefix = $null
 $fakeProcess = $null
@@ -119,7 +146,22 @@ try {
         ($saved.AddedRoutes.DestinationPrefix -join ',') -ne '192.0.2.14/32,0.0.0.0/1,128.0.0.0/1') {
         throw 'Ingress route did not use the physical gateway before the tunnel routes.'
     }
+    $report = @(Show-IngressRouteStatus $saved 6>&1) -join ' '
+    if ($report -notmatch 'uplink=3 other=0 own-tunnel=0 unknown=0' -or $report -match '192\.0\.2\.') {
+        throw 'Ingress diagnostics missed an existing route or logged an address.'
+    }
+    $routeOverride = [pscustomobject]@{ DestinationPrefix = '0.0.0.0/1'; InterfaceIndex = 7; NextHop = '192.0.2.253' }
+    if ((@(Show-IngressRouteStatus $saved -Starting 6>&1) -join ' ') -notmatch 'other=3') {
+        throw 'An alternate uplink should warn without blocking intentional nested routing.'
+    }
     Stop-TunnelInternal $saved
+    $routeOverride.InterfaceIndex = 6
+    try {
+        $null = Start-Tunnel 6>&1
+        throw 'A confirmed routing loop was accepted.'
+    } catch { if ($_.Exception.Message -notlike 'An ingress routes back*') { throw } }
+    if ($saved -or $routes.Count -ne 2) { throw 'Ingress loop rollback was incomplete.' }
+    $routeOverride = $null
     $failedPrefix = '0.0.0.0/1'
     try {
         $null = Start-Tunnel 6>&1

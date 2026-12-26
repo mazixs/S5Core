@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/mazixs/S5Core/internal/diagnostics"
+	"github.com/mazixs/S5Core/internal/quality"
 	"github.com/mazixs/S5Core/internal/relay"
 	"github.com/mazixs/S5Core/internal/session"
 )
@@ -362,6 +363,10 @@ func (s *Server) handleConnect(ctx context.Context, conn conn, req *Request) err
 		return connFailure("request", "reply_write", err)
 	}
 
+	if nc, ok := conn.(net.Conn); ok && s.config.WatchRelay != nil && req.end != nil {
+		defer s.config.WatchRelay(nc, req.end, quality.Link{Leg: "tunnel_tcp", TCP: nc})()
+		defer s.config.WatchRelay(nc, req.end, quality.Link{Leg: "target_tcp", TCP: target})()
+	}
 	return s.relayConnect(ctx, conn, req, target)
 }
 
@@ -405,6 +410,7 @@ func (s *Server) relayConnect(ctx context.Context, conn conn, req *Request, targ
 	// timeout replaces the handshake budget.
 	sess.Enter(session.Relay)
 	targetBudget := &relayTarget{Conn: target, session: sess}
+	defer targetBudget.stopGuard()
 	target = targetBudget
 
 	// The wait for the destination's first byte starts once the client has its
@@ -421,8 +427,9 @@ func (s *Server) relayConnect(ctx context.Context, conn conn, req *Request, targ
 	// difference is exactly what is worth counting.
 	var targetWriteOnce sync.Once
 	closeTargetWrite := func() {
+		// Revocation can add an earlier deadline after the client sent FIN.
+		targetBudget.boundRemainingRead()
 		targetWriteOnce.Do(func() {
-			targetBudget.boundRemainingRead()
 			relay.HalfClose(target, s.halfCloseObserver())
 		})
 	}
@@ -456,11 +463,18 @@ func (s *Server) relayConnect(ctx context.Context, conn conn, req *Request, targ
 	go func() { results <- relay.Result{Err: toClient.Run()} }()
 
 	torn := false
-	closeBoth := func() {
+	closeBoth := func(abortTarget bool) {
+		if torn {
+			return
+		}
 		torn = true
 		cancel()
 		// Force-close connections to unblock the other goroutine
-		_ = target.Close()
+		if abortTarget {
+			relay.Abort(targetBudget.Conn)
+		} else {
+			_ = target.Close()
+		}
 		if nc, ok := conn.(net.Conn); ok {
 			_ = nc.Close()
 		}
@@ -482,13 +496,16 @@ func (s *Server) relayConnect(ctx context.Context, conn conn, req *Request, targ
 					firstErr = ErrSessionNotAllowed
 				}
 				if !sess.InGrace() {
-					closeBoth()
+					closeBoth(false)
 				}
 			}
 		case r := <-results:
 			pending--
 			if closedBy == "" && (endedFirst.Load() == toDestination) == r.ToDestination {
 				closedBy = relayClosedBy(r, sess.InGrace(), false)
+				if closedBy == ClosedByReset && req.end != nil {
+					req.end.Reset = describeReset(r)
+				}
 			}
 			switch {
 			case sess.InGrace():
@@ -500,7 +517,7 @@ func (s *Server) relayConnect(ctx context.Context, conn conn, req *Request, targ
 					firstErr = ErrSessionNotAllowed
 				}
 				if !r.ToDestination {
-					closeBoth()
+					closeBoth(false)
 				}
 			case r.Err != nil:
 				if firstErr == nil {
@@ -509,7 +526,9 @@ func (s *Server) relayConnect(ctx context.Context, conn conn, req *Request, targ
 				if nc, ok := conn.(net.Conn); ok {
 					relay.Abort(nc)
 				}
-				closeBoth()
+				// A backend reading a request to EOF must not accept a
+				// truncated upload, even after its own clean half-close.
+				closeBoth(r.ToDestination && interruptedRead(r.Err))
 			case torn:
 				// Both sides and the session are already closed: a half that
 				// ends cleanly now saw the teardown, not a half-close.
@@ -533,7 +552,7 @@ func (s *Server) relayConnect(ctx context.Context, conn conn, req *Request, targ
 			if closedBy == "" {
 				closedBy = ClosedByShutdown
 			}
-			closeBoth()
+			closeBoth(false)
 			for ; pending > 0; pending-- {
 				<-results
 			}
@@ -571,9 +590,6 @@ func (s *Server) connectHalves(conn conn, req *Request, target net.Conn, targetS
 		return func(st SessionStatus) bool {
 			if sess.Exhaust(st.AccountState()) && sess.InGrace() {
 				closeTargetWrite()
-				if end, ok := sess.GraceDeadline(); ok {
-					_ = target.SetReadDeadline(end)
-				}
 			}
 			return toClient && sess.InGrace()
 		}

@@ -18,6 +18,15 @@ import (
 
 // Generate creates a temporary self-signed ECDSA certificate and key.
 func Generate(dir string) (certFile, keyFile string, err error) {
+	return generate(dir, x509.ExtKeyUsageServerAuth)
+}
+
+// GenerateClient creates a client-only identity for mutual TLS tests.
+func GenerateClient(dir string) (certFile, keyFile string, err error) {
+	return generate(dir, x509.ExtKeyUsageClientAuth)
+}
+
+func generate(dir string, usage x509.ExtKeyUsage) (certFile, keyFile string, err error) {
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return "", "", err
@@ -29,7 +38,7 @@ func Generate(dir string) (certFile, keyFile string, err error) {
 		NotBefore:    time.Now(),
 		NotAfter:     time.Now().Add(time.Hour),
 		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		ExtKeyUsage:  []x509.ExtKeyUsage{usage},
 		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
 	}
 
@@ -41,23 +50,18 @@ func Generate(dir string) (certFile, keyFile string, err error) {
 	certFile = filepath.Join(dir, "test.crt")
 	keyFile = filepath.Join(dir, "test.key")
 
-	certOut, err := os.Create(certFile)
-	if err != nil {
-		return "", "", err
-	}
-	_ = pem.Encode(certOut, &pem.Block{Type: "CERTIFICATE", Bytes: certDER})
-	certOut.Close()
-
-	keyOut, err := os.Create(keyFile)
-	if err != nil {
-		return "", "", err
-	}
 	privBytes, err := x509.MarshalECPrivateKey(priv)
 	if err != nil {
 		return "", "", err
 	}
-	_ = pem.Encode(keyOut, &pem.Block{Type: "EC PRIVATE KEY", Bytes: privBytes})
-	keyOut.Close()
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
+	if err := os.WriteFile(certFile, certPEM, 0o600); err != nil {
+		return "", "", err
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: privBytes})
+	if err := os.WriteFile(keyFile, keyPEM, 0o600); err != nil {
+		return "", "", err
+	}
 
 	return certFile, keyFile, nil
 }

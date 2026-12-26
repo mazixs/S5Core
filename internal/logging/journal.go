@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"io"
 	"net/netip"
 	"os"
@@ -319,16 +320,21 @@ func AppendJSONString(b []byte, s string) []byte {
 	return append(b, '"')
 }
 
-// LastEvent reads the event of the last complete line of a journal file, for
-// the prev_unclean check at start. Empty when the file is empty or missing.
+// IncompleteEvent marks an invalid or unterminated final journal record.
+const IncompleteEvent = "incomplete"
+
+// LastEvent reads the final JSON line for the prev_unclean check at start.
+// Never infer a clean stop from a fragment containing a process_stop key.
 func LastEvent(path string) string {
-	f, err := os.Open(path)
+	if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	f, info, err := openRegularLog(path, os.O_RDONLY, 0)
 	if err != nil {
 		return ""
 	}
 	defer func() { _ = f.Close() }()
-	info, err := f.Stat()
-	if err != nil || info.Size() == 0 {
+	if info.Size() == 0 {
 		return ""
 	}
 	const tail = 8 << 10
@@ -337,21 +343,18 @@ func LastEvent(path string) string {
 		off = 0
 	}
 	buf := make([]byte, info.Size()-off)
-	if _, err := f.ReadAt(buf, off); err != nil && err != io.EOF {
-		return ""
+	if n, err := f.ReadAt(buf, off); err != nil || n != len(buf) || buf[len(buf)-1] != '\n' {
+		return IncompleteEvent
 	}
 	buf = bytes.TrimRight(buf, "\n")
 	if i := bytes.LastIndexByte(buf, '\n'); i >= 0 {
 		buf = buf[i+1:]
 	}
-	const key = `"event":"`
-	i := bytes.Index(buf, []byte(key))
-	if i < 0 {
-		return ""
+	var last struct {
+		Event string `json:"event"`
 	}
-	rest := buf[i+len(key):]
-	if k := bytes.IndexByte(rest, '"'); k >= 0 {
-		return string(rest[:k])
+	if json.Unmarshal(buf, &last) != nil || last.Event == "" {
+		return IncompleteEvent
 	}
-	return ""
+	return last.Event
 }

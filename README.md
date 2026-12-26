@@ -19,11 +19,12 @@ applications that need a local SOCKS5 endpoint.
 
 | Capability | What you get |
 | --- | --- |
-| Encrypted transports | AES-256-GCM or ChaCha20-Poly1305, padding, optional WebSocket over TLS |
+| Encrypted transports | AES-256-GCM or ChaCha20-Poly1305, padding, optional WebSocket over TLS [directly or behind a local proxy](docs/guides/configuration.md#local-tls-termination) |
 | TCP and UDP | SOCKS5 CONNECT and UDP Associate; opt-in native encrypted UDP with automatic TCP fallback |
 | Access control | Passwords or individual tunnel keys, account quotas, expiry and source restrictions |
 | Operations | Prometheus metrics, structured logs, configuration reload and persistent account usage |
 | Go integration | Embed the server, manage accounts, or run the local SOCKS5 client through the [SDK](docs/guides/sdk.md) |
+| Two VPS hosts | Build [s5reverse](cmd/s5reverse) to forward private TCP and UDP services in either direction or link two Linux networks |
 
 Obfuscation does not guarantee resistance to every classifier. Applications must
 actually use the proxy; system-wide routing needs a [full-tunnel setup](docs/guides/testing.md#helper-scripts).

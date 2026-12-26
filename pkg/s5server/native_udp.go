@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 
 	"github.com/mazixs/S5Core/internal/socks5"
+	"github.com/mazixs/S5Core/internal/udpframe"
 	"github.com/mazixs/S5Core/pkg/nativeudp"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
@@ -18,13 +19,17 @@ import (
 type nativeAssociation struct {
 	hub     *nativeudp.Hub
 	session *nativeudp.Session
+	pairs   *udpframe.Pairs
+	watch   *exitWatch // owned by the single Receive loop
 }
 
 func (a *nativeAssociation) Port() int       { return a.hub.Port() }
-func (a *nativeAssociation) MaxPayload() int { return a.session.MaxPayload() }
+func (a *nativeAssociation) MaxPayload() int { return a.pairs.Limit(a.session.MaxPayload()) }
 
 func (a *nativeAssociation) Send(data []byte) error {
-	return nativeSendError(a.hub.SendWithLimitError(a.session, nativeudp.KindData, data))
+	return a.pairs.Send(data, a.session.MaxPayload(), func(piece []byte) error {
+		return nativeSendError(a.hub.SendWithLimitError(a.session, nativeudp.KindData, piece))
+	})
 }
 
 // nativeSendError tells the relay which failures end the path. The hub answers
@@ -45,6 +50,14 @@ func (a *nativeAssociation) Close()             { a.hub.Remove(a.session) }
 func (a *nativeAssociation) Resync(next uint64) { a.hub.Resync(a.session, next) }
 func (a *nativeAssociation) Next() uint64       { return a.session.Next() }
 
+func (a *nativeAssociation) DataQueueDrops() uint64  { return a.session.DataQueueDrops() }
+func (a *nativeAssociation) IncompletePairs() uint64 { return a.pairs.Incomplete() }
+
+func (a *nativeAssociation) LiveLoss() (lost, late uint64) {
+	l := a.session.Loss()
+	return l.Lost, l.Late
+}
+
 func (a *nativeAssociation) Loss() (lost, late uint64) {
 	l := a.session.FinalLoss()
 	return l.Lost, l.Late
@@ -56,9 +69,16 @@ func (a *nativeAssociation) Receive(ctx context.Context, datagram func(uint64, [
 		return false
 	case <-a.session.Heard():
 		heard(a.session.HeardCounter())
+		// Check only a proven reply path, once per heard notification,
+		// until the first match. An association can change paths.
+		if a.watch != nil {
+			if peer, ok := a.session.Peer(); ok && a.watch.observeNative(ctx, peer.Addr()) {
+				a.watch = nil
+			}
+		}
 		return true
 	case packet := <-a.session.Packets():
-		datagram(packet.Counter, packet.Data)
+		a.pairs.Receive(packet.Counter, packet.Data, datagram)
 		packet.Release()
 		return true
 	}

@@ -16,7 +16,7 @@ var (
 		kindSpike: "spike", kindQueue: "queue", kindNativePath: "native_path", kindNativeProbe: "native_probe"}
 	stageNames  = [...]string{stageRead: "transport_read", stageWrite: "transport_write", stageSetup: "tunnel_setup"}
 	sampleNames = [...]string{sampleTick: "periodic", sampleOpen: "open", sampleClose: "close"}
-	spikeNames  = [...]string{spikeRTT: "rtt_excess", spikeRTO: "retransmit_timeout", spikeNativeLost: "native_path_lost"}
+	spikeNames  = [...]string{spikeRTT: "rtt_excess", spikeRTO: "retransmit_timeout", spikeNativeLost: "native_path_lost", spikeQuality: "link_quality"}
 	pathNames   = [...]string{pathVerified: "verified", pathLost: "lost", pathRestored: "restored", pathMoved: "moved"}
 )
 
@@ -48,6 +48,11 @@ var tcpFields = [...]struct {
 	{tcptune.CounterBytesSent, "bytes_sent", func(c *tcptune.Counters) uint64 { return c.BytesSent }},
 	{tcptune.CounterBytesRetrans, "bytes_retrans", func(c *tcptune.Counters) uint64 { return c.BytesRetrans }},
 	{tcptune.CounterTimeoutEpisodes, "timeout_episodes", func(c *tcptune.Counters) uint64 { return uint64(c.TimeoutEpisodes) }},
+	{tcptune.CounterBusyTime, "busy_us", func(c *tcptune.Counters) uint64 { return c.BusyMicros }},
+	{tcptune.CounterReceiveWindowLimited, "rwnd_limited_us", func(c *tcptune.Counters) uint64 { return c.ReceiveWindowLimitedMicros }},
+	{tcptune.CounterSendBufferLimited, "sndbuf_limited_us", func(c *tcptune.Counters) uint64 { return c.SendBufferLimitedMicros }},
+	{tcptune.CounterCongestionLimited, "cwnd_limited_us", func(c *tcptune.Counters) uint64 { return c.CongestionLimitedMicros }},
+	{tcptune.CounterApplicationLimited, "app_limited_us", func(c *tcptune.Counters) uint64 { return c.ApplicationLimitedMicros }},
 }
 
 func micros(d time.Duration) uint64 { return uint64(d / time.Microsecond) }

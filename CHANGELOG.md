@@ -7,6 +7,86 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- [s5reverse](cmd/s5reverse) connects two peers over a dedicated mutual
+  TLS session, forwards multiple named TCP and UDP services and restores
+  listeners after a peer restart. The optional [Linux TUN link](cmd/s5reverse/tun.md)
+  carries IPv4 and IPv6 between explicit networks.
+- The [matrix UDP origin](scripts/matrix#one-udp-socket-for-game-ticks-and-voice-handoffs)
+  records arrival spacing and reordering. Game and voice reports separate
+  late replies from ticks skipped before transmission.
+
+- The optional [s5dns forwarder](cmd/s5dns) tries a pinned HTTPS
+  resolver first. On failure it can reach Quad9 through one or two
+  local SOCKS relays. Valid negative answers stay with the primary.
+- The [client SDK](docs/guides/sdk.md) supports explicit routes through
+  two to four authenticated servers, per-application local access
+  and a socket control callback for a selected uplink.
+- The separate [s5session SDK](docs/guides/sdk.md#bidirectional-sessions)
+  provides revocable bidirectional services, loopback TCP forwarding
+  and authenticated reverse SOCKS. It supports shared and isolated
+  streams, path renewal, migration and short in-memory recovery.
+  It requires mutual TLS at dedicated endpoints. The
+  [reverse TCP example](examples/reverse-tcp) connects two hosts without
+  exposing the forwarded port beyond loopback.
+- Live relay diagnostics report RTT, jitter, stalls and UDP path changes.
+  Closing records distinguish native input queue drops, fallback queue
+  limits and expired frames. CONNECT resets include the direction of
+  the failed copy and the socket operation when available.
+- Debug logs can show complete early WebSocket frames per connection.
+  Optional TCP wait reports and Linux per-socket UDP drop counts help
+  distinguish a slow reader from network or queue delays.
+- The [voice handoff benchmark](docs/benchmarks/voice-handoff-2026-12-22.md)
+  measures missed deadlines and reordering after a UDP socket change.
+
+### Changed
+
+- Apply TCP packet size limits, native UDP recovery and bounded fallback
+  queues automatically on shared tunnels. Current peers negotiate
+  two-packet delivery for oversized UDP payloads. Older peers keep
+  stream fallback. No game-specific configuration is required.
+- Use the existing spare connection for predictable UDP socket changes
+  while two-way traffic continues. Ten-second health checks alone no
+  longer trigger extra TCP or TLS handshakes on standby transports.
+- Linux servers request a 4 MiB UDP receive buffer before the first
+  burst (8 MiB as reported by Linux). Clients still request 2 MiB.
+- Update the Go toolchain and keep the pinned ohmyGO development
+  checks outside the runtime module graph.
+
+### Fixed
+
+- Recheck Linux TCP progress before ending a stalled direct CONNECT when
+  the kernel acts late on the configured acknowledgment timeout.
+- Preserve resets on interrupted uploads after a target half-close and
+  distinguish abnormal WebSocket reads from clean completion.
+- Reclaim expired UDP fallback entries on admission. Give each native
+  server queue a temporary 64-packet reserve for short bursts.
+
+- Keep delayed native UDP pieces across bursts of completed pairs. Both
+  peers report incomplete messages at close without increasing the
+  16-message reassembly buffer limit.
+- Drain the last reverse TCP write after FIN, propagate resets, and free
+  half-closed forwards and reverse SOCKS connections on revocation.
+- Recheck intermediate ingresses after failed setup without replaying a
+  pipelined CONNECT. Canceled requests can leave a shared check running.
+  A DoH timeout triggers cleanup of idle connections before the next request.
+- Keep healthy link summaries out of the abnormal journal. Preserve minute
+  counters during simultaneous warnings and detect stalled acknowledgments
+  when Windows continues to queue data.
+- Bound incomplete SOCKS handshakes and half-closed transfers, preserve
+  late UDP replies during an early port retry and retain diagnostic
+  evidence of unclean shutdowns.
+- Reject short WebSocket upgrade and early frame writes. Preserve
+  connection and certificate checks across a change of ingress IP.
+- With `INGRESS_FALLBACKS`, reserve half the handshake budget for checks
+  and a safe retry when the active IP does not answer. Canceled dials no
+  longer trigger ingress probes. Limit silent spares to a 1.25 s greeting,
+  share checks across new requests and pass actual SOCKS results to callers
+  during recovery. A complete outage can be cached for 500 ms.
+- With the default resolver, UDP packets addressed to literal IPs in SOCKS
+  domain headers now bypass a congested DNS queue after the rule check.
+
 ## [2.4.0]
 
 ### Upgrade notes

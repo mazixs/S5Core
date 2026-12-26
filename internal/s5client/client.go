@@ -7,6 +7,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/mazixs/S5Core/internal/quality"
 )
 
 // DefaultConfig returns the client defaults with an empty upstream and credentials.
@@ -51,8 +53,12 @@ func Start(ctx context.Context, cfg Config) (*Client, error) {
 	if cfg.ListenAddr == "" {
 		cfg.ListenAddr = DefaultConfig().ListenAddr
 	}
+	return start(ctx, cfg, nil)
+}
+
+func start(ctx context.Context, cfg Config, via previousHop) (*Client, error) {
 	cfg.WSPins = slices.Clone(cfg.WSPins)
-	params := clientParams{Config: cfg, instance: new(clientState)}
+	params := clientParams{Config: cfg, instance: new(clientState), via: via}
 	if err := prepareConfig(&params); err != nil {
 		return nil, err
 	}
@@ -106,6 +112,7 @@ func (c *Client) Close() error {
 }
 
 type clientState struct {
+	quality      quality.Monitor
 	minutes      minuteCounts
 	tunnels      atomic.Int64
 	spares       prewarmPool

@@ -101,6 +101,10 @@ func TestStartStopsEveryListenerWhenOneFails(t *testing.T) {
 	plainPort, obfsPort := plainPortOf(t, srv), obfsPortOf(t, srv)
 	waitForPort(t, plainPort)
 	waitForPort(t, obfsPort)
+	if srv.ListenerAddr(TransportPlain) != "127.0.0.1:"+plainPort ||
+		srv.ListenerAddr(TransportObfs) != "127.0.0.1:"+obfsPort || srv.WSAddr() != "" {
+		t.Fatal("listener addresses do not match the running transports")
+	}
 
 	// Kill one listener under the server, which is what its serving
 	// goroutine reports as a failure.
@@ -116,6 +120,9 @@ func TestStartStopsEveryListenerWhenOneFails(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Start did not return after one of its listeners died")
+	}
+	if srv.ListenerAddr(TransportPlain) != "" || srv.ListenerAddr(TransportObfs) != "" {
+		t.Fatal("a stopped server still reports a bound listener")
 	}
 
 	if conn, err := net.DialTimeout("tcp", "127.0.0.1:"+plainPort, 2*time.Second); err == nil {

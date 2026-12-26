@@ -1,6 +1,7 @@
 package s5client
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/x509"
@@ -46,6 +47,20 @@ const (
 // Config describes the local SOCKS5 listener and the upstream tunnel.
 // Start uses only the settings supplied by the caller.
 type Config struct {
+	// TunnelControl runs before connect on each upstream TCP and native
+	// UDP socket, including replacements. It follows net.Dialer.Control
+	// semantics. An error aborts that socket. Use literal ingress IPs so
+	// dialing cannot trigger resolver sockets outside this callback.
+	// The SDK caller must handle concurrent invocations. Local SOCKS
+	// listeners and application sockets are outside its scope.
+	TunnelControl func(network, address string, c syscall.RawConn) error `env:"-" json:"-"`
+
+	// LocalAuth requires username/password authentication on a loopback
+	// listener. The callback must be concurrency-safe and return promptly.
+	// Use a separate client for each local security context. Authenticated
+	// UDP clients must announce their bound source port in UDP ASSOCIATE.
+	LocalAuth func(username, password string) bool `env:"-" json:"-"`
+
 	MaxConnections   int    `env:"CLIENT_MAX_CONNECTIONS" envDefault:"1024"`
 	ListenAddr       string `env:"CLIENT_LISTEN_ADDR" envDefault:"127.0.0.1:1080"`
 	ServerAddr       string `env:"SERVER_ADDR" envDefault:""`
@@ -209,10 +224,12 @@ type clientParams struct {
 
 	// rootCAs is WSCAFile after it has been read; unexported, so env.Parse
 	// leaves it alone.
-	instance   *clientState
-	sessionCtx context.Context
-	rootCAs    *x509.CertPool
-	wsDialer   *ws.Dialer
+	instance     *clientState
+	via          previousHop // previous hop, never a direct fallback
+	localUDPPort uint16
+	sessionCtx   context.Context
+	rootCAs      *x509.CertPool
+	wsDialer     *ws.Dialer
 	// policy is the shared decision state built from Transport; transport
 	// is what it chose for this attempt. Both are unexported for the same
 	// reason as rootCAs.
@@ -228,6 +245,10 @@ type clientParams struct {
 	// noFastOpen keeps this attempt off TCP Fast Open whatever FastOpen
 	// says (tfo.go).
 	noFastOpen bool
+	// ingressProbe limits the TCP connect separately from authentication.
+	ingressProbe bool
+	// Only the request starting a shared check can claim its alternate.
+	probeOffer *checkedIngress
 	// deferGreeting leaves the server's reply to a pipelined greeting unread
 	// at dial, for the reader of the CONNECT reply to take.
 	deferGreeting bool
@@ -239,6 +260,8 @@ type clientParams struct {
 	// setup, when set, is the state an association keeps across the tunnels
 	// of its setup (udpSetup).
 	setup tunnelSetup
+	// Offer native extensions only on an actual 0x84 request.
+	requestNativeExtensions bool
 	// awaitUpgrade keeps dialServer on the plain upgrade, see waitingForUpgrade.
 	awaitUpgrade bool
 }
@@ -291,6 +314,12 @@ func prepare(cfg *clientParams) bool {
 }
 
 func prepareConfig(cfg *clientParams) error {
+	if cfg.LocalAuth != nil {
+		addr, err := netip.ParseAddrPort(cfg.ListenAddr)
+		if err != nil || !addr.Addr().IsLoopback() {
+			return errors.New("LocalAuth requires an explicit loopback listener")
+		}
+	}
 	if err := validateClientWireConfig(*cfg); err != nil {
 		return err
 	}
@@ -299,6 +328,11 @@ func prepareConfig(cfg *clientParams) error {
 	}
 	if cfg.ServerAddr == "" {
 		return errors.New("SERVER_ADDR is required")
+	}
+	if cfg.TunnelControl != nil {
+		if err := checkControlledIngress(*cfg); err != nil {
+			return err
+		}
 	}
 	if len(cfg.PSK) != 32 {
 		return errors.New("OBFS_PSK must be exactly 32 bytes")
@@ -433,10 +467,7 @@ func serve(ctx context.Context, listener net.Listener, cfg clientParams, standal
 	counts := &state.minutes
 	var summaries sync.WaitGroup
 	summaries.Go(func() { counts.run(acceptCtx, boot) })
-	if len(cfg.ingressEndpoints) > 0 {
-		cfg.ingress = newIngressPool(acceptCtx, cfg.ingressEndpoints)
-		cfg.ingress.rotate = cfg.IngressRotation
-	}
+	cfg.startIngress(acceptCtx)
 	// The single spare stays on the address it was opened for. With
 	// rotation the next connection will usually choose another address.
 	if !cfg.IngressRotation || len(cfg.ingressEndpoints) == 1 {
@@ -540,7 +571,7 @@ func handleClient(clientConn net.Conn, cfg clientParams, routes *domainMatcher) 
 		return
 	}
 	// Step 1-2: SOCKS5 handshake (read request)
-	connectReq, cmd, destFQDN, err := socks5Handshake(clientConn)
+	connectReq, cmd, destFQDN, err := socks5Handshake(clientConn, cfg.LocalAuth)
 	if errors.Is(err, io.EOF) {
 		// A port check or a scanner: it connected and left without a word.
 		slog.Debug("SOCKS5 handshake failed", "error", err)
@@ -549,6 +580,18 @@ func handleClient(clientConn net.Conn, cfg clientParams, routes *domainMatcher) 
 	if err != nil {
 		slog.Error("SOCKS5 handshake failed", "error", err)
 		return
+	}
+	if cmd == socks5.AssociateCommand && cfg.LocalAuth != nil {
+		port, ok := localAssociationPort(connectReq, addrOf(clientConn.RemoteAddr()))
+		if !ok {
+			refuseLocalRequest(clientConn, replyNotAllowed)
+			return
+		}
+		cfg.localUDPPort = port
+	}
+	if cmd == socks5.AssociateCommand && (cfg.LocalAuth != nil || cfg.via != nil) {
+		// The application's source belongs to the local hop alone.
+		connectReq = []byte{socks5Ver, socks5.AssociateCommand, 0, addrIPv4, 0, 0, 0, 0, 0, 0}
 	}
 	dest := logDest(connectReq, destFQDN)
 
@@ -560,16 +603,16 @@ func handleClient(clientConn net.Conn, cfg clientParams, routes *domainMatcher) 
 	if cmd == socks5.ConnectCommand && !checkRouting(clientConn, destFQDN, routes) {
 		return
 	}
-	if cmd == socks5.ConnectCommand && cfg.OptimisticConnect {
-		connectOptimistically(clientConn, cfg, connectReq, dest)
-		return
-	}
 
 	setupStart := time.Now()
 	// The policy decides the transport and shape of this attempt (plan task
 	// Ф5-7) before the request is built: the command of an association
 	// depends on what is known of the node behind that transport.
 	attempt := cfg.attempt()
+	if cmd == socks5.ConnectCommand && attempt.OptimisticConnect {
+		connectOptimistically(clientConn, attempt, connectReq, dest)
+		return
+	}
 
 	// For UDP Associate, we need to rewrite the command byte to our custom UDPTunnelCommand (0x83)
 	// before sending it through the tunnel, so the server knows to multiplex it over TCP.
@@ -590,7 +633,7 @@ func handleClient(clientConn net.Conn, cfg clientParams, routes *domainMatcher) 
 		// went silent, which is the difference between "the server is
 		// unreachable" and "the server accepted us and never replied".
 		logTunnelFailure(err, dest, cfg)
-		clientConn.Write([]byte{socks5Ver, replyForTunnelError(err), 0x00, 0x01, 0, 0, 0, 0, 0, 0}) //nolint:errcheck
+		refuseLocalRequest(clientConn, replyForTunnelError(err))
 		return
 	}
 	defer obfsConn.Close()
@@ -604,7 +647,7 @@ func handleClient(clientConn net.Conn, cfg clientParams, routes *domainMatcher) 
 	if err != nil {
 		wrapped := &tunnelError{phase: phaseConnectReply, err: err}
 		logTunnelFailure(wrapped, dest, cfg)
-		clientConn.Write([]byte{socks5Ver, replyForTunnelError(wrapped), 0x00, 0x01, 0, 0, 0, 0, 0, 0}) //nolint:errcheck
+		refuseLocalRequest(clientConn, replyForTunnelError(wrapped))
 		return
 	}
 	// The tunnel is up: relayed traffic must not inherit the setup deadline.
@@ -615,7 +658,7 @@ func handleClient(clientConn net.Conn, cfg clientParams, routes *domainMatcher) 
 	}
 
 	// Forward CONNECT response to client
-	if _, err := clientConn.Write(connectResp); err != nil {
+	if !writeLocalReply(clientConn, connectResp) {
 		return
 	}
 
@@ -632,6 +675,7 @@ func handleClient(clientConn net.Conn, cfg clientParams, routes *domainMatcher) 
 	defer tunnels.Add(-1)
 	relayStart := time.Now()
 	tunnelReady(obfsConn, relayStart.Sub(setupStart))
+	defer cfg.watchTCP(obfsConn, "tunnel_tcp")()
 	r := relayAfter(clientConn, obfsConn, nil)
 	logRelayEnd(obfs.LogIDOf(obfsConn), dest, cfg, relayStart.Sub(setupStart), relayStart, r)
 }
@@ -653,7 +697,18 @@ func logRelayEnd(id, dest string, cfg clientParams, setup time.Duration, relaySt
 	}
 	closedBy := relayClosedBy(first, r.firstUp)
 	cfg.state().minutes.tcpClosed(closedBy)
-	logTCPClosed(id, dest, cfg, setup, time.Since(relayStart), r.up.n, r.down.n, closedBy, first.err)
+	var extra []any
+	if closedBy == closedByTunnelError && cfg.usesWS() {
+		op := "write"
+		if first.reading {
+			op = "read"
+		}
+		extra = append(extra, "relay_op", op)
+		if ws.IsAbnormalClosure(first.err) {
+			extra = append(extra, "ws_close", 1006)
+		}
+	}
+	logTCPClosed(id, dest, cfg, setup, time.Since(relayStart), r.up.n, r.down.n, closedBy, first.err, extra...)
 }
 
 // relayResult is how a relay ended.
@@ -823,20 +878,36 @@ func endWrite(c net.Conn) {
 			return
 		}
 	}
-	c.Close() //nolint:errcheck
+	if err := c.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		slog.Debug("Failed to close stream after half-close failed", "error", err)
+	}
+}
+
+type localAuth func(username, password string) bool
+
+func (verify localAuth) Valid(user, password string) bool {
+	return user != "" && password != "" && verify(user, password)
 }
 
 // socks5Handshake reads the SOCKS5 greeting and request from the client.
 // Returns the raw request bytes, the command type, parsed destination FQDN, and any error.
-func socks5Handshake(clientConn net.Conn) (req []byte, cmd byte, destFQDN string, err error) {
+func socks5Handshake(clientConn net.Conn, verify localAuth) (req []byte, cmd byte, destFQDN string, err error) {
+	var auth socks5.Authenticator = socks5.NoAuthAuthenticator{}
+	if verify != nil {
+		auth = socks5.UserPassAuthenticator{Credentials: verify}
+	}
 	// Read SOCKS5 greeting exactly to avoid relying on packet boundaries.
-	if err := readSocks5Greeting(clientConn); err != nil {
+	if err := readSocks5Greeting(clientConn, auth.GetCode()); err != nil {
+		if errors.Is(err, socks5.ErrNoSupportedAuth) {
+			if _, writeErr := clientConn.Write([]byte{socks5Ver, 0xff}); writeErr != nil {
+				err = errors.Join(err, writeErr)
+			}
+		}
 		return nil, 0, "", fmt.Errorf("invalid SOCKS5 greeting: %w", err)
 	}
 
-	// Respond: no auth required locally
-	if _, err := clientConn.Write([]byte{socks5Ver, socks5Success}); err != nil {
-		return nil, 0, "", fmt.Errorf("failed to send greeting response: %w", err)
+	if _, err := auth.Authenticate(clientConn, clientConn, ""); err != nil {
+		return nil, 0, "", fmt.Errorf("local SOCKS5 authentication: %w", err)
 	}
 
 	// Read SOCKS5 request exactly to avoid partial-read stalls and truncation.
@@ -846,11 +917,42 @@ func socks5Handshake(clientConn net.Conn) (req []byte, cmd byte, destFQDN string
 	}
 
 	if cmd != socks5.ConnectCommand && cmd != socks5.AssociateCommand {
-		_, _ = clientConn.Write([]byte{socks5Ver, socks5CmdNotSup, 0x00, 0x01, 0, 0, 0, 0, 0, 0}) // Command not supported
+		refuseLocalRequest(clientConn, socks5CmdNotSup)
 		return nil, 0, "", fmt.Errorf("unsupported command: %d", cmd)
 	}
 
 	return req, cmd, destFQDN, nil
+}
+
+// Tunnel setup can outlast the initial SOCKS deadline. Bound the small
+// reply separately and let the established stream run without that limit.
+func writeLocalReply(c net.Conn, reply []byte) bool {
+	if err := c.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		slog.Debug("Failed to bound local SOCKS reply", "error", err)
+		return false
+	}
+	n, err := c.Write(reply)
+	if err == nil && n != len(reply) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		slog.Debug("Failed to send local SOCKS reply", "error", err)
+		return false
+	}
+	if err := c.SetWriteDeadline(time.Time{}); err != nil {
+		// The application can leave immediately after reading the entire
+		// reply. The tunnel was established and still needs its normal FIN.
+		if errors.Is(err, io.ErrClosedPipe) || errors.Is(err, net.ErrClosed) {
+			return true
+		}
+		slog.Debug("Failed to clear local SOCKS reply deadline", "error", err)
+		return false
+	}
+	return true
+}
+
+func refuseLocalRequest(c net.Conn, code byte) {
+	writeLocalReply(c, []byte{socks5Ver, code, 0, addrIPv4, 0, 0, 0, 0, 0, 0})
 }
 
 // checkRouting verifies if the destination domain should be routed through the tunnel.
@@ -865,7 +967,7 @@ func checkRouting(clientConn net.Conn, destFQDN string, routes *domainMatcher) b
 	}
 
 	slog.Info("Domain not in route list, rejecting", "domain", destFQDN)
-	clientConn.Write([]byte{socks5Ver, replyNotAllowed, 0x00, 0x01, 0, 0, 0, 0, 0, 0}) //nolint:errcheck
+	refuseLocalRequest(clientConn, replyNotAllowed)
 	return false
 }
 
@@ -894,8 +996,8 @@ const (
 type tunnelError struct {
 	phase tunnelPhase
 	err   error
-	// beforeRequest marks an outer dial failure before application bytes
-	// could have been sent to this ingress.
+	// beforeRequest marks a failure before any application request could
+	// reach this ingress, including an unanswered method negotiation.
 	beforeRequest bool
 	// retryable: the setup may be repeated on a fresh transport without the
 	// application or the transport policy hearing of it (mayRetry).
@@ -1131,6 +1233,13 @@ func dialTransport(ctx context.Context, cfg clientParams) (net.Conn, error) {
 // that waits for the 101; with a deferred greeting the tunnel is a
 // replayConn, which does the same where the greeting is read.
 func dialObfsTunnel(cfg clientParams, connectReq []byte) (net.Conn, error) {
+	// Reserve time for checking backup IPs and retrying a silent dial.
+	// Only the first attempt uses this local limit.
+	if cfg.ingress != nil && !cfg.ingress.rotate {
+		if half := cfg.HandshakeTimeout / 2; half > 0 && (cfg.DialTimeout <= 0 || cfg.DialTimeout > half) {
+			cfg.DialTimeout = half
+		}
+	}
 	var spare *takenSpare
 	conn, again, err := handshakeTunnel(cfg, connectReq, func(cfg clientParams) (net.Conn, bool, error) {
 		c, onSpare, err := cfg.state().spares.take(cfg)
@@ -1207,12 +1316,20 @@ func handshakeTunnel(cfg clientParams, connectReq []byte, open func(clientParams
 	}
 	// Here, after the spare and the early upgrade are told apart by their
 	// type, and before anything is sent.
+	spare, _ := serverConn.(*takenSpare)
 	serverConn = diagnostics.ObserveConn(serverConn, "outer", string(cfg.effectiveTransport()))
 
 	// Every read below is covered by one deadline. It is cleared by the caller
 	// once the CONNECT reply has arrived, so it bounds setup and nothing else.
 	if cfg.HandshakeTimeout > 0 {
-		if err := serverConn.SetDeadline(setupStart.Add(cfg.HandshakeTimeout)); err != nil {
+		deadline := setupStart.Add(cfg.HandshakeTimeout)
+		if spare != nil && cfg.ingress != nil && !cfg.ingress.rotate && cfg.HandshakeTimeout > ingressConnectTimeout {
+			// A silent spare skipped the TCP connect limit. Bound just its first
+			// greeting so a failed path leaves time for the configured backups.
+			spare.setupDeadline = deadline
+			deadline = setupStart.Add(ingressConnectTimeout)
+		}
+		if err := serverConn.SetDeadline(deadline); err != nil {
 			serverConn.Close()
 			return nil, onSpare, &tunnelError{phase: phaseDial, err: fmt.Errorf("failed to set handshake deadline: %w", err)}
 		}
@@ -1248,9 +1365,15 @@ func handshakeTunnel(cfg clientParams, connectReq []byte, open func(clientParams
 		}
 	}
 
-	method, err := readServerGreeting(obfsConn)
+	method, err := spare.readGreeting(obfsConn)
 	if err != nil {
 		obfsConn.Close()
+		if cfg.ProxyUser != "" && isTimeout(err) {
+			// Only the method list was sent. Pipelined requests never qualify.
+			if failure, ok := errors.AsType[*tunnelError](err); ok && failure.phase == phaseGreeting {
+				failure.beforeRequest = true
+			}
+		}
 		return nil, onSpare, err
 	}
 
@@ -1328,7 +1451,11 @@ func wrapTunnel(serverConn net.Conn, cfg clientParams) (net.Conn, error) {
 			Transport: string(cfg.effectiveTransport()),
 		},
 	}
-	return obfs.NewClientConnWithOptions(serverConn, obfsCfg, obfs.ConnOptions{OnAdviceDetails: adviceFor(cfg)})
+	opts := obfs.ConnOptions{OnAdviceDetails: adviceFor(cfg)}
+	if cfg.requestNativeExtensions {
+		opts.RequestCapabilities = obfs.CapShortUDPQueue | obfs.CapUDPPair
+	}
+	return obfs.NewClientConnWithOptions(serverConn, obfsCfg, opts)
 }
 
 func buildUserPassAuthPacket(user, pass string) []byte {
@@ -1362,7 +1489,7 @@ func readUserPassAuthResponse(conn io.Reader) error {
 	return nil
 }
 
-func readSocks5Greeting(r io.Reader) error {
+func readSocks5Greeting(r io.Reader, method byte) error {
 	var header [2]byte
 	if _, err := io.ReadFull(r, header[:]); err != nil {
 		return err
@@ -1379,6 +1506,9 @@ func readSocks5Greeting(r io.Reader) error {
 	methods := make([]byte, methodsLen)
 	if _, err := io.ReadFull(r, methods); err != nil {
 		return err
+	}
+	if bytes.IndexByte(methods, method) < 0 {
+		return socks5.ErrNoSupportedAuth
 	}
 	return nil
 }

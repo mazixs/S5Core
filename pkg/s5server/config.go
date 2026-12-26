@@ -181,6 +181,9 @@ type ServerOptions struct {
 	WSEarlyData string
 	// UDPDiagnosticsInterval enables per-association UDP reports when nonzero.
 	UDPDiagnosticsInterval time.Duration
+	// KnownExitIPs enables a diagnostic for traffic arriving from another
+	// exit. Comma-separated literal IPs. No routing or access decisions.
+	KnownExitIPs string
 }
 
 // DefaultConfig returns a configuration with sensible defaults.
@@ -209,6 +212,9 @@ func ValidateConfig(cfg Config) error {
 
 // ValidateConfigWithOptions also validates the additional server settings.
 func ValidateConfigWithOptions(cfg Config, opts ServerOptions) error {
+	if _, err := parseKnownExits(opts.KnownExitIPs); err != nil {
+		return err
+	}
 	if opts.EgressIP != "" {
 		ip := net.ParseIP(opts.EgressIP)
 		if ip == nil || ip.IsUnspecified() || ip.IsMulticast() || ip.Equal(net.IPv4bcast) {
@@ -276,8 +282,8 @@ func ValidateConfigWithOptions(cfg Config, opts ServerOptions) error {
 		}
 	}
 	if cfg.WSEnabled {
-		if cfg.WSCertFile == "" || cfg.WSKeyFile == "" {
-			return fmt.Errorf("WS_CERT_FILE and WS_KEY_FILE are required when WS_ENABLED is true")
+		if err := tlsdecoy.ValidateEndpoint(cfg.WSAddr, cfg.WSCertFile, cfg.WSKeyFile); err != nil {
+			return err
 		}
 		if cfg.WSMinFrame < 0 || cfg.WSMaxFrame < 0 {
 			return fmt.Errorf("WS_MIN_FRAME and WS_MAX_FRAME must be >= 0")

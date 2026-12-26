@@ -5,6 +5,7 @@
 package ws
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -124,6 +125,14 @@ func (c *Conn) readError(err error) error {
 		return fmt.Errorf("ws: %w", err)
 	}
 	return err
+}
+
+// IsAbnormalClosure reports Gorilla's synthetic 1006 for a socket that
+// ended without a WebSocket close frame. It says nothing about which peer
+// or network hop interrupted the stream.
+func IsAbnormalClosure(err error) bool {
+	closeErr, ok := errors.AsType[*websocket.CloseError](err)
+	return ok && closeErr.Code == websocket.CloseAbnormalClosure
 }
 
 // Write implements net.Conn.Write.

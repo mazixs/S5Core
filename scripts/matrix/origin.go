@@ -25,13 +25,15 @@ var (
 )
 
 type origin struct {
-	HTTP    string `json:"http"`
-	HTTPS   string `json:"https"`
-	H3      string `json:"h3"`
-	TCPEcho string `json:"tcp_echo"`
-	UDPEcho string `json:"udp_echo"`
-	CertPEM string `json:"cert_pem"`
-	roots   *x509.CertPool
+	HTTP     string `json:"http,omitempty"`
+	HTTPS    string `json:"https,omitempty"`
+	H3       string `json:"h3,omitempty"`
+	TCPEcho  string `json:"tcp_echo,omitempty"`
+	UDPEcho  string `json:"udp_echo"`
+	QUICEcho string `json:"quic_echo,omitempty"`
+	CertPEM  string `json:"cert_pem,omitempty"`
+	UDPOnly  bool   `json:"udp_only,omitempty"`
+	roots    *x509.CertPool
 }
 
 // allowed admits loopback and the listed sources; a public origin must not
@@ -70,14 +72,22 @@ func (l filteredListener) Accept() (net.Conn, error) {
 	}
 }
 
+// Expose only the filtered read path. Embedding *net.UDPConn also exposes
+// batch reads that skip ReadFrom when quic-go enables its fast path.
+type bufferedPackets interface {
+	net.PacketConn
+	SetReadBuffer(int) error
+	SetWriteBuffer(int) error
+}
+
 type filteredPacketConn struct {
-	*net.UDPConn
+	bufferedPackets
 	allow allowed
 }
 
 func (c filteredPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 	for {
-		n, a, err := c.UDPConn.ReadFrom(b)
+		n, a, err := c.bufferedPackets.ReadFrom(b)
 		if err != nil || c.allow.ok(a) {
 			return n, a, err
 		}
@@ -89,6 +99,9 @@ func loadOrigin(path string) *origin {
 	must(err)
 	o := &origin{}
 	must(json.Unmarshal(b, o))
+	if o.UDPOnly {
+		return o
+	}
 	o.roots = x509.NewCertPool()
 	if !o.roots.AppendCertsFromPEM([]byte(o.CertPEM)) {
 		panic("origin file has no certificate")
@@ -114,7 +127,7 @@ func mux() *http.ServeMux {
 	return m
 }
 
-func startOrigin(ip net.IP, allow allowed) *origin {
+func startOrigin(ip net.IP, allow allowed, datagrams bool) *origin {
 	cert, pool, certPEM := stand.SelfSigned(ip)
 	o := &origin{roots: pool, CertPEM: certPEM}
 	tcp := func() net.Listener {
@@ -147,6 +160,14 @@ func startOrigin(ip net.IP, allow allowed) *origin {
 	h3 := &http3.Server{Handler: mux(), TLSConfig: http3.ConfigureTLSConfig(&tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13})}
 	go func() { _ = h3.Serve(filteredPacketConn{pc, allow}) }()
 
+	if datagrams {
+		q := filteredPacketConn{udp(), allow}
+		o.QUICEcho = q.LocalAddr().String()
+		l, err := listenTicks(q, cert)
+		must(err)
+		go echoTicks(l)
+	}
+
 	tl := tcp()
 	o.TCPEcho = tl.Addr().String()
 	go func() {
@@ -159,8 +180,18 @@ func startOrigin(ip net.IP, allow allowed) *origin {
 		}
 	}()
 
-	ue := udp()
-	o.UDPEcho = ue.LocalAddr().String()
+	o.UDPEcho = startUDPEcho(udp(), allow, false)
+	return o
+}
+
+type echoSocket interface {
+	LocalAddr() net.Addr
+	ReadFromUDPAddrPort([]byte) (int, netip.AddrPort, error)
+	WriteToUDPAddrPort([]byte, netip.AddrPort) (int, error)
+}
+
+func startUDPEcho(ue echoSocket, allow allowed, timed bool) string {
+	epoch := time.Now()
 	go func() {
 		b := make([]byte, 65535)
 		for {
@@ -169,11 +200,14 @@ func startOrigin(ip net.IP, allow allowed) *origin {
 				return
 			}
 			if allow.ok(net.UDPAddrFromAddrPort(a)) {
+				if timed {
+					stampTick(b[:n], time.Since(epoch))
+				}
 				_, _ = ue.WriteToUDPAddrPort(b[:n], a)
 			}
 		}
 	}()
-	return o
+	return ue.LocalAddr().String()
 }
 
 func must(err error) {

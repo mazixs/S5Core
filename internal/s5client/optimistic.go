@@ -30,13 +30,12 @@ func (e *refusedError) Error() string { return fmt.Sprintf("CONNECT refused: 0x%
 // The reply is read where the downstream starts. A refusal or a failed setup
 // can no longer be a reply code, so the application gets a reset, and the log
 // and the minute counters say what they say without this.
-func connectOptimistically(clientConn net.Conn, cfg clientParams, req []byte, dest string) {
+func connectOptimistically(clientConn net.Conn, attempt clientParams, req []byte, dest string) {
 	setupStart := time.Now()
-	if _, err := clientConn.Write(optimisticReply); err != nil {
+	if !writeLocalReply(clientConn, optimisticReply) {
 		return
 	}
 
-	attempt := cfg.attempt()
 	attempt.deferGreeting = true
 	obfsConn, cfg, err := dialAttempt(attempt, req)
 	if err != nil {
@@ -49,6 +48,7 @@ func connectOptimistically(clientConn net.Conn, cfg clientParams, req []byte, de
 	// Written by the downstream before relayAfter returns.
 	var replyAt time.Time
 	var established bool
+	var stopQuality func()
 	tunnels := &cfg.state().tunnels
 	r := relayAfter(clientConn, obfsConn, func() error {
 		code, err := awaitConnectReply(obfsConn, cfg)
@@ -62,6 +62,7 @@ func connectOptimistically(clientConn net.Conn, cfg clientParams, req []byte, de
 		established = true
 		tunnels.Add(1)
 		tunnelReady(obfsConn, replyAt.Sub(setupStart))
+		stopQuality = cfg.watchTCP(obfsConn, "tunnel_tcp")
 		// The handshake deadline has bounded the upstream's writes too; both
 		// transports take a deadline change while another goroutine writes.
 		clearDeadline(obfsConn)
@@ -70,6 +71,7 @@ func connectOptimistically(clientConn net.Conn, cfg clientParams, req []byte, de
 		return nil
 	})
 	if established {
+		stopQuality()
 		tunnels.Add(-1)
 	}
 

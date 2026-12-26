@@ -150,6 +150,29 @@ is on disk. The full gate that CI runs is `./scripts/pre-commit.sh`. The
 runner, without `-race`, so the `*_windows` code and tests run on every pull
 request.
 
+### Go audit
+
+Run `sh scripts/ohmygo.sh` for the pinned [ohmyGO](https://github.com/boracomet/ohmyGO)
+audit. Its default run checks both source trees, including directories
+named after ignored binaries, and skips local archives under `bench/`.
+Arguments go directly to the upstream tool. Review warnings separately
+from blocking findings. The three
+file-specific exceptions are documented in `.ohmygo/project.json`.
+
+The root `go test ./...` and `golangci-lint run ./...` stop at module
+boundaries. Run the measurement module checks from its own directory as well.
+
+```sh
+(cd scripts/matrix && go test -race ./... && golangci-lint run --max-same-issues 0 ./...)
+```
+Run `sh scripts/ohmygo.sh doctor` to check the local Go tools. Use
+`sh scripts/ohmygo.sh gate` in a clean checkout for the upstream checks.
+The gate scans the entire directory, including any local benchmark copies.
+The repository CI script also checks the matrix module and non-Go tooling.
+
+To install the corresponding agent skill for this checkout, run
+`sh scripts/ohmygo.sh install --project .` once. The skill stays local.
+
 ### Helper Scripts
 
 We provide practical helper scripts in the `scripts/` directory to help you test and manage the proxy:
@@ -240,24 +263,37 @@ What the script does:
 - installs split default routes (`0.0.0.0/1` and `128.0.0.0/1`) so all other IPv4 traffic goes into the tunnel;
 - removes the ordinary default route during the session and restores it on `stop`.
 
-This keeps the obfuscation intact: `tun2socks` talks only to local `s5client`, and only `s5client` talks to the remote obfuscated port.
+At startup and on `status`, the helper checks which route Windows would
+select for each remote ingress, including backups and preexisting routes.
+`uplink` counts matches with the saved interface and gateway. `other`
+can indicate an intentional second VPN or an unexpected route. `unknown`
+means the check could not establish a path. A confirmed `own-tunnel`
+route points back into this same adapter and rolls back startup. A later
+status check only reports the problem. The counts describe local routing,
+not the reachability of the remote service.
 
-#### Latency in a full tunnel: `ping` does not measure it
+#### Measuring full-tunnel latency
 
-While a full tunnel is up, `ping` to any address answers in 0.1-1 ms, including
-addresses that do not exist: the ICMP echo is answered by the network stack
-inside `tun2socks` and never enters the tunnel, and SOCKS5 carries no ICMP. Seen
-on `tun2socks` 2.7.0 on Linux; the Windows build was not checked. An
-application that picks a region or a server by ICMP sees every choice equally
-close and picks at random.
+An ICMP echo routed into tun2socks can get a local reply even when the
+destination is unreachable. This was observed on Linux with v2.7.0. In an
+[isolated Windows test](../benchmarks/windows-client-2026-12-22.md#which-stack-answers-ping),
+the same version's network stack answered all nine IPv4 and three IPv6
+requests without a network uplink. The standard CLI has no switch to
+suppress these replies. Check the route first. A local reply cannot
+distinguish a nearby region from a distant one.
 
-What does measure the path:
+- For an HTTPS endpoint you control, use a small known response. In
+  PowerShell, `curl.exe -fsS -w '\n%{time_starttransfer}\n' https://host/`
+  prints the body and time to first byte in seconds. Check the body.
+  The local stack can complete the TCP handshake before the remote host
+  responds. Time to first byte also includes server processing.
+- In the [server journal](../design/observability-policy.md), compare
+  `dial_ms` for the server-to-target connection with `first_byte_ms` for
+  the first reply.
+- A ping to an ingress pinned outside the tunnel measures only that leg.
+  For UDP, use a timestamped application echo through the same route as
+  the game and count missed deadlines as well as loss.
 
-- the time to the first byte through the tunnel: `curl -o /dev/null -s -w '%{time_starttransfer}\n' https://host/` (it has to come from the target; the TCP handshake with the application may be completed locally by `tun2socks`, so the connect time is not a measure either);
-- the server's session journal: `dial_ms` is the server's own connect to the
-  target, `first_byte_ms` the wait for its first answer
-  ([observability policy](../design/observability-policy.md));
-- `ping` to the server's own address, which the script pins outside the
-  tunnel, gives the path to the server and nothing past it.
+For intermittent failures see [collecting a network incident](network-incidents.md).
 
 [Documentation index](../README.md) · [Project home](../../README.md)

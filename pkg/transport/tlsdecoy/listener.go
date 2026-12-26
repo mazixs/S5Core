@@ -8,9 +8,11 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	stdpath "path"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -18,8 +20,8 @@ import (
 	"github.com/mazixs/S5Core/pkg/transport/ws"
 )
 
-// Listener is a net.Listener that accepts WebSocket connections over TLS
-// while serving a decoy HTTP site on all other paths.
+// Listener accepts WebSocket connections over TLS or on an explicit
+// loopback backend. Other paths serve the configured HTTP site.
 type Listener struct {
 	tlsListener net.Listener
 	conns       chan net.Conn
@@ -145,8 +147,24 @@ func registrable(pattern string) (err error) {
 	return nil
 }
 
-// NewListener creates a TLS listener that serves a decoy site and upgrades
-// WebSocket connections on the configured path.
+// ValidateEndpoint permits a certificate-free backend only on a literal
+// loopback IP. Never resolve a name to decide whether plaintext is safe.
+func ValidateEndpoint(addr, cert, key string) error {
+	if cert != "" && key != "" {
+		return nil
+	}
+	if cert != "" || key != "" {
+		return errors.New("WS_CERT_FILE and WS_KEY_FILE must be configured together")
+	}
+	ap, err := netip.ParseAddrPort(addr)
+	if err != nil || ap.Addr().Zone() != "" || !ap.Addr().IsLoopback() {
+		return errors.New("WS_CERT_FILE and WS_KEY_FILE are required unless WS_ADDR explicitly binds a loopback IP and port")
+	}
+	return nil
+}
+
+// NewListener upgrades WebSockets on the configured path. Omit both
+// certificate files only behind a trusted TLS proxy on the same host.
 func NewListener(cfg Config) (*Listener, error) {
 	return NewListenerWithEarlyData(cfg, false)
 }
@@ -162,6 +180,8 @@ type ListenerOptions struct {
 	// OnTLSHandshakeFailure runs once per handshake failure reported by net/http.
 	// It may run concurrently and must return promptly.
 	OnTLSHandshakeFailure func()
+	// Control runs on the underlying TCP socket before bind.
+	Control func(network, address string, raw syscall.RawConn) error
 }
 
 // NewListenerWithOptions starts the listener with the supplied options.
@@ -170,34 +190,42 @@ func NewListenerWithOptions(cfg Config, opts ListenerOptions) (*Listener, error)
 		return nil, err
 	}
 
-	tlsConf := &tls.Config{
-		MinVersion: tls.VersionTLS13,
+	if err := ValidateEndpoint(cfg.Addr, cfg.CertFile, cfg.KeyFile); err != nil {
+		return nil, err
 	}
-
-	cert, err := tls.LoadX509KeyPair(cfg.CertFile, cfg.KeyFile)
+	decoy, err := newDecoyHandler(cfg)
 	if err != nil {
-		return nil, fmt.Errorf("tlsdecoy: failed to load certificates: %w", err)
+		return nil, err
 	}
-	tlsConf.Certificates = []tls.Certificate{cert}
-
-	plainListener, err := net.Listen("tcp", cfg.Addr)
+	var tlsConf *tls.Config
+	if cfg.CertFile != "" {
+		cert, err := tls.LoadX509KeyPair(cfg.CertFile, cfg.KeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("tlsdecoy: failed to load certificates: %w", err)
+		}
+		tlsConf = &tls.Config{
+			MinVersion:   tls.VersionTLS13,
+			Certificates: []tls.Certificate{cert},
+			NextProtos:   []string{"http/1.1"},
+		}
+	}
+	lc := net.ListenConfig{Control: opts.Control}
+	listener, err := lc.Listen(context.Background(), "tcp", cfg.Addr)
 	if err != nil {
 		return nil, fmt.Errorf("tlsdecoy: failed to listen: %w", err)
 	}
-	tlsListener := tls.NewListener(plainListener, tlsConf)
+	protocol := "HTTP"
+	if tlsConf != nil {
+		listener = tls.NewListener(listener, tlsConf)
+		protocol = "TLS"
+	}
 
 	l := &Listener{
-		tlsListener: tlsListener,
+		tlsListener: listener,
 		conns:       make(chan net.Conn, handoverCapacity),
 		pending:     make(chan struct{}, handoverCapacity),
 		done:        make(chan struct{}),
 		upgrader:    ws.NewUpgraderWithEarlyData(ws.UpgraderOpts{Path: cfg.WSPath, Subprotocols: cfg.Subprotocols, WriteBufferSize: cfg.MaxFrame}, opts.EarlyData),
-	}
-
-	decoy, err := newDecoyHandler(cfg)
-	if err != nil {
-		_ = tlsListener.Close()
-		return nil, err
 	}
 
 	mux := http.NewServeMux()
@@ -231,12 +259,12 @@ func NewListenerWithOptions(cfg Config, opts ListenerOptions) (*Listener, error)
 	}
 
 	go func() {
-		if err := l.server.Serve(tlsListener); !errors.Is(err, http.ErrServerClosed) {
+		if err := l.server.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
 			l.handlersMu.Lock()
 			select {
 			case <-l.done:
 			default:
-				l.serveErr = fmt.Errorf("tlsdecoy: serving TLS: %w", err)
+				l.serveErr = fmt.Errorf("tlsdecoy: serving %s: %w", protocol, err)
 			}
 			l.handlersMu.Unlock()
 			_ = l.Close()

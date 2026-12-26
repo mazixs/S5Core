@@ -195,12 +195,18 @@ type nativeRig struct {
 
 func newNativeRig(t *testing.T) *nativeRig {
 	t.Helper()
+	return newRigWithExtensions(t, false)
+}
+
+func newRigWithExtensions(t *testing.T, enabled bool) *nativeRig {
+	t.Helper()
 	addr, cfg, front := startHopServer(t)
 	hop := newNativeHop(t, front, cfg)
 	target := newStreamer(t)
 
 	clientCfg := clientParams{ServerAddr: addr, PSK: cfg.ObfsPSK, MTU: 1400, MaxPadding: 32, Transport: "obfs", UDPNative: true, HandshakeTimeout: 3 * time.Second, OptimisticConnect: true}
 	req := []byte{5, socks5.UDPNativeCommand, 0, 1, 0, 0, 0, 0, 0, 0}
+	clientCfg.requestNativeExtensions = enabled
 	stream, _, err := dialAttempt(clientCfg.attempt(), req)
 	if err != nil {
 		t.Fatal(err)
@@ -631,11 +637,28 @@ func TestAnICMPErrorDoesNotEndNativeUDP(t *testing.T) {
 	}
 }
 
+func TestNegotiatedPairKeepsOrdinaryIPDatagramsOffTCP(t *testing.T) {
+	t.Parallel()
+	r := newRigWithExtensions(t, true)
+	r.verified()
+	rd, wr := r.control.read.Load(), r.control.written.Load()
+	for _, size := range []int{1365, 1400, 1472, 1490, 1491} {
+		tag := "echo" + strconv.Itoa(size)
+		r.send(strings.Repeat("x", size-len(tag)) + tag)
+		if !r.await(tag, 3*time.Second) {
+			t.Fatalf("missing echo for %d", size)
+		}
+		up, down := r.control.written.Load() > wr, r.control.read.Load() > rd
+		if up != (size > 1490) || down != (size > 1490) {
+			t.Fatalf("payload %d stream up=%v down=%v", size, up, down)
+		}
+	}
+}
+
 // The limit of native end to end (docs/veil-spec.md, 10.7). Loopback carries
 // the whole range, so the limit is at least MaxWire-8: a datagram that fits it
-// goes native both ways, a longer one is dropped rather than sent by the
-// control connection, and from the eighth on the long ones use 0x83.
-func TestADatagramPastTheLimitIsDroppedUntilTheEighth(t *testing.T) {
+// goes native both ways, a longer one goes by the control connection.
+func TestFirstDatagramPastTheLimitGoesByTunnel(t *testing.T) {
 	t.Parallel()
 	r := newNativeRig(t)
 	r.verified()
@@ -652,15 +675,12 @@ func TestADatagramPastTheLimitIsDroppedUntilTheEighth(t *testing.T) {
 	}
 
 	long := nativeudp.MaxWire - overhead - header + 1
-	for i := 1; i < nativeOversizeDrops; i++ {
-		r.send(payload(long, "long"+strconv.Itoa(i)))
-	}
-	r.send(payload(long, "last"))
-	if r.await("last", 300*time.Millisecond) || r.control.written.Load() != wr {
-		t.Fatal("a datagram past the limit was not dropped")
-	}
-	r.send(payload(long, "after"))
-	if !r.await("after", 3*time.Second) || r.control.written.Load() == wr || r.control.read.Load() == rd {
-		t.Fatal("the datagram after the eighth did not go by 0x83 both ways")
+	for i := range 12 {
+		tag := "long" + strconv.Itoa(i)
+		r.send(payload(long, tag))
+		if !r.await(tag, 3*time.Second) || r.control.written.Load() <= wr || r.control.read.Load() <= rd {
+			t.Fatalf("oversized datagram %d did not use 0x83 both ways", i)
+		}
+		rd, wr = r.control.read.Load(), r.control.written.Load()
 	}
 }

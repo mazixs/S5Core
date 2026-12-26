@@ -9,12 +9,11 @@ import (
 
 // Internal protocol tests can assemble attempts directly without starting a listener.
 var (
-	minutes      = &defaultState.minutes
-	spares       = &defaultState.spares
-	noNative     = &defaultState.noNative
-	noFastOpenAt = &defaultState.noFastOpenAt
-	earlyData    = &defaultState.earlyData
-	earlyFailed  = &defaultState.earlyFailed
+	minutes     = &defaultState.minutes
+	spares      = &defaultState.spares
+	noNative    = &defaultState.noNative
+	earlyData   = &defaultState.earlyData
+	earlyFailed = &defaultState.earlyFailed
 )
 
 func TestSDKDefaultsMatchCLI(t *testing.T) {

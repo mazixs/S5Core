@@ -193,8 +193,7 @@ func (s *Server) authenticate(conn io.Writer, bufConn io.Reader, source, identit
 		}
 	}
 	if identity != "" && !allowed {
-		s.config.Logger.Debug("socks: the tunnel identity may no longer connect",
-			"identity", identity)
+		s.config.Logger.Debug("socks: the tunnel identity may no longer connect")
 		identity = ""
 	}
 

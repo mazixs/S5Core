@@ -1,0 +1,97 @@
+# UDP socket replacement during continuous traffic
+
+The matrix case `game/voice-50hz-120b` sends a numbered 120-byte
+datagram every 20 ms. Once a minute it opens a new association and
+keeps reading the old one for two seconds. A planned switch does not
+count as an outage. A closed control connection or stalled stream at
+a switch still counts. The echo check uses the origin address, sequence
+number and timestamp.
+
+Run this example from `scripts/matrix` on an isolated test network with
+a permitted echo origin. It covers four replacements. Omit `-socks`
+for a direct-only run. Set `-control=false` to disable the simultaneous
+direct control when a direct route is inappropriate.
+
+```sh
+go run . -origin origin.json -socks 127.0.0.1:1080 \
+  -only =game/voice-50hz-120b -scale 0.069 \
+  -scenario-timeout 295s -out voice.json
+```
+
+- `voice_switch_*` covers the first five seconds of each scheduled
+  replacement. `voice_steady_*` covers the rest, excluding the first five
+  seconds of initial startup. Overall loss and latency include startup.
+- These windows use the time from the scheduled tick to its echo,
+  including local scheduling and socket setup. `miss100_pct` includes
+  missing ticks and echoes later than 100 ms. `lost` and `reordered`
+  are counts. Check `ticks` before comparing short runs.
+- The per-switch lists `voice_first_echo_ms` and `voice_missed_ticks`
+  show the first reply to any tick in the window and total missed
+  deadlines. A missing reply for the whole window gives -1. The
+  `ctl_` prefix marks a simultaneous direct control.
+- There is no audio, codec, jitter buffer or retransmission feedback.
+  These numbers describe transport delay. They cannot establish
+  speech quality or an application's NACK rate.
+
+## Isolated comparison
+
+Four Linux network namespaces held the application, a router, the
+S5Core peer and an echo origin. Mihomo v1.19.35 forwarded the application
+socket to a local SOCKS5 client. Both directions had 36 ms of added
+delay. There was no route to the Internet. S5Core used member
+authentication, native UDP and prewarming with normal SOCKS replies.
+The baseline used the client from `ab85f1f`. The candidate added the
+scheduled spare. Both used the same server.
+
+Start the exchanges only after a successful TCP echo through the proxy.
+A preliminary obfs run starting half a second after launching Mihomo
+had an idle TCP EOF and six missing startup packets. The client saw its
+first UDP association about 120 ms after the schedule started. There is
+no attribution of those six packets to the tunnel. All four runs below
+used the readiness check and a 12-second wait after it.
+
+Each row covers 12,420 echoes on the proxy and 12,420 on an independent
+direct socket. Every scheduled echo came back. The receiver observed
+five distinct proxy source ports, no duplicates and no sequence
+inversions. The direct streams had zero missed deadlines after startup.
+The table reports time to the first echo in each switch in milliseconds.
+The final column counts late or missing ticks in the last two switch
+windows out of 500 scheduled.
+
+| Transport | 60 s | 120 s | 180 s | 240 s | Missed 100 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| WSS baseline | 297.1 | 296.3 | 296.6 | 296.2 | 31 |
+| WSS candidate | 295.9 | 296.5 | 150.3 | 152.3 | 10 |
+| obfs baseline | 222.7 | 222.3 | 222.5 | 222.9 | 14 |
+| obfs candidate | 223.6 | 223.3 | 151.1 | 151.2 | 6 |
+
+The direct first echoes were 73-74 ms. Steady traffic missed no
+deadlines on any of the four paths. At the origin, the first packet of
+each of the two predicted switches arrived after 112-114 ms, down from
+258-259 ms on WSS and 184-185 ms on obfs. The association counters
+recorded 12 datagrams over the stream before native traffic, down from
+19 on WSS and 15 on obfs. The old socket still carried replies during
+the overlap. A transport change does not guarantee delivery order on
+a variable-delay link. In a separate password-authenticated WSS run
+seven replies arrived after a newer tick, even though all arrived.
+
+## When the client prepares a connection
+
+The existing `PREWARM` pool retains one recent UDP interval per client.
+Three successful opens on the same transport, address and WebSocket
+frame settings must give consecutive intervals of 30-120 seconds
+that differ by at most one second. Four seconds before the next
+expected opening the client samples existing counters. Two seconds
+later there must be at least 20 additional datagrams in each direction
+on that association. A route change, a closed session or an existing
+spare prevents another dial. The policy skips chains and ingress
+rotation. It stores no game identifier or destination. The ordinary
+server handshake and authorization checks still apply.
+
+Each candidate used two spares. Each run, including each baseline,
+discarded one spare from the initial burst. An unused predicted spare
+expires like an ordinary one. Nothing schedules a repeat until a new
+association opens. The [clock-controlled regression](../../internal/s5client/prewarm_synctest_test.go)
+checks silence, irregular timing, a new node, cancellation, disabled
+prewarming and a missed prediction. A user who ends activity just after
+a prediction can still pay for one unused dial.

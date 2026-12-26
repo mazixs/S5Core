@@ -69,6 +69,7 @@ const (
 	spikeRTT        uint8 = iota + 1 // the round trip time stayed far above its floor
 	spikeRTO                         // the retransmit timer fired
 	spikeNativeLost                  // the native UDP path beside the socket was lost
+	spikeQuality                     // live quality monitor, details in link_quality
 )
 
 // record is one entry of the ring: 64 bytes on 64-bit platforms. What is the

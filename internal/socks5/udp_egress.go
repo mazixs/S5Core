@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -26,17 +27,21 @@ import (
 // third of them are - but "nothing answers at all", which is the single-flow
 // case a match join hits, and there rotation can lose nothing that was working.
 type rotatingUDP struct {
-	bindIP net.IP
+	monitor udpbuf.Monitor
+	bindIP  net.IP
 
 	conn atomic.Pointer[net.UDPConn]
 
 	rx atomic.Int64 // replies across the whole association
 	n  atomic.Int64 // rotations across the whole association
 
-	mu        sync.Mutex
-	closed    bool
-	tx        int64     // successful sends on the current socket
-	firstSend time.Time // when its reply window started
+	mu          sync.Mutex
+	closed      bool
+	tx          int64          // successful sends on the current socket
+	firstSend   time.Time      // when its reply window started
+	firstTarget netip.AddrPort // cleared when a second target shares the socket
+	previous    *net.UDPConn   // one overlapping early retry at most
+	drainUntil  time.Time
 }
 
 func newRotatingUDP(bindIP net.IP) (*rotatingUDP, error) {
@@ -101,19 +106,24 @@ func (e *rotatingUDP) sentToTarget(socket *net.UDPConn) {
 // The first reply after at least one rotation is the hole found and left,
 // the one event worth a line in the log, whenever it comes: the watcher may
 // have run out of draws by then.
-func (e *rotatingUDP) gotReply() bool {
+func (e *rotatingUDP) gotReply(socket *net.UDPConn) bool {
 	if e.rx.Load() > 0 {
 		e.rx.Add(1)
 		return false
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	// The reader may already hold a reply when another goroutine swaps
+	// the socket. Deliver that packet, but do not pin the new port on it.
+	if e.current() != socket {
+		return false
+	}
 	return e.rx.Add(1) == 1
 }
 
 // replied counts a reply and logs the first one that follows a rotation.
-func (e *rotatingUDP) replied(log *slog.Logger) {
-	if !e.gotReply() {
+func (e *rotatingUDP) replied(socket *net.UDPConn, log *slog.Logger) {
+	if !e.gotReply(socket) {
 		return
 	}
 	if n := e.rotations(); n > 0 {
@@ -141,21 +151,93 @@ func (e *rotatingUDP) deadLongEnough(now time.Time) bool {
 func (e *rotatingUDP) rotate(now time.Time) (bool, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.closed || !e.deadLongEnough(now) {
+	if e.closed || e.n.Load() >= udpRotateMax || !e.deadLongEnough(now) {
 		return false, nil
 	}
+	return e.replaceLocked(false)
+}
+
+// A region check can send its last packet before the ordinary one-second
+// timer. Change the port only for a new send to the same silent target.
+// Never replay an earlier datagram or reuse a port from another association.
+func (e *rotatingUDP) retryFirstPort(dest netip.AddrPort, now time.Time) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed || e.rx.Load() != 0 || e.n.Load() != 0 {
+		return false
+	}
+	if e.tx == 0 {
+		e.firstTarget = dest
+	} else if e.firstTarget != dest {
+		e.firstTarget = netip.AddrPort{}
+	}
+	if e.firstTarget != dest || e.tx < 3 || e.tx > 16 || now.Sub(e.firstSend) < 650*time.Millisecond {
+		return false
+	}
+	// If a spare socket is unavailable, keep sending on the original.
+	// Leave subsequent attempts to the ordinary timer.
+	ok, err := e.replaceLocked(true)
+	if err != nil {
+		e.firstTarget = netip.AddrPort{}
+		return false
+	}
+	return ok
+}
+
+func (e *rotatingUDP) replaceLocked(early bool) (bool, error) {
 	c, err := e.open()
 	if err != nil {
 		return false, err
 	}
-	old := e.conn.Swap(c)
+	old := e.current()
+	// Publishing the replacement must also publish the rotation count
+	// to a reader that may be between two reads.
 	e.n.Add(1)
+	e.conn.Store(c)
 	e.tx = 0
 	e.firstSend = time.Time{}
-	if old != nil {
+	if early && old != nil && old.SetReadDeadline(time.Now()) == nil {
+		// Interrupt the sole reader. It will start draining the old
+		// port after returning from its current read. A delayed answer
+		// must not pin the replacement or migrate to another association.
+		e.previous = old
+		e.drainUntil = time.Now().Add(udpRotateWindow)
+	} else if old != nil {
 		_ = old.Close()
 	}
 	return true, nil
+}
+
+// drainPrevious runs only at the first port change. The caller serializes
+// delivery with replies on the new port and joins this reader on shutdown.
+func (e *rotatingUDP) drainPrevious(readers *sync.WaitGroup, deliver func([]byte, netip.AddrPort) bool) {
+	e.mu.Lock()
+	c, until, target := e.previous, e.drainUntil, e.firstTarget
+	e.mu.Unlock()
+	if c == nil {
+		return
+	}
+	readers.Go(func() {
+		defer func() {
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			_ = c.Close()
+			e.previous = nil
+		}()
+		if err := c.SetReadDeadline(until); err != nil {
+			return
+		}
+		buf := make([]byte, 65535)
+		for time.Now().Before(until) {
+			n, addr, err := c.ReadFromUDPAddrPort(buf)
+			if err != nil {
+				return
+			}
+			if addr.Addr().Unmap() == target.Addr().Unmap() && addr.Port() == target.Port() && !deliver(buf[:n], addr) {
+				return
+			}
+		}
+	})
 }
 
 // Close closes the current socket once. It is safe to call alongside rotate:
@@ -163,12 +245,18 @@ func (e *rotatingUDP) rotate(now time.Time) (bool, error) {
 // socket is the one closed.
 func (e *rotatingUDP) Close() error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	if e.closed {
+		e.mu.Unlock()
 		return nil
 	}
 	e.closed = true
-	if c := e.conn.Load(); c != nil {
+	if e.previous != nil {
+		_ = e.previous.Close()
+	}
+	c := e.conn.Load()
+	e.mu.Unlock()
+	if c != nil {
+		e.monitor.Finish(c)
 		return c.Close()
 	}
 	return nil
@@ -194,13 +282,12 @@ const (
 func watchDeadEgress(ctx context.Context, e *rotatingUDP, rotated func(int)) {
 	ticker := time.NewTicker(udpRotateTick)
 	defer ticker.Stop()
-	rotations := 0
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			if e.recvCount() > 0 || rotations >= udpRotateMax {
+			if e.recvCount() > 0 || e.rotations() >= udpRotateMax {
 				return
 			}
 			ok, err := e.rotate(now)
@@ -210,9 +297,8 @@ func watchDeadEgress(ctx context.Context, e *rotatingUDP, rotated func(int)) {
 			if !ok {
 				continue
 			}
-			rotations++
 			if rotated != nil {
-				rotated(rotations)
+				rotated(int(e.rotations()))
 			}
 		}
 	}
