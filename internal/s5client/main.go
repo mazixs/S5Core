@@ -697,7 +697,18 @@ func logRelayEnd(id, dest string, cfg clientParams, setup time.Duration, relaySt
 	}
 	closedBy := relayClosedBy(first, r.firstUp)
 	cfg.state().minutes.tcpClosed(closedBy)
-	logTCPClosed(id, dest, cfg, setup, time.Since(relayStart), r.up.n, r.down.n, closedBy, first.err)
+	var extra []any
+	if closedBy == closedByTunnelError && cfg.usesWS() {
+		op := "write"
+		if first.reading {
+			op = "read"
+		}
+		extra = append(extra, "relay_op", op)
+		if ws.IsAbnormalClosure(first.err) {
+			extra = append(extra, "ws_close", 1006)
+		}
+	}
+	logTCPClosed(id, dest, cfg, setup, time.Since(relayStart), r.up.n, r.down.n, closedBy, first.err, extra...)
 }
 
 // relayResult is how a relay ended.

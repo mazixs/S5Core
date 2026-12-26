@@ -457,10 +457,31 @@ type RelayReset struct {
 	Kind      string
 }
 
+// TruncatedRead marks an incomplete stream reported by a framed transport.
+// Preserve the original error for callers with other protocol semantics.
+type TruncatedRead struct{ Err error }
+
+func (e *TruncatedRead) Error() string { return e.Err.Error() }
+func (e *TruncatedRead) Unwrap() error { return e.Err }
+
+// interruptedRead requires evidence from the source socket. A failed
+// destination write, deadline or untyped copy error is not such evidence.
+func interruptedRead(err error) bool {
+	if _, ok := errors.AsType[*TruncatedRead](err); ok {
+		return true
+	}
+	op, ok := errors.AsType[*net.OpError](err)
+	return ok && op.Op == "read" && sockerr.Is(err, syscall.ECONNRESET) && !sockerr.Is(err, syscall.EPIPE)
+}
+
 func describeReset(r relay.Result) *RelayReset {
 	d := &RelayReset{Direction: "target_to_client"}
 	if r.ToDestination {
 		d.Direction = "client_to_target"
+	}
+	if _, ok := errors.AsType[*TruncatedRead](r.Err); ok {
+		d.Op, d.Kind = "read", "unexpected_eof"
+		return d
 	}
 	// A custom dialer can supply arbitrary text in net.OpError.Op.
 	var op *net.OpError

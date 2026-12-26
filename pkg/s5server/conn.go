@@ -11,7 +11,9 @@ import (
 	"time"
 
 	"github.com/mazixs/S5Core/internal/session"
+	"github.com/mazixs/S5Core/internal/socks5"
 	"github.com/mazixs/S5Core/internal/tcptune"
+	"github.com/mazixs/S5Core/pkg/transport/ws"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 )
@@ -141,6 +143,12 @@ func (c *metricsConn) Read(b []byte) (int, error) {
 	n, err := c.Conn.Read(b)
 	if c.telemetry != nil && c.telemetry.TCPStreamBytesIn != nil && n > 0 {
 		c.telemetry.TCPStreamBytesIn.Add(context.Background(), int64(n))
+	}
+	// A normal framed FIN reaches this layer as plain EOF. Keep the
+	// operation on an interrupted stream even without a net.OpError.
+	if err != nil && (c.transportName == TransportObfs || c.transportName == TransportWS) && c.sess.Kind() == session.Stream &&
+		(errors.Is(err, io.ErrUnexpectedEOF) || c.transportName == TransportWS && ws.IsAbnormalClosure(err)) {
+		err = &socks5.TruncatedRead{Err: err}
 	}
 	return n, err
 }

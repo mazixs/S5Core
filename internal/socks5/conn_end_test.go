@@ -85,6 +85,35 @@ func TestWhoEndedARelayIsAClosedName(t *testing.T) {
 	}
 }
 
+func TestInterruptedReadRequiresSourceEvidence(t *testing.T) {
+	read := &net.OpError{Op: "read", Err: syscall.ECONNRESET}
+	truncated := fmt.Errorf("framing: %w", &TruncatedRead{Err: read})
+	if !errors.Is(truncated, syscall.ECONNRESET) {
+		t.Fatal("lost original reset")
+	}
+	if got, ok := errors.AsType[*net.OpError](truncated); !ok || got != read {
+		t.Fatal("lost original socket error")
+	}
+	for _, tc := range []struct {
+		err  error
+		want bool
+	}{
+		{nil, false},
+		{io.EOF, false},
+		{io.ErrUnexpectedEOF, false},
+		{context.DeadlineExceeded, false},
+		{&net.OpError{Op: "read", Err: os.ErrDeadlineExceeded}, false},
+		{&net.OpError{Op: "write", Err: syscall.ECONNRESET}, false},
+		{errors.New("connection reset by peer"), false},
+		{read, true},
+		{&TruncatedRead{Err: io.ErrUnexpectedEOF}, true},
+	} {
+		if got := interruptedRead(tc.err); got != tc.want {
+			t.Errorf("%v: interruptedRead=%t, want %t", tc.err, got, tc.want)
+		}
+	}
+}
+
 func TestRelayResetOnlyKeepsKnownOperationsAndErrors(t *testing.T) {
 	for _, tc := range []struct {
 		err      error

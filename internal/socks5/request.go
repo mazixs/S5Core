@@ -463,11 +463,18 @@ func (s *Server) relayConnect(ctx context.Context, conn conn, req *Request, targ
 	go func() { results <- relay.Result{Err: toClient.Run()} }()
 
 	torn := false
-	closeBoth := func() {
+	closeBoth := func(abortTarget bool) {
+		if torn {
+			return
+		}
 		torn = true
 		cancel()
 		// Force-close connections to unblock the other goroutine
-		_ = target.Close()
+		if abortTarget {
+			relay.Abort(targetBudget.Conn)
+		} else {
+			_ = target.Close()
+		}
 		if nc, ok := conn.(net.Conn); ok {
 			_ = nc.Close()
 		}
@@ -489,7 +496,7 @@ func (s *Server) relayConnect(ctx context.Context, conn conn, req *Request, targ
 					firstErr = ErrSessionNotAllowed
 				}
 				if !sess.InGrace() {
-					closeBoth()
+					closeBoth(false)
 				}
 			}
 		case r := <-results:
@@ -510,7 +517,7 @@ func (s *Server) relayConnect(ctx context.Context, conn conn, req *Request, targ
 					firstErr = ErrSessionNotAllowed
 				}
 				if !r.ToDestination {
-					closeBoth()
+					closeBoth(false)
 				}
 			case r.Err != nil:
 				if firstErr == nil {
@@ -519,7 +526,9 @@ func (s *Server) relayConnect(ctx context.Context, conn conn, req *Request, targ
 				if nc, ok := conn.(net.Conn); ok {
 					relay.Abort(nc)
 				}
-				closeBoth()
+				// A backend reading a request to EOF must not accept a
+				// truncated upload, even after its own clean half-close.
+				closeBoth(r.ToDestination && interruptedRead(r.Err))
 			case torn:
 				// Both sides and the session are already closed: a half that
 				// ends cleanly now saw the teardown, not a half-close.
@@ -543,7 +552,7 @@ func (s *Server) relayConnect(ctx context.Context, conn conn, req *Request, targ
 			if closedBy == "" {
 				closedBy = ClosedByShutdown
 			}
-			closeBoth()
+			closeBoth(false)
 			for ; pending > 0; pending-- {
 				<-results
 			}
