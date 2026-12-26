@@ -22,6 +22,7 @@ MS_FLOOR = 0.02
 METRICS = [
     ("p50_ms", "p50", "ms", -1),
     ("p90_ms", "p90", "ms", -1),
+    ("extra.p95_ms", "p95", "ms", -1),
     ("p99_ms", "p99", "ms", -1),
     ("mbps", "полоса", "MB/s", 1),
     ("extra.ttfb_p50_ms", "TTFB p50", "ms", -1),
@@ -30,6 +31,10 @@ METRICS = [
     ("slow_pct", "доля медленных", "%", -1),
     ("extra.background_MBps", "фоновая закачка", "MB/s", 1),
     ("extra.jitter_ms", "джиттер", "ms", -1),
+    ("extra.late_tick_pct", "опоздавшие тики", "%", -1),
+    ("extra.reordered_pct", "перестановки", "%", -1),
+    ("extra.voice_switch_miss100_pct", "голос, пропуск 100 мс при смене", "%", -1),
+    ("extra.voice_steady_miss100_pct", "голос, пропуск 100 мс без смены", "%", -1),
     ("extra.spikes_per_hour", "рывки в час", "1/h", -1),
     ("extra.breaks", "обрывы", "шт", -1),
 ]
@@ -39,7 +44,7 @@ CELL_METRICS = [
 ]
 CELL_ROW = "(ячейка целиком)"
 # Below this many samples a percentile is the maximum, not a tail.
-MIN_N = {"p90_ms": 10, "p99_ms": 100}
+MIN_N = {"p90_ms": 10, "extra.p95_ms": 20, "p99_ms": 100}
 
 
 def _get(st, key, slow_ms=0):

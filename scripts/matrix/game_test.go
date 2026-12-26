@@ -65,7 +65,7 @@ func TestGameFailuresBeforeFirstReply(t *testing.T) {
 	}
 	g = newGameStream(&prober{}, "", 2, 64, 200, gameShape{})
 	g.offered = 2
-	if st, _ := g.summary(); st.Errors != 1 || st.Extra["loss_pct"] != 100 {
+	if st, _ := g.summary(); st.Errors != 1 || st.Extra["loss_pct"] != 100 || st.Extra["offered_ticks"] != 2 {
 		t.Fatalf("unanswered ticks: %+v", st)
 	}
 }
@@ -116,11 +116,23 @@ func TestGameLateEchoWithoutLoss(t *testing.T) {
 	st, _ := g.summary()
 	for key, want := range map[string]float64{
 		"loss_pct": 0, "late_tick_pct": 100.0 / 6, "reordered_pct": 100.0 / 6,
+		"offered_ticks": 6, "late_ticks": 1, "reordered_ticks": 1, "p95_ms": 102, "jitter_ms": 6.8,
 		"over_100ms_pct": 200.0 / 6,
 		"gap_p95_ms":     12, "gap_p99_ms": 12, "longest_gap_ms": 20,
 	} {
 		if got, ok := st.Extra[key]; !ok || got != want {
 			t.Errorf("%s = %v, want %v", key, got, want)
 		}
+	}
+}
+
+func TestLateTicksUseReportedMedianAt64Hz(t *testing.T) {
+	g := newGameStream(&prober{}, "", 4, 64, 200, gameShape{})
+	g.offered = 4
+	// One tick is exactly 15,625 us. Only the last reply exceeds p50 + one tick.
+	copy(g.rtt, []int32{1000, 1000, 16625, 16626})
+	st, _ := g.summary()
+	if st.P50 != 1 || st.Extra["late_ticks"] != 1 || st.Extra["late_tick_pct"] != 25 {
+		t.Fatalf("p50=%v, late ticks=%v (%v%%)", st.P50, st.Extra["late_ticks"], st.Extra["late_tick_pct"])
 	}
 }

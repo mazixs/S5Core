@@ -95,8 +95,9 @@ type gameStream struct {
 	shape    gameShape
 	dest     *net.UDPAddr
 	epoch    time.Time
-	sentAt   []atomic.Int64 // monotonic offset plus epoch, echoed with the sequence number
-	rtt      []int32        // microseconds by sequence number, -1 until the echo arrives, tickPaused if not sent
+	sentAt   []atomic.Int64  // monotonic offset plus epoch, echoed with the sequence number
+	originAt []time.Duration // origin clock, only for replies from the timed UDP echo
+	rtt      []int32         // microseconds by sequence number, -1 until the echo arrives, tickPaused if not sent
 	offered  int
 	paused   int
 	skipped  int
@@ -250,13 +251,15 @@ func (g *gameStream) receive(pc tickConn) {
 		}
 		now := time.Now()
 		rtt := now.Sub(g.epoch) - time.Duration(sent-g.epoch.UnixNano())
-		g.recordEcho(int(seq), now, rtt)
+		if g.recordEcho(int(seq), now, rtt) && g.originAt != nil && m >= 32 && string(buf[16:24]) == tickMarker {
+			g.originAt[seq] = time.Duration(binary.BigEndian.Uint64(buf[24:32]))
+		}
 	}
 }
 
-func (g *gameStream) recordEcho(seq int, now time.Time, rtt time.Duration) {
+func (g *gameStream) recordEcho(seq int, now time.Time, rtt time.Duration) bool {
 	if !atomic.CompareAndSwapInt32(&g.rtt[seq], -1, int32(rtt.Microseconds())) {
-		return
+		return false
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -291,6 +294,7 @@ func (g *gameStream) recordEcho(seq int, now time.Time, rtt time.Duration) {
 		g.downtime += now.Sub(g.down)
 		g.down = time.Time{}
 	}
+	return true
 }
 
 // runWake runs one of the commands that put the path to sleep and wake it.
@@ -328,12 +332,18 @@ func (g *gameStream) run(ctx context.Context) {
 	}
 	// Account for any last packet already read when the socket closes.
 	defer g.receivers.Wait()
+	if g.p.o.UDPOnly {
+		g.originAt = make([]time.Duration, g.n)
+	}
 	pc, dead := g.open(ctx)
 	if pc == nil {
 		return
 	}
 	opened := time.Now()
 	msg := make([]byte, g.size)
+	if g.originAt != nil {
+		copy(msg[16:24], tickMarker)
+	}
 	start := time.Now()
 	g.voice.start = g.epoch.UnixNano() + start.Sub(g.epoch).Nanoseconds()
 	g.began <- start
@@ -489,7 +499,8 @@ func (g *gameStream) summary() (stats, []gameWindow) {
 	st := stats{N: len(got), Errors: g.failures + g.breaks, FirstErr: g.firstErr}
 	if len(got) == 0 {
 		if sent > 0 {
-			st.Extra = map[string]float64{"loss_pct": 100}
+			st.Extra = map[string]float64{"loss_pct": 100, "offered_ticks": float64(sent), "skipped_ticks": float64(g.skipped)}
+			g.originSummary(&st)
 			if st.Errors == 0 {
 				st.Errors, st.FirstErr = 1, "no tick replies"
 			}
@@ -503,7 +514,8 @@ func (g *gameStream) summary() (stats, []gameWindow) {
 	slices.Sort(sorted)
 	q := func(p float64) float64 { return ms(sorted[int(p*float64(len(sorted)-1))]) }
 	st.P50, st.P90, st.P99, st.Max = q(0.5), q(0.9), q(0.99), ms(sorted[len(sorted)-1])
-	median, margin := sorted[len(sorted)/2], gameSpike
+	// Match the reported p50, including streams with an even number of replies.
+	median, margin := sorted[(len(sorted)-1)/2], gameSpike
 	if g.p.slow > 0 {
 		margin = g.p.slow
 	}
@@ -527,7 +539,11 @@ func (g *gameStream) summary() (stats, []gameWindow) {
 	hours := (time.Duration(sent) * g.gap).Hours()
 	g.mu.Lock()
 	st.Extra = map[string]float64{
+		"offered_ticks":   float64(sent),
+		"late_ticks":      float64(late),
+		"reordered_ticks": float64(g.reordered),
 		"loss_pct":        100 * float64(sent-len(got)) / float64(max(sent, 1)),
+		"p95_ms":          q(0.95),
 		"p999_ms":         q(0.999),
 		"jitter_ms":       ms(jitter / time.Duration(max(len(got)-1, 1))),
 		"late_tick_pct":   100 * float64(late) / float64(len(got)),
@@ -542,6 +558,7 @@ func (g *gameStream) summary() (stats, []gameWindow) {
 		"breaks_closed":   float64(g.closed),
 		"downtime_s":      g.downtime.Seconds(),
 	}
+	g.originSummary(&st)
 	if g.shape.voice {
 		g.voiceSummary(&st)
 	}
@@ -771,7 +788,9 @@ func (p *prober) game(n, hz, size int, shape gameShape) stats {
 	}
 	var idleOK, idleFailed int
 	var idleErr string
-	idle.Go(func() { idleOK, idleFailed, idleErr = p.idleChannel(ctx) })
+	if !p.o.UDPOnly {
+		idle.Go(func() { idleOK, idleFailed, idleErr = p.idleChannel(ctx) })
+	}
 	var moved int64
 	var bulkOn, bulkOff []float64
 	var bulkErrs int
@@ -796,8 +815,10 @@ func (p *prober) game(n, hz, size int, shape gameShape) stats {
 	if st.Extra == nil {
 		st.Extra = map[string]float64{}
 	}
-	st.Extra["idle_tcp_ok"] = float64(idleOK)
-	st.Extra["idle_tcp_failed"] = float64(idleFailed)
+	if !p.o.UDPOnly {
+		st.Extra["idle_tcp_ok"] = float64(idleOK)
+		st.Extra["idle_tcp_failed"] = float64(idleFailed)
+	}
 	st.Errors += idleFailed
 	if st.FirstErr == "" {
 		st.FirstErr = idleErr
@@ -824,14 +845,15 @@ func (p *prober) game(n, hz, size int, shape gameShape) stats {
 		if c.N != 0 {
 			st.Extra["ctl_p50_ms"], st.Extra["ctl_p99_ms"], st.Extra["ctl_max_ms"] = c.P50, c.P99, c.Max
 		}
-		for _, k := range []string{"loss_pct", "p999_ms", "jitter_ms", "spike_pct", "spikes_per_hour", "freezes", "longest_gap_ms", "breaks",
+		for _, k := range []string{"loss_pct", "p95_ms", "p999_ms", "jitter_ms", "spike_pct", "spikes_per_hour", "freezes", "longest_gap_ms", "breaks",
+			"offered_ticks", "late_ticks", "reordered_ticks",
 			"gap_p95_ms", "gap_p99_ms", "late_tick_pct", "reordered_pct", "over_100ms_pct", "skipped_ticks"} {
 			if v, ok := c.Extra[k]; ok {
 				st.Extra["ctl_"+k] = v
 			}
 		}
 		for k, v := range c.Extra {
-			if strings.HasPrefix(k, "voice_") {
+			if strings.HasPrefix(k, "voice_") || strings.HasPrefix(k, "origin_") {
 				st.Extra["ctl_"+k] = v
 			}
 		}

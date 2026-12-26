@@ -19,8 +19,10 @@ TCP_KEYS = ("native_udp_from_client_tcp_route", "native_udp_to_client_tcp_route"
             "native_udp_route_stale_loss", "native_udp_route_stale_heard", "native_udp_to_client_tcp_failed",
             "native_udp_stream_drop_queue", "native_udp_stream_drop_age")
 STREAM = ("n", "errors", "p50_ms", "p99_ms", "max_ms")
-TIMING = ("gap_p95_ms", "gap_p99_ms", "late_tick_pct", "reordered_pct", "over_100ms_pct", "skipped_ticks")
-EXTRA = TIMING + ("loss_pct", "p999_ms", "freezes", "longest_gap_ms", "breaks", "load_loss_pct", "load_p50_ms", "load_p99_ms",
+TIMING = ("p95_ms", "jitter_ms", "gap_p95_ms", "gap_p99_ms", "late_tick_pct", "reordered_pct", "over_100ms_pct", "skipped_ticks",
+          "origin_gap_p95_ms", "origin_gap_p99_ms", "origin_reordered_pct", "voice_switch_miss100_pct", "voice_steady_miss100_pct")
+EXTRA = TIMING + ("origin_ticks", "offered_ticks", "late_ticks", "reordered_ticks",
+         "loss_pct", "p999_ms", "freezes", "longest_gap_ms", "breaks", "load_loss_pct", "load_p50_ms", "load_p99_ms",
          "load_max_ms", "clean_loss_pct", "clean_p50_ms", "clean_p99_ms", "clean_max_ms", "bulk_MBps", "bulk_errors", "wake_errors")
 
 
@@ -40,6 +42,8 @@ def cell(path):
     ex, marks = st.get("extra") or {}, st.get("marks") or {}
     t0 = run.get("measure_started", 0)
     out = {"status": run.get("status"), **{k: st.get(k) for k in STREAM}, **{k: round(ex[k], 3) for k in EXTRA if k in ex}}
+    out.update({k: round(v, 3) for k, v in ex.items() if k.startswith("voice_")})
+    out.update({k: v for k, v in marks.items() if k.startswith("voice_")})
     w = run.get("windows") or {}
     if w.get("load"):
         out["load"] = {"windows": len(w["load"]), "server": _sum(w["load"], "server"),

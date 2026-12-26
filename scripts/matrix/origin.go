@@ -25,13 +25,14 @@ var (
 )
 
 type origin struct {
-	HTTP     string `json:"http"`
-	HTTPS    string `json:"https"`
-	H3       string `json:"h3"`
-	TCPEcho  string `json:"tcp_echo"`
+	HTTP     string `json:"http,omitempty"`
+	HTTPS    string `json:"https,omitempty"`
+	H3       string `json:"h3,omitempty"`
+	TCPEcho  string `json:"tcp_echo,omitempty"`
 	UDPEcho  string `json:"udp_echo"`
 	QUICEcho string `json:"quic_echo,omitempty"`
-	CertPEM  string `json:"cert_pem"`
+	CertPEM  string `json:"cert_pem,omitempty"`
+	UDPOnly  bool   `json:"udp_only,omitempty"`
 	roots    *x509.CertPool
 }
 
@@ -98,6 +99,9 @@ func loadOrigin(path string) *origin {
 	must(err)
 	o := &origin{}
 	must(json.Unmarshal(b, o))
+	if o.UDPOnly {
+		return o
+	}
 	o.roots = x509.NewCertPool()
 	if !o.roots.AppendCertsFromPEM([]byte(o.CertPEM)) {
 		panic("origin file has no certificate")
@@ -176,8 +180,12 @@ func startOrigin(ip net.IP, allow allowed, datagrams bool) *origin {
 		}
 	}()
 
-	ue := udp()
-	o.UDPEcho = ue.LocalAddr().String()
+	o.UDPEcho = startUDPEcho(udp(), allow, false)
+	return o
+}
+
+func startUDPEcho(ue *net.UDPConn, allow allowed, timed bool) string {
+	epoch := time.Now()
 	go func() {
 		b := make([]byte, 65535)
 		for {
@@ -186,11 +194,14 @@ func startOrigin(ip net.IP, allow allowed, datagrams bool) *origin {
 				return
 			}
 			if allow.ok(net.UDPAddrFromAddrPort(a)) {
+				if timed {
+					stampTick(b[:n], time.Since(epoch))
+				}
 				_, _ = ue.WriteToUDPAddrPort(b[:n], a)
 			}
 		}
 	}()
-	return o
+	return ue.LocalAddr().String()
 }
 
 func must(err error) {

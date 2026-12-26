@@ -47,6 +47,7 @@ func main() {
 	workers := flag.Int("workers", 32, "soak workers")
 	idle := flag.Duration("idle", 75*time.Second, "soak idle hold")
 	serve := flag.String("serve", "", "only run the origins and write their description to this file")
+	udpOnly := flag.Bool("serve-udp-only", false, "with -serve, open one timed UDP echo socket for game and voice tests")
 	listen := flag.String("listen", "127.0.0.1", "origin listen IP with -serve")
 	allow := flag.String("allow", "", "comma-separated source prefixes the origins answer besides loopback")
 	originFile := flag.String("origin", "", "use remote origins described by this file instead of local ones")
@@ -90,28 +91,65 @@ func main() {
 		return
 	}
 
-	switch {
-	case *originFile != "":
+	if *udpOnly && (*serve == "" || *originFile != "") {
+		fmt.Fprintln(os.Stderr, "-serve-udp-only requires -serve and cannot use -origin")
+		os.Exit(2)
+	}
+	if *originFile != "" {
 		p.o = loadOrigin(*originFile)
-	default:
+		if p.o.UDPOnly {
+			ep, err := netip.ParseAddrPort(p.o.UDPEcho)
+			if err != nil || ep.Port() == 0 || ep.Addr().IsUnspecified() {
+				fmt.Fprintln(os.Stderr, "UDP-only origin requires a concrete UDP echo IP and port")
+				os.Exit(2)
+			}
+		}
+	}
+	if *udpOnly || p.o != nil && p.o.UDPOnly {
+		checkSelection := !*udpOnly || *only != ""
+		if *soakFor > 0 || checkSelection && !udpGamesOnly(chosen) {
+			fmt.Fprintln(os.Stderr, "UDP-only origin requires -only with UDP game or voice scenarios")
+			os.Exit(2)
+		}
+	}
+	if *originFile == "" {
 		var prefixes allowed
 		for _, a := range strings.Split(*allow, ",") {
 			if a = strings.TrimSpace(a); a != "" {
-				prefixes = append(prefixes, netip.MustParsePrefix(a))
+				prefix, err := netip.ParsePrefix(a)
+				if err != nil || *udpOnly && prefix.Bits() == 0 {
+					fmt.Fprintf(os.Stderr, "invalid -allow source prefix %q\n", a)
+					os.Exit(2)
+				}
+				prefixes = append(prefixes, prefix)
 			}
 		}
 		ip := net.ParseIP(*listen)
 		if ip == nil {
 			must(fmt.Errorf("-listen requires a literal IP address"))
 		}
-		quicEcho := slices.ContainsFunc(chosen, func(s scenario) bool { return s.name == quicTicksName })
-		p.o = startOrigin(ip, prefixes, quicEcho)
+		if *udpOnly {
+			if ip.IsUnspecified() || !ip.IsLoopback() && len(prefixes) == 0 {
+				fmt.Fprintln(os.Stderr, "UDP-only origin requires a concrete -listen IP and -allow outside loopback")
+				os.Exit(2)
+			}
+			ue, err := net.ListenUDP("udp", &net.UDPAddr{IP: ip})
+			must(err)
+			p.o = &origin{UDPEcho: startUDPEcho(ue, prefixes, true), UDPOnly: true}
+		} else {
+			quicEcho := slices.ContainsFunc(chosen, func(s scenario) bool { return s.name == quicTicksName })
+			p.o = startOrigin(ip, prefixes, quicEcho)
+		}
 	}
 	if *serve != "" {
 		b, err := json.Marshal(p.o)
 		must(err)
 		must(os.WriteFile(*serve, b, 0o600))
-		fmt.Fprintf(os.Stderr, "origins %s %s %s %s\n", p.o.HTTP, p.o.H3, p.o.TCPEcho, p.o.UDPEcho)
+		if p.o.UDPOnly {
+			fmt.Fprintf(os.Stderr, "UDP echo %s\n", p.o.UDPEcho)
+		} else {
+			fmt.Fprintf(os.Stderr, "origins %s %s %s %s\n", p.o.HTTP, p.o.H3, p.o.TCPEcho, p.o.UDPEcho)
+		}
 		select {}
 	}
 
@@ -148,6 +186,18 @@ func main() {
 		fmt.Fprintf(os.Stderr, "%s %-30s %s  (%.1fs)\n", *label, s.name, line(st), st.Seconds)
 	}
 	w.finish()
+}
+
+func udpGamesOnly(chosen []scenario) bool {
+	for _, s := range chosen {
+		switch s.name {
+		case "game/voice-50hz-120b", "game/64hz-200b", "game/128hz-200b",
+			"game/64hz-1001b", "game/64hz-1300b", "game/64hz-1364b", "game/64hz-1400b":
+		default:
+			return false
+		}
+	}
+	return len(chosen) > 0
 }
 
 func matches(name, filter string) bool {

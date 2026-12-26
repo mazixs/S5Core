@@ -68,8 +68,8 @@ func (g *gameStream) voiceSummary(st *stats) {
 		st.Marks["voice_first_echo_ms"], st.Marks["voice_missed_ticks"] = first, misses
 	}
 	var periods [3]struct {
-		ticks, missed int
-		delays        []time.Duration
+		ticks, missed, skipped int
+		delays                 []time.Duration
 	}
 	for i := range g.offered {
 		at := time.Duration(i) * g.gap
@@ -91,6 +91,9 @@ func (g *gameStream) voiceSummary(st *stats) {
 					first[idx] = elapsed
 				}
 			}
+		} else if g.sentAt[i].Load() == 0 {
+			// The association was still opening when this tick was due.
+			sample.skipped++
 		}
 		if us < 0 || delay > 100*time.Millisecond {
 			sample.missed++
@@ -106,10 +109,12 @@ func (g *gameStream) voiceSummary(st *stats) {
 		}
 		st.Extra[prefix+"ticks"] = float64(sample.ticks)
 		st.Extra[prefix+"lost"] = float64(sample.ticks - len(sample.delays))
+		st.Extra[prefix+"skipped"] = float64(sample.skipped)
 		st.Extra[prefix+"reordered"] = float64(g.voice.reordered[i])
 		st.Extra[prefix+"miss100_pct"] = 100 * float64(sample.missed) / float64(sample.ticks)
 		if n := len(sample.delays); n > 0 {
 			slices.Sort(sample.delays)
+			st.Extra[prefix+"p95_ms"] = ms(sample.delays[95*(n-1)/100])
 			st.Extra[prefix+"p99_ms"] = ms(sample.delays[99*(n-1)/100])
 			st.Extra[prefix+"max_ms"] = ms(sample.delays[n-1])
 		}
