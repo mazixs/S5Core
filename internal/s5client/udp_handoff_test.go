@@ -272,14 +272,28 @@ func checkLocalHandoff(t *testing.T, params clientParams) {
 			defer close(done)
 			handleClient(client, cfg, nil)
 		}()
-		b := []byte{5, 1, 2, 1, 1, 'a', 1, password, 5, 3, 0, 1, 127, 0, 0, 1}
-		if _, err := app.Write(binary.BigEndian.AppendUint16(b, port)); err != nil {
-			t.Fatal(err)
+		_ = app.SetDeadline(time.Now().Add(3 * time.Second))
+		exchange := func(request []byte, want [2]byte) {
+			t.Helper()
+			if _, err := app.Write(request); err != nil {
+				t.Fatal(err)
+			}
+			var reply [2]byte
+			if _, err := io.ReadFull(app, reply[:]); err != nil || reply != want {
+				t.Fatalf("auth reply %x, want %x: %v", reply, want, err)
+			}
 		}
-		_ = app.SetReadDeadline(time.Now().Add(3 * time.Second))
-		var auth [4]byte
-		if _, err := io.ReadFull(app, auth[:]); err != nil || (auth[3] == 0) != (password == 'b') {
-			t.Fatalf("auth %x: %v", auth, err)
+		exchange([]byte{5, 1, 2}, [2]byte{5, 2})
+		// A refused client must not leave a pipelined ASSOCIATE unread.
+		// Windows may reset the stream before the refusal reaches the peer.
+		if password != 'b' {
+			exchange([]byte{1, 1, 'a', 1, password}, [2]byte{1, 1})
+			return app, done
+		}
+		exchange([]byte{1, 1, 'a', 1, password}, [2]byte{1, 0})
+		req := []byte{5, 3, 0, 1, 127, 0, 0, 1}
+		if _, err := app.Write(binary.BigEndian.AppendUint16(req, port)); err != nil {
+			t.Fatal(err)
 		}
 		return app, done
 	}
