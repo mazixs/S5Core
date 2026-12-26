@@ -540,7 +540,9 @@ func TestTheClientSaysOnceThatTheKernelRefusesFastOpen(t *testing.T) {
 	checkFastOpen(clientParams{FastOpen: true})
 
 	// The option on a socket that is not TCP is refused by the kernel itself.
-	sock := t.TempDir() + "/s"
+	// A checkout with a long TMPDIR can exceed sockaddr_un.sun_path.
+	// Use a short Linux abstract address that disappears with the listener.
+	sock := "@s5core-tfo-" + rand.Text()
 	l, err := net.Listen("unix", sock)
 	if err != nil {
 		t.Fatal(err)
