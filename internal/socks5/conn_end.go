@@ -119,6 +119,8 @@ type DialOutcome struct {
 // the destination is the address dialled, and whoever records it decides
 // how much of it to keep.
 type ConnEnd struct {
+	// LogID ties live observations to the final record even on plain SOCKS.
+	LogID string
 	// Spoke is false for a peer that never sent the SOCKS5 version byte: a
 	// probe, not a session.
 	Spoke bool

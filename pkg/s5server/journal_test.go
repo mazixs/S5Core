@@ -25,6 +25,7 @@ import (
 
 	"github.com/mazixs/S5Core/internal/logging"
 	"github.com/mazixs/S5Core/internal/privatefs/privatefstest"
+	"github.com/mazixs/S5Core/internal/quality"
 	"github.com/mazixs/S5Core/internal/socks5"
 	"github.com/mazixs/S5Core/internal/tcptune"
 	"github.com/mazixs/S5Core/pkg/obfs"
@@ -51,7 +52,41 @@ var journalFields = map[string]bool{
 	"native_up": true, "native_down": true, "path_moves": true, "tunnel_drops": true,
 	"native_lost": true, "native_late": true,
 	"assocs": true, "rcvbuf_drops": true,
+	"probe_wait_ms": true,
+	"leg":           true, "reason": true, "window_ms": true, "samples": true, "rtt_ms": true, "baseline_ms": true,
+	"rtt_min_ms": true, "rtt_avg_ms": true, "rtt_max_ms": true, "jitter_ms": true, "jitter_max_ms": true,
+	"stall_ms": true, "retransmits": true, "retrans_bytes": true, "rto_events": true, "up_packets": true,
+	"down_packets": true, "path_fallbacks": true, "overdue_probes": true,
 	"tcp_rtt_ms": true, "tcp_unacked": true, "tcp_retransmits": true, "tcp_since_data_ms": true, "tcp_since_ack_ms": true,
+}
+
+func TestLiveQualityCorrelatesWithPrivateJournalWithoutPublishingAccount(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sessions.jsonl")
+	var log lockedBuffer
+	s := &Server{logger: slog.New(slog.NewJSONHandler(&log, nil))}
+	j, err := openSessionJournal(Config{SessionLog: SessionLogAbnormal, SessionLogFile: path}, "abcd1234")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.journal.Store(j)
+	c, other := net.Pipe()
+	defer c.Close()
+	defer other.Close()
+	end := &socks5.ConnEnd{Account: "private-user"}
+	synctest.Test(t, func(t *testing.T) {
+		stop := s.watchRelay(c, end, quality.Link{Leg: "native_udp", UDP: func() quality.UDP { return quality.UDP{Up: 55, Lost: 3, Late: 2} }})
+		defer stop()
+		time.Sleep(time.Second)
+		synctest.Wait()
+	})
+	j.close()
+	rows := eventsOf(readJournal(t, path), "link_quality")
+	if len(rows) != 1 || rows[0]["account"] != end.Account || rows[0]["conn"] != end.LogID || rows[0]["reason"] != "native_loss" || rows[0]["native_lost"] != float64(3) {
+		t.Fatalf("journal %+v", rows)
+	}
+	if end.LogID == "" || !strings.Contains(log.String(), end.LogID) || strings.Contains(log.String(), end.Account) || strings.Contains(log.String(), "rtt_ms") {
+		t.Fatalf("service log %s", log.String())
+	}
 }
 
 func readJournal(t *testing.T, path string) []map[string]any {

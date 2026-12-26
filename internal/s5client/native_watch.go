@@ -197,6 +197,9 @@ func (w *nativeWatch) probe(now time.Time) {
 	if w.unanswered == 0 {
 		w.firstSent = now
 		w.probeErrorBaseline = n.stats.probeWriteErrors.Load()
+	} else if w.active(now) && now.Sub(w.lastProbe) >= max(nativeAnswerWait, 2*w.srtt) {
+		n.probes.Waiting(now.Sub(w.firstSent))
+		n.overdue.Add(1)
 	}
 	_ = n.sendProbe(nativeudp.ExtendedProbe{Heard: heard, Limit: w.announce, Generation: w.announceGeneration})
 	w.unanswered++
@@ -253,6 +256,9 @@ func (w *nativeWatch) lost(now time.Time) bool {
 		return false
 	}
 	n.up.Store(false)
+	if w.active(now) {
+		n.probes.Waiting(now.Sub(w.firstSent))
+	}
 	slog.Warn("Native UDP path lost; association using 0x83", "conn", n.logID, "unanswered_probes", w.unanswered,
 		"probe_write_errors", n.stats.probeWriteErrors.Load()-w.probeErrorBaseline)
 	n.flow.NativeLost(w.unanswered)
@@ -290,10 +296,14 @@ func (w *nativeWatch) onACK() {
 		w.recent[w.samples%nativeRouteSamples] = sample
 		w.samples++
 		n.flow.NativeProbe(sample)
+		n.probes.Record(now, sample)
 	case lone && sample > w.srtt:
 		w.srtt += (sample - w.srtt) / 8
 	}
 	if w.unanswered > 1 {
+		if w.active(now) {
+			n.probes.Waiting(now.Sub(w.firstSent))
+		}
 		w.strayUntil = w.lastProbe.Add(nativeStrayFor)
 	}
 	w.unanswered = 0

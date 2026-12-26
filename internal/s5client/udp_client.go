@@ -657,6 +657,8 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 	slog.Info("UDP Tunnel established", established...)
 	cfg.state().spares.observeUDP(cfg, &stats)
 	opened := time.Now()
+	defer cfg.watchTCP(obfsConn, "stream_tcp")()
+	defer cfg.watchUDP(obfsConn, &stats, native)()
 
 	if native != nil {
 		// The datagrams native does not carry wait for the stream on the

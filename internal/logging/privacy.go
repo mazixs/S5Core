@@ -46,7 +46,8 @@ func minimalAttr(groups []string, a slog.Attr) slog.Attr {
 		}
 	case slog.MessageKey:
 		switch a.Value.String() {
-		case "S5Client starting", "S5Client stopped", "Server stopped", "Active transports", "Minute summary",
+		case "Link quality", "Link quality sampling limited",
+			"S5Client starting", "S5Client stopped", "Server stopped", "Active transports", "Minute summary",
 			"TCP Tunnel closed", "UDP Tunnel running", "UDP Tunnel closed", "UDP Tunnel established",
 			"Tunnel setup failed", "Tunnel setup timed out", "Ingress switched", "TLS handshake failed",
 			"Native UDP path lost; association using 0x83", "Native UDP path restored", "Native UDP verified for association",
@@ -64,7 +65,7 @@ func minimalAttr(groups []string, a slog.Attr) slog.Attr {
 	case "event", "phase", "closed_by", "dial_stage", "dial_reason", "transport", "game_profile", "quiet":
 		if a.Value.Kind() == slog.KindString {
 			switch a.Value.String() {
-			case "process_start", "process_stop", "minute", "reload", "plain", "obfs", "ws",
+			case "link_quality", "quality_limited", "process_start", "process_stop", "minute", "reload", "plain", "obfs", "ws",
 				"dial", "greeting", "auth", "auth_rejected", "connect", "connect_reply", "early_upgrade",
 				"tcp_connect", "dns", "tls", "upgrade", "timeout", "refused", "canceled", "other",
 				"app", "application", "server", "tunnel_error", "local", "tunnel", "up", "down",
@@ -72,11 +73,25 @@ func minimalAttr(groups []string, a slog.Attr) slog.Attr {
 				return a
 			}
 		}
+	case "leg":
+		switch a.Value.String() {
+		case "native_udp", "stream_udp", "tunnel_tcp", "target_tcp", "stream_tcp":
+			return slog.String(a.Key, a.Value.String())
+		}
 	case "error", "reason":
+		if a.Key == "reason" && a.Value.Kind() == slog.KindString {
+			switch a.Value.String() {
+			case "summary", "rtt_spike", "jitter_spike", "retransmit_timeout", "send_stall", "reply_gap", "native_loss", "native_late", "udp_drop", "path_fallback", "probe_overdue", "probe_gap", "high_rtt":
+				return a
+			}
+		}
 		if err, ok := a.Value.Any().(error); ok {
 			return slog.String(a.Key, errorCategory(err))
 		}
-	case "count", "up", "down", "setup_ms", "dur_ms", "tcp_closed", "udp_closed", "open",
+	case "window_ms", "samples", "rtt_ms", "baseline_ms", "rtt_min_ms", "rtt_avg_ms", "rtt_max_ms", "jitter_ms", "jitter_max_ms", "probe_wait_ms",
+		"stall_ms", "retransmits", "retrans_bytes", "rto_events", "up_packets", "down_packets", "native_lost", "native_late",
+		"udp_drops", "path_fallbacks", "overdue_probes", "omitted_legs", "suppressed_events",
+		"count", "up", "down", "setup_ms", "dur_ms", "tcp_closed", "udp_closed", "open",
 		"sent", "sent_bytes", "received", "received_bytes", "native_sent", "native_received",
 		"tcp_sent", "tcp_received", "tcp_sent_oversize", "tcp_sent_other", "tunnel_drops",
 		"unanswered_probes", "native_probes_sent", "native_limit", "setup_failed",

@@ -48,6 +48,7 @@ func connectOptimistically(clientConn net.Conn, attempt clientParams, req []byte
 	// Written by the downstream before relayAfter returns.
 	var replyAt time.Time
 	var established bool
+	var stopQuality func()
 	tunnels := &cfg.state().tunnels
 	r := relayAfter(clientConn, obfsConn, func() error {
 		code, err := awaitConnectReply(obfsConn, cfg)
@@ -61,6 +62,7 @@ func connectOptimistically(clientConn net.Conn, attempt clientParams, req []byte
 		established = true
 		tunnels.Add(1)
 		tunnelReady(obfsConn, replyAt.Sub(setupStart))
+		stopQuality = cfg.watchTCP(obfsConn, "tunnel_tcp")
 		// The handshake deadline has bounded the upstream's writes too; both
 		// transports take a deadline change while another goroutine writes.
 		clearDeadline(obfsConn)
@@ -69,6 +71,7 @@ func connectOptimistically(clientConn net.Conn, attempt clientParams, req []byte
 		return nil
 	})
 	if established {
+		stopQuality()
 		tunnels.Add(-1)
 	}
 

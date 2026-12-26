@@ -7,6 +7,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/mazixs/S5Core/internal/quality"
 )
 
 // DefaultConfig returns the client defaults with an empty upstream and credentials.
@@ -110,6 +112,7 @@ func (c *Client) Close() error {
 }
 
 type clientState struct {
+	quality      quality.Monitor
 	minutes      minuteCounts
 	tunnels      atomic.Int64
 	spares       prewarmPool

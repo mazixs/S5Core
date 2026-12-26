@@ -63,9 +63,8 @@ type recorder struct {
 	taken     int
 	flows     uint32 // the last flow ID given
 	selection selection
-	// claims are the sockets whose native path was lost since the last tick
-	// (Flow.NativeLost), each an incident to start.
-	claims []*socket
+	// Incidents reported by sockets since the last tick.
+	claims []claim
 
 	// The worker's.
 	sampler    sampler

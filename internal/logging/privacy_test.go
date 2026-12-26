@@ -24,6 +24,9 @@ func TestMinimalServiceLog(t *testing.T) {
 				logger.WithGroup(marker).Error(marker, "phase", marker, "up", 100)
 				logger.Error("UDP Tunnel closed", "reason", fmt.Errorf("read from %s", marker))
 				logger.Info("S5Client stopped", "event", "process_stop")
+				logger.Warn("Link quality", "event", "link_quality", "conn", marker, "leg", "native_udp",
+					"reason", "rtt_spike", "rtt_max_ms", 1200, "jitter_ms", 35)
+				logger.Warn("Link quality", "leg", marker, "reason", marker, "rtt_ms", marker)
 			}
 			for _, log := range []string{file.String(), console.String(), service.String()} {
 				for _, unsafe := range []string{marker, "192.0.2.1", "account", "dest", "conn"} {
@@ -31,7 +34,7 @@ func TestMinimalServiceLog(t *testing.T) {
 						t.Fatalf("unexpected %q in %s", unsafe, log)
 					}
 				}
-				for _, want := range []string{"TCP Tunnel closed", "down", "closed_by", "dial", "timeout", "failed_phase", "process_stop"} {
+				for _, want := range []string{"TCP Tunnel closed", "down", "closed_by", "dial", "timeout", "failed_phase", "process_stop", "link_quality", "rtt_spike", "native_udp", "rtt_max_ms", "jitter_ms"} {
 					if !strings.Contains(log, want) {
 						t.Fatalf("missing %q in %s", want, log)
 					}

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/mazixs/S5Core/internal/diagnostics"
+	"github.com/mazixs/S5Core/internal/quality"
 	"github.com/mazixs/S5Core/internal/relay"
 	"github.com/mazixs/S5Core/internal/session"
 )
@@ -362,6 +363,10 @@ func (s *Server) handleConnect(ctx context.Context, conn conn, req *Request) err
 		return connFailure("request", "reply_write", err)
 	}
 
+	if nc, ok := conn.(net.Conn); ok && s.config.WatchRelay != nil && req.end != nil {
+		defer s.config.WatchRelay(nc, req.end, quality.Link{Leg: "tunnel_tcp", TCP: nc})()
+		defer s.config.WatchRelay(nc, req.end, quality.Link{Leg: "target_tcp", TCP: target})()
+	}
 	return s.relayConnect(ctx, conn, req, target)
 }
 

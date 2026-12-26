@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/mazixs/S5Core/internal/diagnostics"
+	"github.com/mazixs/S5Core/internal/quality"
 	"github.com/mazixs/S5Core/internal/socks5"
 	"github.com/mazixs/S5Core/internal/udpbuf"
 	"github.com/mazixs/S5Core/internal/udpframe"
@@ -312,9 +313,11 @@ type nativeClient struct {
 	echoAt  atomic.Int64
 	echoRTT atomic.Int64
 	// server is how the server answers probes (serverUnknown until it does).
-	server atomic.Int32
-	draw   func(n int) int
-	stats  nativeStats
+	server             atomic.Int32
+	draw               func(n int) int
+	stats              nativeStats
+	probes             quality.Probes
+	overdue, fallbacks atomic.Uint64
 }
 
 // nativeStats is where the datagrams of the association went, for the line
@@ -470,7 +473,9 @@ func (n *nativeClient) sendProbe(p nativeudp.ExtendedProbe) error {
 // this one and carries the later counter. Once told, the server is told
 // again only when again is set.
 func (n *nativeClient) tell(again bool) {
-	if n.told.Swap(true) && !again {
+	if !n.told.Swap(true) {
+		n.fallbacks.Add(1)
+	} else if !again {
 		return
 	}
 	next := n.session.Next()

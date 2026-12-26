@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/mazixs/S5Core/internal/acceptretry"
+	"github.com/mazixs/S5Core/internal/quality"
 	"github.com/mazixs/S5Core/internal/session"
 )
 
@@ -121,6 +122,8 @@ type Config struct {
 	// the connection is closed and everything it started has returned. Nil
 	// skips the bookkeeping altogether.
 	OnConnEnd func(conn net.Conn, end *ConnEnd)
+	// WatchRelay starts live measurements after successful authentication.
+	WatchRelay func(net.Conn, *ConnEnd, quality.Link) func()
 	// NativeUDP opens an authenticated datagram path supplied by the server
 	// layer. The SOCKS5 codec does not know the wire transport or its keys.
 	// No association and no error means the connection has no native path:

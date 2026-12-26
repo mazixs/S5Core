@@ -128,10 +128,23 @@ class Basics(unittest.TestCase):
             src = f.read()
         block = src[src.index("var journalFields"):]
         block = block[:block.index("\n}\n")]
-        self.assertEqual(set(re.findall(r'"(\w+)": true', block)), set(jr.KNOWN_FIELDS))
+        self.assertEqual(set(re.findall(r'"(\w+)":\s*true', block)), set(jr.KNOWN_FIELDS))
 
 
 class Reading(Files):
+    def test_quality_before_close_keeps_legs_and_never_sums_live_loss(self):
+        fields = dict(conn="ab0123456789", leg="native_udp", native_lost=5)
+        server = line("link_quality", at(), account="alice", reason="native_loss", **fields)
+        client = line("link_quality", at(), reason="rtt_spike", rtt_max_ms=1200, jitter_max_ms=1150,
+                      dest="private.example", account="client-secret", **fields)
+        rc, out = self.run_main(self.write("journal", [server]), "--client-log", self.write("client", [client]))
+        self.assertEqual(0, rc)
+        self.assertIn("1200 | 1150", out)
+        self.assertIn("alice | ab0123456789", out)
+        self.assertNotIn("private.example", out)
+        self.assertNotIn("client-secret", out)
+        self.assertEqual(0, analyze([server]).native["lost"])
+
     def test_an_empty_input_gives_a_report_and_no_error(self):
         empty = self.write("empty.jsonl", [])
         blank = self.write("blank.jsonl", ["", "   ", ""])

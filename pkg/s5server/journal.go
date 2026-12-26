@@ -16,7 +16,9 @@ import (
 	"time"
 
 	"github.com/mazixs/S5Core/internal/buildinfo"
+	"github.com/mazixs/S5Core/internal/diagnostics"
 	"github.com/mazixs/S5Core/internal/logging"
+	"github.com/mazixs/S5Core/internal/quality"
 	"github.com/mazixs/S5Core/internal/session"
 	"github.com/mazixs/S5Core/internal/socks5"
 	"github.com/mazixs/S5Core/internal/tcptune"
@@ -557,6 +559,50 @@ func randomLogID() string {
 	return hex.EncodeToString(b[:])
 }
 
+func (s *Server) watchRelay(c net.Conn, end *socks5.ConnEnd, l quality.Link) func() {
+	if end.LogID == "" {
+		end.LogID = obfs.LogIDOf(c)
+		if end.LogID == "" {
+			end.LogID = randomLogID()
+		}
+	}
+	id, account, transport := end.LogID, accountName(end), session.Of(c).Transport()
+	// Only CONNECT has a fixed target, known before the relay starts.
+	var port uint16
+	if end.Command == socks5.CmdConnect {
+		port = end.Dst.Port()
+	}
+	flow := diagnostics.FlowOf(c)
+	l.Emit = func(e quality.Event) {
+		if e.Incident() {
+			flow.QualitySpike()
+		}
+		e.Log(s.logger, id, transport)
+		if j := s.journal.Load(); j != nil {
+			attrs := e.Attrs()
+			j.Write(e.Level().String(), "link_quality", func(line *logging.Line) {
+				line.Str("conn", id)
+				line.Str("account", account)
+				line.Str("transport", transport)
+				if j.dst && port != 0 {
+					line.Int("dst_port", int64(port))
+				}
+				for _, a := range attrs {
+					switch a.Value.Kind() {
+					case slog.KindInt64:
+						line.Int(a.Key, a.Value.Int64())
+					case slog.KindUint64:
+						line.Uint(a.Key, a.Value.Uint64())
+					case slog.KindString:
+						line.Str(a.Key, a.Value.String())
+					}
+				}
+			})
+		}
+	}
+	return s.quality.Watch(l)
+}
+
 // connEnded is socks5.Config.OnConnEnd. A peer that never sent a SOCKS5
 // byte is a probe, not a session, and is seen only in the obfuscation
 // metrics.
@@ -572,7 +618,10 @@ func (s *Server) connEnded(conn net.Conn, e *socks5.ConnEnd) {
 	if j == nil {
 		return
 	}
-	id := obfs.LogIDOf(conn)
+	id := e.LogID
+	if id == "" {
+		id = obfs.LogIDOf(conn)
+	}
 	if id == "" {
 		id = randomLogID()
 	}

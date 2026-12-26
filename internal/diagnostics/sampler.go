@@ -23,7 +23,7 @@ type sampler struct {
 	queues  []*watchedQueue // of each of sockets, nil where none is watched
 	// claims are the recorder's, taken at the tick; the two slices take
 	// turns.
-	claims []*socket
+	claims []claim
 }
 
 func newSampler() sampler {
@@ -67,7 +67,7 @@ type spike struct {
 
 // tick samples the runtime and every sampled socket, and the queue in front
 // of a socket right after it. It returns the first spike of the tick, and
-// how many more there were: the losses of native paths claimed since the
+// how many more there were: the incidents claimed since the
 // tick before come first, then what the detector saw. A socket closed under
 // its wrapper is evicted here.
 func (r *recorder) tick(now time.Time) (first spike, more int) {
@@ -87,9 +87,9 @@ func (r *recorder) tick(now time.Time) (first spike, more int) {
 		}
 	}
 	// A claim stands whether or not its socket is still sampled.
-	for _, s := range r.sampler.claims {
-		if s.detector.claim(now) {
-			note(s, spikeNativeLost)
+	for _, c := range r.sampler.claims {
+		if c.socket.detector.claim(now) {
+			note(c.socket, c.reason)
 		}
 	}
 	clear(r.sampler.claims)

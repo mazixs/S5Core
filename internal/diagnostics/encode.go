@@ -16,7 +16,7 @@ var (
 		kindSpike: "spike", kindQueue: "queue", kindNativePath: "native_path", kindNativeProbe: "native_probe"}
 	stageNames  = [...]string{stageRead: "transport_read", stageWrite: "transport_write", stageSetup: "tunnel_setup"}
 	sampleNames = [...]string{sampleTick: "periodic", sampleOpen: "open", sampleClose: "close"}
-	spikeNames  = [...]string{spikeRTT: "rtt_excess", spikeRTO: "retransmit_timeout", spikeNativeLost: "native_path_lost"}
+	spikeNames  = [...]string{spikeRTT: "rtt_excess", spikeRTO: "retransmit_timeout", spikeNativeLost: "native_path_lost", spikeQuality: "link_quality"}
 	pathNames   = [...]string{pathVerified: "verified", pathLost: "lost", pathRestored: "restored", pathMoved: "moved"}
 )
 

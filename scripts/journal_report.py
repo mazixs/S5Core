@@ -7,8 +7,7 @@
 Reads the files it is given, rotated .gz included, and never touches the network. The fields are the closed
 set of pkg/s5server/journal.go: a line with others, or with no JSON at all, is counted at the end of the report
 and does not stop it. The journal holds no client address and no key, and the report adds none; the client log
-is read for the conn id, the close reason, the time and the duration only, and the service log for its
-silent_burst lines only.
+is read for close and link quality records. The service log supplies silent_burst and link_quality.
 """
 
 import argparse
@@ -30,7 +29,12 @@ MSK = timezone(timedelta(hours=3))
 
 # journalFields of pkg/s5server/journal_test.go; the release gate checks that
 # the parser's closed schema covers the journal produced by the server.
-KNOWN_FIELDS = frozenset("""
+QUALITY_NUMBERS = frozenset("""
+window_ms samples rtt_ms baseline_ms rtt_min_ms rtt_avg_ms rtt_max_ms jitter_ms jitter_max_ms
+stall_ms retransmits retrans_bytes rto_events up_packets down_packets path_fallbacks overdue_probes probe_wait_ms
+""".split())
+KNOWN_FIELDS = QUALITY_NUMBERS | frozenset("""
+leg reason
 time level msg event seq boot version go_version pid transports session_log prev_unclean uptime_s conns open
 reload failed dropped conn account auth transport client cmd dst_net dst_port dst_kind result stage end
 server_timeouts resets dial_ms dial_tries dial_backups dial_backup_won first_byte_ms dur_ms up down dgram_up
@@ -44,7 +48,7 @@ PROCESS_EVENTS = ("process_start", "process_stop", "config_reload", "log_gap")
 NOTE_EVENTS = ("silent_burst", "udp_rcvbuf_drops")
 # What the minute counters count: server_timeouts is end=server_timeout, resets is end=reset.
 CLUSTER_ENDS = ("server_timeout", "reset")
-NUMERIC_FIELDS = frozenset("""
+NUMERIC_FIELDS = QUALITY_NUMBERS | frozenset("""
 seq pid uptime_s conns open reload dropped dst_port server_timeouts resets dial_ms dial_tries dial_backups
 first_byte_ms dur_ms up down dgram_up dgram_down rotations native_up native_down path_moves tunnel_drops native_lost
 native_late assocs rcvbuf_drops tcp_rtt_ms tcp_unacked tcp_retransmits tcp_since_data_ms tcp_since_ack_ms
@@ -245,7 +249,8 @@ CLIENT_NUMBERS = frozenset(("dur_ms", "up", "down"))
 class ClientLog:
     """The "TCP Tunnel closed" lines of s5client by conn; dest, server and error are not kept."""
 
-    def __init__(self, paths):
+    def __init__(self, paths, top=20):
+        self.quality = Top(top)
         self.conns = {}
         self.files = []
         self.lines = 0
@@ -261,6 +266,9 @@ class ClientLog:
                     continue
                 info.lines += 1
                 self.lines += 1
+                if d.get("event") == "link_quality":
+                    quality_record(self.quality, d, "клиент")
+                    continue
                 if d.get("msg") != "TCP Tunnel closed":
                     continue
                 self.tcp += 1
@@ -362,6 +370,7 @@ def native_state(d, share_min):
 
 class Journal:
     def __init__(self, opts, client=None):
+        self.quality = Top(opts.top)
         self.opts = opts
         self.client = client.conns if client else {}
         self.lines = 0
@@ -421,6 +430,8 @@ class Journal:
         check_numbers(d, self.bad)
         if event in SESSION_EVENTS:
             self.session(d, t, event)
+        elif event == "link_quality":
+            quality_record(self.quality, d, "журнал")
         elif event == "account_minute":
             self.account_minute(d, t)
         elif event in PROCESS_EVENTS:
@@ -433,11 +444,13 @@ class Journal:
             self.notes.append(dict(t=t, d=d, event=event, accounts=[]))
 
     def feed_service(self, raw, info):
-        """From the service log only silent_burst, which the journal does not carry; every other line is not read."""
-        if "silent_burst" not in raw:
+        """Only read known quality records and silent bursts from the service log."""
+        if "silent_burst" not in raw and "link_quality" not in raw:
             return
         skipped, bad = Counter(), Counter()
         d = decode(raw, skipped)
+        if d is not None and d.get("event") == "link_quality":
+            quality_record(self.quality, d, "сервис")
         if d is not None and d.get("event") == "silent_burst":
             t = parse_time(d.get("time"))
             if t is None:
@@ -901,10 +914,44 @@ def section_sources(j, files, client, service, out):
     out += table(["поле", "строк"], [[k[:40], v] for k, v in ranked(j.unknown, 20)], right={1})
 
 
+def quality_record(top, d, source):
+    t = parse_time(d.get("time"))
+    if t is None:
+        return
+    # Keep only closed labels and numbers from client/service logs, never destinations.
+    leg = text(d, "leg")
+    reason = text(d, "reason")
+    if leg not in ("native_udp", "stream_udp", "stream_tcp", "target_tcp", "tunnel_tcp"):
+        return
+    if reason not in ("summary", "rtt_spike", "jitter_spike", "high_rtt", "send_stall", "reply_gap",
+                      "retransmit_timeout", "native_loss", "native_late", "udp_drop", "path_fallback",
+                      "probe_overdue", "probe_gap"):
+        return
+    conn = text(d, "conn")
+    fields = ("rtt_max_ms", "jitter_max_ms", "probe_wait_ms", "stall_ms", "native_lost", "native_late", "udp_drops")
+    values = [num(d, k, "-") for k in fields]
+    row = [fmt_t(t, True), source, text(d, "account") if source == "журнал" else "-",
+           conn if re.fullmatch("[0-9a-f]{12}", conn) else "-", leg, reason, *values]
+    top.add((reason != "summary", max(num(d, k) for k in fields[:4])), row, t.timestamp())
+
+
+def section_quality(j, client, out):
+    rows = j.quality.items() + (client.quality.items() if client else [])
+    if not rows:
+        return
+    out += ["## Качество соединений", "",
+            "Сначала предупреждения, затем минутные сводки. Пики указаны в мс. "
+            "Окна одного conn перекрываются. Записи сервиса и журнала могут дублироваться. "
+            "Ожидание UDP-пробы не дает точного RTT.", ""]
+    out += table(["время", "источник", "аккаунт", "conn", "участок", "событие", "RTT", "jitter",
+                  "ожидание пробы", "пауза", "lost", "late", "drops"], sorted(rows, key=lambda row: row[5] == "summary"))
+
+
 def render(j, client, files, service=()):
     j.link_drops()
     out = ["# Отчет по журналу сессий S5Core", ""]
     section_summary(j, out)
+    section_quality(j, client, out)
     if j.lines:
         section_hours(j, out)
         section_clusters(j, out)
@@ -979,7 +1026,7 @@ def build_parser():
 def main(argv=None):
     opts = build_parser().parse_args(argv)
     client_logs = distinct(opts.client_log)
-    client = ClientLog(client_logs) if client_logs else None
+    client = ClientLog(client_logs, opts.top) if client_logs else None
     j = Journal(opts, client)
     files = []
     for path in distinct(opts.journal):

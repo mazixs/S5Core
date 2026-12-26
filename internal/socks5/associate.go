@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/mazixs/S5Core/internal/quality"
 	"github.com/mazixs/S5Core/internal/relay"
 	"github.com/mazixs/S5Core/internal/session"
 	"github.com/mazixs/S5Core/internal/udpbuf"
@@ -764,6 +765,14 @@ func (s *Server) handleUDPTcpmux(ctx context.Context, conn conn, req *Request) e
 	defer t.dispatcher.close()
 	stopReport := s.startUDPReport(tunnelCtx, req, tcpConn)
 	defer stopReport()
+	if s.config.WatchRelay != nil && req.end != nil {
+		leg := "stream_udp"
+		if nativeSession != nil {
+			leg = "native_udp"
+		}
+		defer s.config.WatchRelay(tcpConn, req.end, quality.Link{Leg: "stream_tcp", TCP: tcpConn})()
+		defer s.config.WatchRelay(tcpConn, req.end, quality.Link{Leg: leg, UDP: t.qualitySnapshot})()
+	}
 
 	// Rotate the egress socket while it hears nothing back, so a match that
 	// lands on a dead link gets a fresh draw instead of waiting out the game's
@@ -866,6 +875,20 @@ type udpTunnel struct {
 	dispatcher *udpDispatcher
 	errCh      chan error
 	warnings   udpWarningBudget
+}
+
+func (t *udpTunnel) qualitySnapshot() quality.UDP {
+	a := t.req.end.udp.Snapshot()
+	u := quality.UDP{Up: a.TargetOut, Down: a.TargetIn, Drops: a.Drops, Fallbacks: uint64(t.path.moves.Load())}
+	if t.fallback != nil {
+		u.Drops += t.fallback.Dropped()
+	}
+	// Loss() on NativeAssociation finalizes gaps still open to reordering.
+	// Only read losses that have aged out while the association is live.
+	if live, ok := t.native.(interface{ LiveLoss() (uint64, uint64) }); ok {
+		u.Lost, u.Late = live.LiveLoss()
+	}
+	return u
 }
 
 // stop signals termination to every half. The cause goes first: the deadline

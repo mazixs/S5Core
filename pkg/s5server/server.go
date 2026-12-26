@@ -15,6 +15,7 @@ import (
 	"github.com/mazixs/S5Core/internal/buildinfo"
 	"github.com/mazixs/S5Core/internal/identity"
 	"github.com/mazixs/S5Core/internal/logging"
+	"github.com/mazixs/S5Core/internal/quality"
 	"github.com/mazixs/S5Core/internal/s5core"
 	"github.com/mazixs/S5Core/internal/session"
 	"github.com/mazixs/S5Core/internal/socks5"
@@ -92,6 +93,7 @@ type Server struct {
 	journal    atomic.Pointer[sessionJournal]
 	endMetrics *connEndMetrics
 	minutes    *minuteSummary
+	quality    quality.Monitor
 	connsEnded atomic.Int64
 	reloads    atomic.Int64
 	stopped    atomic.Bool
@@ -209,6 +211,7 @@ func NewServerWithOptions(cfg Config, opts ServerOptions) (*Server, error) {
 	socks5conf.OnAssociationEnd = associationEndHook(cfg.Telemetry)
 	socks5conf.OnUDPDrop = udpDropHook(cfg.Telemetry)
 	socks5conf.OnConnEnd = func(conn net.Conn, end *socks5.ConnEnd) { server.connEnded(conn, end) }
+	socks5conf.WatchRelay = func(c net.Conn, e *socks5.ConnEnd, l quality.Link) func() { return server.watchRelay(c, e, l) }
 	if !cfg.UDPTunnelTCPTuningOff {
 		socks5conf.OnUDPTunnel = udpTunnelTuner(logger)
 	}

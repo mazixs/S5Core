@@ -675,6 +675,7 @@ func handleClient(clientConn net.Conn, cfg clientParams, routes *domainMatcher) 
 	defer tunnels.Add(-1)
 	relayStart := time.Now()
 	tunnelReady(obfsConn, relayStart.Sub(setupStart))
+	defer cfg.watchTCP(obfsConn, "tunnel_tcp")()
 	r := relayAfter(clientConn, obfsConn, nil)
 	logRelayEnd(obfs.LogIDOf(obfsConn), dest, cfg, relayStart.Sub(setupStart), relayStart, r)
 }

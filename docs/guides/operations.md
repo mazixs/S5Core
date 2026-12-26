@@ -246,6 +246,56 @@ upgrade finishes before the first write. An ordinary dial, including
 a prewarmed connection, does not emit this summary. The record contains
 no URL, destination, credentials, payload or persistent connection ID.
 
+## Live link quality
+
+The client and server emit `event=link_quality` during a relay. Warnings are enabled at
+`warn` and above in verbosity. At `info` the monitor also reports nonempty one-minute
+windows. With `SESSION_LOG=abnormal` or `all` the private journal includes the account
+and, for CONNECT when destination logging is allowed, the port. Match the 12-digit
+hexadecimal `conn` across normal service logs and the journal. Minimal logging omits
+this identifier. No new packets, destination lookups or protocol changes are needed.
+
+| Leg | Observation |
+|---|---|
+| `tunnel_tcp` | Kernel smoothed RTT between the client and the proxy for CONNECT |
+| `target_tcp` | Proxy to destination TCP socket, measured on the server |
+| `stream_tcp` | TCP stream carrying UDP control and fallback data |
+| `native_udp` | Client probe RTT and directional association counters at each end |
+| `stream_udp` | Application datagram counters on stream-only associations |
+
+Neither a TCP ACK nor a UDP probe measures game server processing. Native RTT is only
+available to the probing client. Each side counts incoming native sequence gaps after
+the receive window advances, including probes. `native_late` counts out-of-order arrival.
+The time of the warning is when the counter changed. A packet may have gone missing earlier.
+
+The monitor samples every 500 ms, using up to 512 TCP legs and 128 UDP associations
+per instance. `quality_limited` reports omitted legs or rate-limited output. It does
+not wait for the full diagnostic recorder to select a socket. Shorter spikes can be
+missed. A warning of the same kind on one leg has a 10 s cooldown. Peaks survive in
+the minute window. Windows overlap across warnings and summaries, so do not sum them
+or add them to connection totals. Missing fields mean no measurement or zero events.
+
+* `rtt_ms` is the latest usable sample in this window. `rtt_min_ms`, `rtt_avg_ms`
+  and `rtt_max_ms` describe the window. `jitter_ms` is the mean absolute change
+  between consecutive RTT samples up to 2 s apart. `jitter_max_ms` is the largest
+  change. Idle TCP samples are excluded after the initial reading.
+* `rtt_spike` requires an increase of at least 50 ms and 50% over a slowly
+  adapting baseline. `jitter_spike` flags a step of at least 30 ms and 25% of
+  baseline while above baseline. A first reading of 500 ms or more is `high_rtt`.
+* `probe_overdue` and `probe_gap` distinguish delayed probes and at least a second
+  without an answer. `probe_wait_ms` measures silence since the first outstanding
+  probe. Ambiguous replies cannot provide a reliable round trip.
+* `send_stall` means unacknowledged TCP data for at least 1 s without progress.
+  `reply_gap` means requests continued for at least 1 s after three consecutive
+  two-way UDP samples without another reply. A loading screen can cause such a gap.
+  Other warnings distinguish retransmission timers, native loss, reordering bursts,
+  local drops and fallback to the stream.
+
+Use `scripts/journal_report.py sessions.jsonl --client-log s5client.log` to see live
+peaks alongside closed connections. For sampled flows with the recorder enabled,
+latency spikes, stalls, probe gaps and retransmission timeouts request an automatic
+incident under the usual cooldown and disk budget.
+
 ## Latency diagnostics
 
 The latency recorder is a black box for latency that comes and goes. While it is on, it keeps the last two minutes of measurements in memory: of the outer sockets, of the other side of their CONNECT relays, of the queue in front of the socket of a native UDP association and, on the client, of the setup of each CONNECT and of the native UDP path beside an association. When a spike starts, a native UDP path is lost or the operator asks, it saves those two minutes and the 90 seconds after to disk as an incident. It is off unless `S5_DIAGNOSTICS_DIR` is set, and it works the same in `s5core` and `s5client`. Off, each place that could record costs one atomic load: an accepted connection of the server, a tunnel of the client, a CONNECT relay and a native UDP association on both ends, and on the client also an accepted CONNECT and the native path of an association; an answered probe of a native path costs one check of a pointer. On, it also reads the clock twice on every read and write of a recorded socket, and the writer of a recorded queue updates three atomics per frame without reading the clock again.
