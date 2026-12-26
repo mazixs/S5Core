@@ -245,10 +245,12 @@ disconnect. Ordinary SOCKS connections keep their existing transport and
 cost. This SDK extension requires a dedicated endpoint at both ends.
 It adds no listeners to the server or client CLI.
 
-For two hosts, build the [standalone reverse TCP example](../../examples/reverse-tcp).
-The host with the private service dials the host running the consuming
-application. Each side fixes its own loopback address. Only the dedicated
-session port needs to be reachable between hosts.
+For two hosts, build [s5reverse](../../cmd/s5reverse). One host dials
+the other. Each can publish multiple loopback TCP and UDP services
+over the same session. Only the dedicated TCP session port needs to be
+reachable between hosts. See the [single-service example](../../examples/reverse-tcp)
+for a small SDK integration and the [Linux TUN guide](../../cmd/s5reverse/tun.md)
+for IP routing.
 
 Prepare a fresh session per account, peer and routing policy. Configure
 the initiator's `tls.Config` with its certificate, RootCAs and ServerName.
@@ -300,6 +302,17 @@ The TCP forward gives the remaining direction 30 seconds to drain after
 a half-close, including time blocked on the final socket write. A target
 reset interrupts the stream. Treat a partial response followed by an error
 as incomplete. Revoking a grant also interrupts a pending drain.
+
+Use `PublishUDP(name, target)` and `ForwardUDP(ctx, bind, name)` for a
+fixed loopback UDP service. The SDK reserves the `tcp/` and `udp/`
+prefixes. The caller supplies the name without its prefix. A local
+source address and port use one of the initiating peer's 32 shared
+stream slots. A minute without traffic releases it. Each source can
+queue 16 datagrams, each 0 to 65,507 bytes long. Extra datagrams can
+be dropped. Only the connected target socket can supply replies.
+Revocation interrupts current streams and blocks future opens.
+TCP retransmissions can delay these ordered datagrams. The existing
+native UDP relay remains a separate transport.
 
 For per-user reverse SOCKS, call `client.AllowExit(target)` for each
 permitted numeric TCP endpoint. Run `s5session.ListenSOCKS` on loopback

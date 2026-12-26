@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- [s5reverse](cmd/s5reverse) connects two peers over a dedicated mutual
+  TLS session, forwards multiple named TCP and UDP services and restores
+  listeners after a peer restart. The optional [Linux TUN link](cmd/s5reverse/tun.md)
+  carries IPv4 and IPv6 between explicit networks.
+- The [matrix UDP origin](scripts/matrix#one-udp-socket-for-game-ticks-and-voice-handoffs)
+  records arrival spacing and reordering. Game and voice reports separate
+  late replies from ticks skipped before transmission.
+
 - The optional [s5dns forwarder](cmd/s5dns) tries a pinned HTTPS
   resolver first. On failure it can reach Quad9 through one or two
   local SOCKS relays. Valid negative answers stay with the primary.
@@ -47,6 +55,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checks outside the runtime module graph.
 
 ### Fixed
+
+- Recheck Linux TCP progress before ending a stalled direct CONNECT when
+  the kernel acts late on the configured acknowledgment timeout.
+- Preserve resets on interrupted uploads after a target half-close and
+  distinguish abnormal WebSocket reads from clean completion.
+- Reclaim expired UDP fallback entries on admission. Give each native
+  server queue a temporary 64-packet reserve for short bursts.
 
 - Keep delayed native UDP pieces across bursts of completed pairs. Both
   peers report incomplete messages at close without increasing the

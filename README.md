@@ -24,6 +24,7 @@ applications that need a local SOCKS5 endpoint.
 | Access control | Passwords or individual tunnel keys, account quotas, expiry and source restrictions |
 | Operations | Prometheus metrics, structured logs, configuration reload and persistent account usage |
 | Go integration | Embed the server, manage accounts, or run the local SOCKS5 client through the [SDK](docs/guides/sdk.md) |
+| Two VPS hosts | Build [s5reverse](cmd/s5reverse) to forward private TCP and UDP services in either direction or link two Linux networks |
 
 Obfuscation does not guarantee resistance to every classifier. Applications must
 actually use the proxy; system-wide routing needs a [full-tunnel setup](docs/guides/testing.md#helper-scripts).

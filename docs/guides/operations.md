@@ -299,6 +299,17 @@ incident under the usual cooldown and disk budget.
 
 ### Locating a reset or a dropped datagram
 
+For a direct CONNECT, compare `ack_timeout_ms` (the configured budget)
+with `since_ack_ms`, `rto_ms`, `unacked_segments` and, when available,
+`send_window_bytes` on client stall or retransmission warnings. The
+kernel can reach the timeout on a later retransmission. With a positive
+budget and enough Linux TCP_INFO fields, the client samples every 500 ms
+and rechecks the socket before ending a stalled relay. This requires
+unacknowledged data, a retransmission and sustained silence from the
+peer. An observed zero window suspends this extra check. The kernel's
+own timeout still applies. The monitor covers up to 512 TCP legs.
+Neither mechanism promises an exact wall-clock deadline or replays data.
+
 For CONNECT with `end=reset`, the server journal records the first failed
 copy as `relay_direction` (`client_to_target` or `target_to_client`).
 When available, `relay_op=read` points to the source socket and
@@ -307,6 +318,14 @@ When available, `relay_op=read` points to the source socket and
 These fields describe the observation on the relay. They cannot establish
 which network element originally interrupted the connection.
 
+On the WSS client, `ws_close=1006` means the transport ended without a
+WebSocket Close frame. Correlate `conn` and UTC timestamps with the
+server record when logging policy permits. For instance, a server
+`target_to_client` read reset was observed on the backend socket.
+A `client_to_target` read with `unexpected_eof` points to interrupted
+input from the tunnel. A confirmed interrupted upload aborts the target
+socket, including after a target FIN. A clean half-close still drains.
+
 Use the final `assoc_end` on the server and `UDP Tunnel closed` on the client
 for per-association totals. An older log without a breakdown cannot assign
 a cause to a particular drop.
@@ -314,7 +333,7 @@ a cause to a particular drop.
 | Counter | Where it is counted |
 |---|---|
 | `native_lost`, `native_late` | Native sequence gaps and reordering in the receiving direction, including probes. |
-| `native_queue_drops` | Verified data packets refused by the server's full per-association queue before reassembly and relay. |
+| `native_queue_drops` | Verified data packets refused by the server's per-association queue before reassembly and relay. |
 | `native_incomplete_pairs` | Two-packet messages started but never reassembled by this receiver, including evicted, expired and still pending pieces at close. The missing piece may already count as a sequence gap or a queue drop. The sender may also have retried over TCP. |
 | `tunnel_queue_drops` | Outgoing fallback frames rejected at admission by the frame or queue limits. |
 | `tunnel_age_drops` | Queued frames that expired before the stream writer could send them. |
@@ -323,6 +342,13 @@ a cause to a particular drop.
 Keep the two directions and these stages separate. A native packet can
 carry only part of a datagram. A zero socket receive-drop count does not
 rule out a full application queue.
+
+The server queue normally holds 64 packets. A short burst can use another
+64. Once the receiver drains part of that reserve it cannot refill until
+the queue empties. The fallback writer has separate limits of 1,024 frames
+and 2 MiB. Under pressure it first frees entries older than 250 ms and
+counts them as age drops. Fresh arrivals can still be refused when the
+remaining queue is full.
 
 ## Latency diagnostics
 

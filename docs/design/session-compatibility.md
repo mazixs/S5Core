@@ -44,6 +44,31 @@ therefore lasts until the handler returns, the service is revoked or the
 session is canceled. A reset aborts both directions. The remaining copy
 after a FIN has one deadline covering both read and write.
 
+## Decision for named datagrams and routed packets
+
+The [two-host CLI](../../cmd/s5reverse) needs multiple services, recovery
+after a peer restart and optional IP routing. Keep all three above the
+existing session records. Each side selects its own addresses. Neither a
+request nor a payload can install a route or select a new service target.
+
+- `udp/<name>` uses one ordered stream per local source and a connected
+  socket at the service. A two-byte big-endian length precedes each
+  payload, including an empty one. The cap is 65,507 bytes.
+- `ip/1/<mtu>` identifies the routed packet format and matching device
+  MTU. The dialing peer opens one stream. Each IP packet has a two-byte
+  big-endian length in the range 1 through the MTU. Both peers validate
+  packet headers and their own source and destination prefixes. A bad
+  frame length ends the link. A rejected packet leaves framing intact.
+- A detached path keeps the session's 20-second recovery window, including
+  a pending IP service open. After expiry the CLI creates a new session
+  and rebinds the configured services. A restart loses active sockets.
+
+This trades independent delivery for reuse of the ordered transport.
+It leaves the native datagram format and regular proxy listeners untouched.
+Peers must agree on service names. Older SDK applications using a custom
+`udp/` prefix must rename those services before upgrading. To roll back,
+stop both processes and remove any operator-created routes and devices.
+
 ## Conditions for a change to the original opening
 
 A change on ordinary listeners still needs a versioned specification,
