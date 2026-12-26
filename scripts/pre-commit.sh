@@ -186,6 +186,13 @@ else
 	fi
 	step "Тесты Go-модуля стендов"
 	if (cd scripts/matrix && go test -race -count=1 ./...); then ok "matrix Go tests"; else bad "matrix Go tests"; fi
+	# С -race sync.Pool намеренно отбрасывает часть возвращаемых буферов.
+	step "Бюджеты аллокаций без инструментирования"
+	if go test -count=1 -run 'Costs(No|Few)Allocations$' ./internal/s5client ./internal/socks5 ./pkg/nativeudp ./pkg/s5server; then
+		ok "бюджеты аллокаций соблюдены"
+	else
+		bad "превышен бюджет аллокаций или не прошел обмен данными"
+	fi
 	step "Тесты с детектором гонок"
 	report_dir="${CI_REPORT_DIR:-.ci-reports}"
 	mkdir -p "$report_dir" && rm -f coverage.txt "$report_dir/tests.jsonl" "$report_dir/summary.md" "$report_dir/metrics.json"
