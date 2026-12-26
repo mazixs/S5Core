@@ -24,6 +24,49 @@ func TestEchoSourceAllowlist(t *testing.T) {
 	}
 }
 
+// Feed the real echo loop two remote addresses without relying on an
+// external interface or a timeout to establish that no reply was sent.
+type scriptedEchoSocket struct {
+	sources []netip.AddrPort
+	replies []netip.AddrPort
+	done    chan struct{}
+}
+
+func (*scriptedEchoSocket) LocalAddr() net.Addr { return &net.UDPAddr{} }
+
+func (s *scriptedEchoSocket) ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort, error) {
+	if len(s.sources) == 0 {
+		close(s.done)
+		return 0, netip.AddrPort{}, net.ErrClosed
+	}
+	from := s.sources[0]
+	s.sources = s.sources[1:]
+	copy(b[16:], tickMarker)
+	return 120, from, nil
+}
+
+func (s *scriptedEchoSocket) WriteToUDPAddrPort(b []byte, to netip.AddrPort) (int, error) {
+	s.replies = append(s.replies, to)
+	return len(b), nil
+}
+
+func TestUDPEchoFiltersEachSourceBeforeReply(t *testing.T) {
+	denied := netip.MustParseAddrPort("192.0.2.2:40000")
+	permitted := netip.MustParseAddrPort("192.0.2.1:40001")
+	for _, timed := range []bool{false, true} {
+		socket := &scriptedEchoSocket{sources: []netip.AddrPort{denied, permitted}, done: make(chan struct{})}
+		startUDPEcho(socket, allowed{netip.PrefixFrom(permitted.Addr(), 32)}, timed)
+		select {
+		case <-socket.done:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed=%t: echo loop stopped consuming packets", timed)
+		}
+		if len(socket.replies) != 1 || socket.replies[0] != permitted {
+			t.Errorf("timed=%t: replies sent to %v, want only %v", timed, socket.replies, permitted)
+		}
+	}
+}
+
 func TestTimedUDPEcho(t *testing.T) {
 	server, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {

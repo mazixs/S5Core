@@ -184,7 +184,13 @@ func startOrigin(ip net.IP, allow allowed, datagrams bool) *origin {
 	return o
 }
 
-func startUDPEcho(ue *net.UDPConn, allow allowed, timed bool) string {
+type echoSocket interface {
+	LocalAddr() net.Addr
+	ReadFromUDPAddrPort([]byte) (int, netip.AddrPort, error)
+	WriteToUDPAddrPort([]byte, netip.AddrPort) (int, error)
+}
+
+func startUDPEcho(ue echoSocket, allow allowed, timed bool) string {
 	epoch := time.Now()
 	go func() {
 		b := make([]byte, 65535)
