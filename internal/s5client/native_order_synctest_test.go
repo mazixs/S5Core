@@ -290,7 +290,8 @@ func TestTheClosingLineSaysWhichPathTheDatagramsTook(t *testing.T) {
 			"native_data_write_errors": uint64(0), "native_read_errors": uint64(0), "native_rejected_packets": uint64(0),
 			"native_received": uint64(1), "tcp_received": uint64(1), "tunnel_drops": uint64(0),
 			"tunnel_queue_drops": uint64(0), "tunnel_age_drops": uint64(0),
-			"native_limit": nativeudp.MaxWire, "size_probes": uint64(0),
+			"native_incomplete_pairs": uint64(0),
+			"native_limit":            nativeudp.MaxWire, "size_probes": uint64(0),
 			"native_lost": uint64(0), "native_late": uint64(0),
 			"native_route_candidates": uint64(0), "native_route_moved": false}
 		if !maps.Equal(got, want) {

@@ -315,6 +315,7 @@ a cause to a particular drop.
 |---|---|
 | `native_lost`, `native_late` | Native sequence gaps and reordering in the receiving direction, including probes. |
 | `native_queue_drops` | Verified data packets refused by the server's full per-association queue before reassembly and relay. |
+| `native_incomplete_pairs` | Two-packet messages started but never reassembled by this receiver, including evicted, expired and still pending pieces at close. The missing piece may already count as a sequence gap or a queue drop. The sender may also have retried over TCP. |
 | `tunnel_queue_drops` | Outgoing fallback frames rejected at admission by the frame or queue limits. |
 | `tunnel_age_drops` | Queued frames that expired before the stream writer could send them. |
 | `tunnel_drops` | Sum of the previous two fallback counters on that sender. |

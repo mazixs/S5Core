@@ -168,6 +168,7 @@ type ConnEnd struct {
 	TunnelQueueDrops       int64
 	TunnelAgeDrops         int64
 	NativeQueueDrops       int64 // Received data discarded before the relay.
+	NativeIncompletePairs  int64 // Started but never joined on this receiver.
 	NativeLost, NativeLate int64
 	// UDPRelay describes relay stages, not reception at the remote application.
 	UDPRelay UDPRelaySnapshot
@@ -217,6 +218,9 @@ func (e *ConnEnd) nativeEnded(a NativeAssociation) {
 	lost, late := a.Loss()
 	e.NativeLost, e.NativeLate = int64(lost), int64(late)
 	e.NativeQueueDrops = int64(nativeQueueDrops(a))
+	if p, ok := a.(interface{ IncompletePairs() uint64 }); ok {
+		e.NativeIncompletePairs = int64(p.IncompletePairs())
+	}
 }
 
 // assocTotals is filled by the meters of an association as they flush, so a

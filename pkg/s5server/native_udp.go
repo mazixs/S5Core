@@ -50,7 +50,8 @@ func (a *nativeAssociation) Close()             { a.hub.Remove(a.session) }
 func (a *nativeAssociation) Resync(next uint64) { a.hub.Resync(a.session, next) }
 func (a *nativeAssociation) Next() uint64       { return a.session.Next() }
 
-func (a *nativeAssociation) DataQueueDrops() uint64 { return a.session.DataQueueDrops() }
+func (a *nativeAssociation) DataQueueDrops() uint64  { return a.session.DataQueueDrops() }
+func (a *nativeAssociation) IncompletePairs() uint64 { return a.pairs.Incomplete() }
 
 func (a *nativeAssociation) LiveLoss() (lost, late uint64) {
 	l := a.session.Loss()

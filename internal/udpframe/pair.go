@@ -24,9 +24,11 @@ var buffers = sync.Pool{New: func() any { return new([MaxMessage]byte) }}
 // Pairs belongs to one association. A nil receiver keeps the legacy wire.
 // Each direction has its own message numbers, independent of packet counters.
 type Pairs struct {
-	next atomic.Uint64
-	mu   sync.Mutex
-	ring [slots]partial
+	next       atomic.Uint64
+	mu         sync.Mutex
+	high, seen uint64
+	incomplete uint64
+	pending    [slots]partial
 }
 
 type partial struct {
@@ -67,6 +69,62 @@ func (p *Pairs) Send(d []byte, single int, write func([]byte) error) error {
 	return nil
 }
 
+// Incomplete counts messages started but not assembled, including pending
+// pieces. Read it at association end. A sender may have retried over TCP.
+func (p *Pairs) Incomplete() uint64 {
+	if p == nil {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.incomplete
+}
+
+// slot remembers the last 64 message numbers independently of the 16
+// buffers. A run of completed messages must not evict a delayed half.
+// The caller holds mu. A retired message cannot start again.
+func (p *Pairs) slot(id uint64) *partial {
+	if id > p.high {
+		p.seen <<= id - p.high
+		p.high = id
+	}
+	bit := uint64(1) << (p.high - id)
+	if bit == 0 {
+		return nil
+	}
+	// Consecutive IDs use different slots. Only collisions or duplicates
+	// need a scan of the other pending messages.
+	preferred := &p.pending[id%slots]
+	if p.seen&bit != 0 {
+		if preferred.id == id {
+			return preferred
+		}
+		for i := range p.pending {
+			if p.pending[i].id == id {
+				return &p.pending[i]
+			}
+		}
+		return nil
+	}
+	p.seen |= bit
+	if preferred.data == nil {
+		return preferred
+	}
+	oldest := &p.pending[0]
+	for i := range p.pending {
+		s := &p.pending[i]
+		if s.data == nil {
+			return s
+		}
+		// A coarse clock may give an entire burst the same timestamp.
+		// Keep the newest message numbers instead of recycling slot zero.
+		if s.at.Before(oldest.at) || s.at.Equal(oldest.at) && s.id < oldest.id {
+			oldest = s
+		}
+	}
+	return oldest
+}
+
 // Receive runs after authentication, replay filtering and path checks.
 // It never holds up a subsequent datagram to wait for a missing piece.
 // The caller consumes data synchronously, including on the unsplit path.
@@ -92,8 +150,8 @@ func (p *Pairs) Receive(counter uint64, data []byte, deliver func(uint64, []byte
 		return
 	}
 	p.mu.Lock()
-	s := &p.ring[id%slots]
-	if id < s.id || (id == s.id && (s.data == nil || s.size != size || s.second == second || time.Since(s.at) > lifetime)) {
+	s := p.slot(id)
+	if s == nil {
 		p.mu.Unlock()
 		return
 	}
@@ -103,13 +161,25 @@ func (p *Pairs) Receive(counter uint64, data []byte, deliver func(uint64, []byte
 			buf = buffers.Get().(*[MaxMessage]byte)
 		}
 		*s = partial{id: id, counter: counter, at: time.Now(), second: second, size: size, data: buf}
+		p.incomplete++
 		copy(buf[lo:hi], data[header:])
 		p.mu.Unlock()
 		return
 	}
+	if time.Since(s.at) > lifetime {
+		buffers.Put(s.data)
+		*s = partial{}
+		p.mu.Unlock()
+		return
+	}
+	if s.size != size || s.second == second {
+		p.mu.Unlock()
+		return
+	}
 	buf := s.data
-	s.data = nil
 	counter = max(counter, s.counter)
+	*s = partial{}
+	p.incomplete--
 	p.mu.Unlock()
 	copy(buf[lo:hi], data[header:])
 	deliver(counter, buf[:size])

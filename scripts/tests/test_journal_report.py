@@ -815,6 +815,19 @@ class Udp(Files):
         self.assertIn("Счетчик есть у 2 из 4 ассоциаций", section)
         self.assertIn("| alice | new | 7 |", section)
 
+    def test_incomplete_pairs_are_per_receiver_and_old_logs_have_no_count(self):
+        lines = [assoc_end(at(1), "old"), assoc_end(at(2), "new", native_incomplete_pairs=2),
+                 assoc_end(at(3), "invalid", native_incomplete_pairs="2")]
+        client = [line("UDP Tunnel closed", at(1), tunnel_drops=0, native_incomplete_pairs=4),
+                  line("UDP Tunnel closed", at(2), tunnel_drops=0, native_incomplete_pairs=0)]
+        j = analyze(lines)
+        self.assertEqual(dict(j.bad), {"native_incomplete_pairs": 1})
+        self.assertFalse(j.unknown)
+        self.assertEqual([j.native[k] for k in ("pair_reports", "incomplete", "drops", "lost")], [1, 2, 0, 0])
+        _, out = self.run_main(self.write("journal", lines), "--client-log", self.write("client", client))
+        self.assertIn("На сервере осталось несобранных пар (`native_incomplete_pairs`) - 2. Записей со счетчиком - 1", out)
+        self.assertIn("На клиенте осталось несобранных пар (`native_incomplete_pairs`) - 4. Записей со счетчиком - 2", out)
+
     def test_no_associations_and_no_native_are_said_plainly(self):
         _, out = self.run_main(self.write("s.jsonl", [conn_end(at(1), "c1")]))
         self.assertIn("В журнале нет `assoc_end`.", out)

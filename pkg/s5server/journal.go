@@ -540,6 +540,7 @@ func (j *sessionJournal) connEnd(id, transport, client string, e *socks5.ConnEnd
 				l.Int("native_lost", e.NativeLost)
 				l.Int("native_late", e.NativeLate)
 				l.Int("native_queue_drops", e.NativeQueueDrops)
+				l.Int("native_incomplete_pairs", e.NativeIncompletePairs)
 			}
 		}
 		if tcp != nil && silentEnd(e.End()) {

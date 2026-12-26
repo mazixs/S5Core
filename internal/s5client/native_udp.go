@@ -356,7 +356,8 @@ func (n *nativeClient) logStats(final bool) []any {
 		"native_lost", loss.Lost, "native_late", loss.Late,
 		"native_route_candidates", n.stats.routeCandidates.Load(), "native_route_moved", n.stats.routeMoved.Load()}
 	if final {
-		attrs = append(attrs, "tunnel_queue_drops", queue, "tunnel_age_drops", age)
+		attrs = append(attrs, "tunnel_queue_drops", queue, "tunnel_age_drops", age,
+			"native_incomplete_pairs", n.pairs.Incomplete())
 	}
 	return attrs
 }

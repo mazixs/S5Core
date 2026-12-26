@@ -33,7 +33,7 @@ QUALITY_NUMBERS = frozenset("""
 window_ms samples rtt_ms baseline_ms rtt_min_ms rtt_avg_ms rtt_max_ms jitter_ms jitter_max_ms
 stall_ms retransmits retrans_bytes rto_events up_packets down_packets path_fallbacks overdue_probes probe_wait_ms
 """.split())
-TUNNEL_COUNTS = frozenset(("tunnel_drops", "tunnel_queue_drops", "tunnel_age_drops"))
+TUNNEL_COUNTS = frozenset(("tunnel_drops", "tunnel_queue_drops", "tunnel_age_drops", "native_incomplete_pairs"))
 KNOWN_FIELDS = QUALITY_NUMBERS | TUNNEL_COUNTS | frozenset("""
 leg reason
 time level msg event seq boot version go_version pid transports session_log prev_unclean uptime_s conns open
@@ -256,7 +256,11 @@ def tunnel_split(d):
     return None
 
 
-def count_tunnel_drops(counts, d):
+def count_udp_close(counts, d):
+    pairs = num(d, "native_incomplete_pairs", -1)
+    if pairs >= 0:
+        counts["pair_reports"] += 1
+        counts["incomplete"] += pairs
     total = num(d, "tunnel_drops")
     counts["drops"] += total
     counts["dropped"] += total > 0
@@ -295,7 +299,7 @@ class ClientLog:
                     continue
                 if d.get("msg") == "UDP Tunnel closed" and "tunnel_drops" in d:
                     check_numbers(d, self.bad, TUNNEL_COUNTS)
-                    count_tunnel_drops(self.udp, d)
+                    count_udp_close(self.udp, d)
                     continue
                 if d.get("msg") != "TCP Tunnel closed":
                     continue
@@ -580,7 +584,7 @@ class Journal:
         n["dgrams"] += num(d, "dgram_up") + num(d, "dgram_down")
         n["moves"] += num(d, "path_moves")
         n["moved"] += num(d, "path_moves") > 0
-        count_tunnel_drops(n, d)
+        count_udp_close(n, d)
         # Native receive queue drops happen after packet authentication.
         # They are independent of stream drops and sequence gaps.
         queued_out = num(d, "native_queue_drops", -1)
@@ -932,6 +936,17 @@ def section_udp(j, out):
             out += table(["завершено", "аккаунт", "conn", "native_queue_drops"], rows, right={3})
 
 
+    if n["pair_reports"]:
+        out += [pair_summary(n, "сервере"), ""]
+
+
+def pair_summary(counts, receiver):
+    return (f"На {receiver} осталось несобранных пар (`native_incomplete_pairs`) - {counts['incomplete']}. "
+            f"Записей со счетчиком - {counts['pair_reports']}. "
+            "Пропущенная часть могла уже попасть в счетчики потерь или сбросов. "
+            "Отправитель мог повторить датаграмму по TCP.")
+
+
 def section_client(j, client, out):
     out += ["## 7. Склейка с логом клиента", ""]
     if client is None:
@@ -940,6 +955,8 @@ def section_client(j, client, out):
     if client.udp["split"] or client.udp["drops"]:
         out += [f"По строкам `UDP Tunnel closed` на клиенте `tunnel_drops` всего {client.udp['drops']}. "
                 + drop_causes(client.udp), ""]
+    if client.udp["pair_reports"]:
+        out += [pair_summary(client.udp, "клиенте"), ""]
     found = len(j.matched)
     out += [f"- Строк лога клиента: {client.lines}; из них `TCP Tunnel closed`: {client.tcp}, "
             f"с `conn` и временем: {len(client.conns)}.",

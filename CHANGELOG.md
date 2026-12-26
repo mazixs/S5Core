@@ -48,6 +48,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Keep delayed native UDP pieces across bursts of completed pairs. Both
+  peers report incomplete messages at close without increasing the
+  16-message reassembly buffer limit.
 - Drain the last reverse TCP write after FIN, propagate resets, and free
   half-closed forwards and reverse SOCKS connections on revocation.
 - Recheck intermediate ingresses after failed setup without replaying a

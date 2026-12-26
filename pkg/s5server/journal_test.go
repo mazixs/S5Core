@@ -52,7 +52,7 @@ var journalFields = map[string]bool{
 	"udp_drops": true, "target_write_errors": true,
 	"native_up": true, "native_down": true, "path_moves": true, "tunnel_drops": true,
 	"tunnel_queue_drops": true, "tunnel_age_drops": true,
-	"native_lost": true, "native_late": true, "native_queue_drops": true,
+	"native_lost": true, "native_late": true, "native_queue_drops": true, "native_incomplete_pairs": true,
 	"assocs": true, "rcvbuf_drops": true,
 	"probe_wait_ms": true,
 	"leg":           true, "reason": true, "window_ms": true, "samples": true, "rtt_ms": true, "baseline_ms": true,
@@ -740,6 +740,7 @@ func TestOnlyANativeAssociationReportsItsPath(t *testing.T) {
 		Command: socks5.AssociationNative, Result: socks5.ResultOK, ClosedBy: socks5.EndedByClient,
 		DatagramsUp: 30, DatagramsDown: 40, NativeUp: 25, NativeDown: 31, PathMoves: 2, TunnelDrops: 3,
 		TunnelQueueDrops: 1, TunnelAgeDrops: 2, NativeLost: 4, NativeLate: 5, NativeQueueDrops: 6,
+		NativeIncompletePairs: 7,
 	}, nil)
 	j.connEnd("0123456789ac", "obfs", "", &socks5.ConnEnd{
 		Command: socks5.AssociationTunnel, Result: socks5.ResultOK, ClosedBy: socks5.EndedByClient,
@@ -760,7 +761,8 @@ func TestOnlyANativeAssociationReportsItsPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	for field, want := range map[string]float64{"native_up": 25, "native_down": 31, "path_moves": 2, "tunnel_drops": 3,
-		"tunnel_queue_drops": 1, "tunnel_age_drops": 2, "native_lost": 4, "native_late": 5, "native_queue_drops": 6} {
+		"tunnel_queue_drops": 1, "tunnel_age_drops": 2, "native_lost": 4, "native_late": 5, "native_queue_drops": 6,
+		"native_incomplete_pairs": 7} {
 		if native[field] != want {
 			t.Errorf("%s = %v, want %v: %s", field, native[field], want, lines[0])
 		}

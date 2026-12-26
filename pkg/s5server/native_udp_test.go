@@ -17,6 +17,7 @@ import (
 
 	"github.com/mazixs/S5Core/internal/quality"
 	"github.com/mazixs/S5Core/internal/socks5"
+	"github.com/mazixs/S5Core/internal/udpframe"
 	"github.com/mazixs/S5Core/pkg/nativeudp"
 	"github.com/mazixs/S5Core/pkg/obfs"
 	"github.com/mazixs/S5Core/pkg/veil"
@@ -625,6 +626,7 @@ func nativePeerPair(t *testing.T) (*nativeAssociation, *nativeudp.Session, *net.
 
 func TestNativeInputQueueDropsReachLiveQualityAndAssociationEnd(t *testing.T) {
 	a, client, udp := nativePeerPair(t)
+	a.pairs = new(udpframe.Pairs)
 	target, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
@@ -634,7 +636,20 @@ func TestNativeInputQueueDropsReachLiveQualityAndAssociationEnd(t *testing.T) {
 	// Fill the real queue before starting the relay so no scheduler timing
 	// determines how many packets are discarded.
 	capacity := cap(a.session.Packets())
-	for range capacity + 3 {
+	// Deliver just one piece. A sender can abandon the second write and
+	// retry over the stream without creating a packet sequence gap.
+	var tx udpframe.Pairs
+	second := false
+	if err := tx.Send(make([]byte, 1450), client.MaxPayload(), func(piece []byte) error {
+		if second {
+			return io.ErrShortWrite
+		}
+		second = true
+		return client.SealWrite(nativeudp.KindData, piece, func(b []byte) error { _, err := udp.Write(b); return err })
+	}); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("second write: %v", err)
+	}
+	for range capacity - 1 + 3 {
 		if err := client.SealWrite(nativeudp.KindData, body, func(b []byte) error { _, err := udp.Write(b); return err }); err != nil {
 			t.Fatal(err)
 		}
@@ -669,7 +684,7 @@ func TestNativeInputQueueDropsReachLiveQualityAndAssociationEnd(t *testing.T) {
 	}
 	_ = target.SetReadDeadline(time.Now().Add(3 * time.Second))
 	var b [16]byte
-	for range capacity {
+	for range capacity - 1 {
 		if n, _, err := target.ReadFromUDPAddrPort(b[:]); err != nil || string(b[:n]) != "tick" {
 			t.Fatalf("target received %q: %v", b[:n], err)
 		}
@@ -677,6 +692,9 @@ func TestNativeInputQueueDropsReachLiveQualityAndAssociationEnd(t *testing.T) {
 	_ = conn.Close()
 	select {
 	case e := <-ended:
+		if e.NativeIncompletePairs != 1 {
+			t.Fatalf("got %d incomplete pairs, want the abandoned message", e.NativeIncompletePairs)
+		}
 		if live.Drops != 3 || live.Lost != 0 || e.NativeQueueDrops != 3 || e.NativeLost != 0 || e.TunnelDrops != 0 || e.UDPRelay.Drops != 0 {
 			t.Fatalf("live=%+v queue=%d lost=%d tunnel=%d relay=%d", live, e.NativeQueueDrops, e.NativeLost, e.TunnelDrops, e.UDPRelay.Drops)
 		}

@@ -63,9 +63,12 @@ The left piece contains the first floor(size / 2) bytes. The right
 piece contains the remainder.
 
 Join only matching opposite sides with exact lengths. Use the higher
-packet counter for delivery. The receiver has 16 slots indexed by message
-number modulo 16. A newer number can evict an incomplete message and
-a piece older than one second cannot complete it. Duplicates cannot
+packet counter for delivery. The receiver remembers the last 64 message
+numbers and buffers up to 16 incomplete messages. Completed messages
+free their slots immediately. This lets a delayed piece survive a burst
+of complete pairs without raising the payload memory limit. When all
+slots are occupied the oldest incomplete message is evicted. A piece
+older than one second cannot complete a pair. Duplicates cannot
 complete it twice. Other messages proceed independently. A failed
 write can fall back to the stream without sending an incomplete message
 to the application. Loss of either piece in transit loses that datagram.

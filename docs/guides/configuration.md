@@ -577,7 +577,8 @@ cumulative. Additional cumulative fields are:
   `tcp_sent_other`, `tcp_sent_oversize` and `tunnel_drops` counters; TCP path
   selection is not confirmation that the queued frame was written;
 - the final native association record splits `tunnel_drops` into
-  `tunnel_queue_drops` and `tunnel_age_drops`. The server also reports
+  `tunnel_queue_drops` and `tunnel_age_drops`. Both ends report unfinished
+  two-packet messages as `native_incomplete_pairs`. The server also reports
   `native_queue_drops` for its incoming data queue. See
   [drop locations and reset directions](operations.md#locating-a-reset-or-a-dropped-datagram);
 - `native_up`, `native_heard`, `native_data_write_errors`, `native_read_errors`,
