@@ -105,9 +105,9 @@ now reserve one separate native UDP association. The server must accept
 the exact `0x84` request for `0.0.0.0:0`. The client sends no application
 data or native probes on that association until a local request claims it.
 
-Three active opens must show two matching intervals as above. Each must
-carry at least 20 datagrams in each direction during its first two seconds.
-The last association must also pass the same activity check from four to
+In this comparison three active opens had to show two matching intervals.
+Each had to carry at least 20 datagrams in each direction during its first
+two seconds. The last association also had to pass that check from four to
 two seconds before the expected switch. The reservation lasts at most
 three seconds including setup. A matching request can claim it from
 one second before the prediction until one second after it. Another
@@ -128,3 +128,36 @@ The first two changes still took about 113 ms. TCP setup p95 was 49 ms in
 both runs. These are synthetic results for regular, overlapping sockets.
 See the [mixed-traffic and authentication tests](../../internal/s5client/udp_handoff_test.go)
 and the [expired reservation test](../../internal/s5client/udp_handoff_expiry_test.go).
+
+## First minute of a native stream
+
+The [field observation](../plan/draft.md#ч-39-голосовой-клиент-меняет-udp-сокет-раз-в-минуту-07102026)
+showed a new voice socket every minute. Waiting for two measured intervals
+left the first two changes exposed to setup latency. With `PREWARM`, the
+client now tries one prediction at 60 seconds on a fresh native route or
+after more than two minutes between active opens. If the first measured
+interval is within one second of that estimate, the client can also
+prepare for the second change. From then on the ordinary rule of two
+matching measured intervals applies, including intervals other than a minute.
+
+Early predictions check the first two seconds, the two seconds ending
+two seconds before the predicted change, and the average from opening
+through that second sample. The busier direction must average 10–100
+datagrams per second, the quieter at least one per second. Both must
+average at most 512 bytes per datagram including the SOCKS header.
+Sparse traffic from a listener also qualifies during later native handoffs.
+Once a series starts, a sparse exchange outside the expected window
+cannot displace it. The existing two-way threshold of 20 datagrams per sample
+still qualifies streams with a measured cadence regardless of size.
+
+The predictor uses counters only. A game with similar rates may also trigger
+one unused reservation. No further reservation is scheduled until another
+active open. A silent direction, a crowded route with unrelated active UDP
+opens, or a gap outside the prediction window can leave a switch on the
+normal setup path. The limit of one reservation for up to three seconds
+including setup and the local authentication rules above still apply.
+
+The [clock-controlled tests](../../internal/s5client/udp_handoff_test.go)
+exercise four socket changes from a fresh start and the expiration of
+an unused reservation. They measure setup in a simulated transport.
+The benchmark tables above predate this change.

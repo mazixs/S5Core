@@ -19,6 +19,9 @@ type Info struct {
 	// Retransmits is how many times in a row the retransmit timer has fired
 	// without an acknowledgement; zero on a healthy path.
 	Retransmits uint8
+	// Probes is Linux's count of unanswered probes, including keepalives
+	// and zero-window probes. It does not by itself identify a timeout.
+	Probes uint8
 	// SinceData and SinceAck are the time since the peer last sent data and
 	// last acknowledged anything.
 	SinceData, SinceAck time.Duration

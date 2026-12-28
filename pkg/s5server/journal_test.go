@@ -60,6 +60,7 @@ var journalFields = map[string]bool{
 	"stall_ms": true, "retransmits": true, "retrans_bytes": true, "rto_events": true, "up_packets": true,
 	"down_packets": true, "path_fallbacks": true, "overdue_probes": true,
 	"tcp_rtt_ms": true, "tcp_unacked": true, "tcp_retransmits": true, "tcp_since_data_ms": true, "tcp_since_ack_ms": true,
+	"tcp_state": true, "tcp_probes": true, "timeout_source": true,
 }
 
 func TestLiveQualityCorrelatesWithPrivateJournalWithoutPublishingAccount(t *testing.T) {
@@ -689,11 +690,11 @@ func TestOnlyAConnectResetCarriesRelayDetails(t *testing.T) {
 // What the kernel says of the socket answers the one question a closed-for-
 // silence connection leaves: was the path dead or the client quiet. The state
 // is written for the ends that ask it and for no other, so an ordinary line
-// does not grow by five fields.
+// does not grow by these fields.
 func TestOnlyASilentEndCarriesTheStateOfItsSocket(t *testing.T) {
 	file := &failingFile{}
 	j := &sessionJournal{Journal: logging.NewJournal(file, "b00710ad"), all: true, dst: true}
-	tcp := &tcptune.Info{RTT: 43 * time.Millisecond, Unacked: 7, Retransmits: 3,
+	tcp := &tcptune.Info{RTT: 43 * time.Millisecond, Unacked: 7, Retransmits: 3, State: 7, Probes: 9,
 		SinceData: 31 * time.Second, SinceAck: 29 * time.Second}
 	for _, by := range []string{socks5.ClosedByClient, socks5.ClosedByServerTimeout, socks5.ClosedByReset} {
 		j.connEnd("0123456789ab", "obfs", "", &socks5.ConnEnd{
@@ -704,7 +705,7 @@ func TestOnlyASilentEndCarriesTheStateOfItsSocket(t *testing.T) {
 		Command: socks5.CmdConnect, Result: socks5.ResultOK, ClosedBy: socks5.ClosedByServerTimeout,
 	}, nil)
 	j.connEnd("0123456789ad", "obfs", "", &socks5.ConnEnd{
-		Command: socks5.AssociationTunnel, Result: socks5.ResultOK, ClosedBy: socks5.EndedByTimeout,
+		Command: socks5.AssociationTunnel, Result: socks5.ResultOK, ClosedBy: socks5.EndedByTimeout, TimeoutSource: "kernel",
 	}, tcp)
 	j.Flush()
 	file.mu.Lock()
@@ -720,10 +721,17 @@ func TestOnlyASilentEndCarriesTheStateOfItsSocket(t *testing.T) {
 			t.Fatalf("%q: %v", lines[i], err)
 		}
 		_, has := m["tcp_unacked"]
+		if (i == 4 && m["timeout_source"] != "kernel") || (i != 4 && m["timeout_source"] != nil) {
+			t.Errorf("line %d: unexpected timeout source %v", i, m["timeout_source"])
+		}
+		if !wantState && (m["tcp_state"] != nil || m["tcp_probes"] != nil) {
+			t.Errorf("line %d: unexpected TCP state or probe count", i)
+		}
 		if has != wantState {
 			t.Errorf("line %d (end %v): state present = %v, want %v: %s", i, m["end"], has, wantState, lines[i])
 		}
 		if wantState && (m["tcp_rtt_ms"] != float64(43) || m["tcp_unacked"] != float64(7) ||
+			m["tcp_state"] != float64(7) || m["tcp_probes"] != float64(9) ||
 			m["tcp_retransmits"] != float64(3) || m["tcp_since_data_ms"] != float64(31000) ||
 			m["tcp_since_ack_ms"] != float64(29000)) {
 			t.Errorf("line %d has the wrong numbers: %s", i, lines[i])

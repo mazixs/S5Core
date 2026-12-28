@@ -246,6 +246,7 @@ def decode(raw, skipped):
 
 Closed = namedtuple("Closed", "t closed_by dur_ms")
 CLIENT_NUMBERS = frozenset(("dur_ms", "up", "down"))
+CLIENT_UDP_NUMBERS = TUNNEL_COUNTS | {"native_socket_drops"}
 
 
 def tunnel_split(d):
@@ -298,8 +299,12 @@ class ClientLog:
                     quality_record(self.quality, d, "клиент")
                     continue
                 if d.get("msg") == "UDP Tunnel closed" and "tunnel_drops" in d:
-                    check_numbers(d, self.bad, TUNNEL_COUNTS)
+                    check_numbers(d, self.bad, CLIENT_UDP_NUMBERS)
                     count_udp_close(self.udp, d)
+                    drops = num(d, "native_socket_drops", -1)
+                    if drops >= 0:
+                        self.udp["socket_reports"] += 1
+                        self.udp["socket_drops"] += drops
                     continue
                 if d.get("msg") != "TCP Tunnel closed":
                     continue
@@ -957,6 +962,10 @@ def section_client(j, client, out):
                 + drop_causes(client.udp), ""]
     if client.udp["pair_reports"]:
         out += [pair_summary(client.udp, "клиенте"), ""]
+    if client.udp["socket_reports"]:
+        out += [f"По данным `UDP Tunnel closed` ядро клиента сбросило {client.udp['socket_drops']} пакетов. "
+                f"Число строк со счетчиком `native_socket_drops` равно {client.udp['socket_reports']}. "
+                "Эти пакеты могут уже входить в `native_lost`.", ""]
     found = len(j.matched)
     out += [f"- Строк лога клиента: {client.lines}; из них `TCP Tunnel closed`: {client.tcp}, "
             f"с `conn` и временем: {len(client.conns)}.",
@@ -1026,6 +1035,8 @@ def quality_record(top, d, source):
     conn = text(d, "conn")
     fields = ("rtt_max_ms", "jitter_max_ms", "probe_wait_ms", "stall_ms", "native_lost", "native_late", "udp_drops")
     values = [num(d, k, "-") for k in fields]
+    drops = num(d, "native_socket_drops", -1) if source == "клиент" and leg == "native_udp" else -1
+    values.append(drops if drops >= 0 else "-")
     row = [fmt_t(t, True), source, text(d, "account") if source == "журнал" else "-",
            conn if re.fullmatch("[0-9a-f]{12}", conn) else "-", leg, reason, *values]
     top.add((reason != "summary", max(num(d, k) for k in fields[:4])), row, t.timestamp())
@@ -1038,9 +1049,11 @@ def section_quality(j, client, out):
     out += ["## Качество соединений", "",
             "Сначала предупреждения, затем минутные сводки. Пики указаны в мс. "
             "Окна одного conn перекрываются. Записи сервиса и журнала могут дублироваться. "
-            "Ожидание UDP-пробы не дает точного RTT.", ""]
+            "Ожидание UDP-пробы не дает точного RTT. Счетчик `native_socket_drops` накопительный "
+            "с начала ассоциации на клиенте. Прочерк означает отсутствие замера.", ""]
     out += table(["время", "источник", "аккаунт", "conn", "участок", "событие", "RTT", "jitter",
-                  "ожидание пробы", "пауза", "lost", "late", "drops"], sorted(rows, key=lambda row: row[5] == "summary"))
+                  "ожидание пробы", "пауза", "lost", "late", "drops", "native_socket_drops"],
+                 sorted(rows, key=lambda row: row[5] == "summary"))
 
 
 def render(j, client, files, service=()):

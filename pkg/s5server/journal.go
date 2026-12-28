@@ -518,6 +518,9 @@ func (j *sessionJournal) connEnd(id, transport, client string, e *socks5.ConnEnd
 		l.Int("up", e.Up)
 		l.Int("down", e.Down)
 		if udp {
+			if e.ClosedBy == socks5.EndedByTimeout && e.TimeoutSource != "" {
+				l.Str("timeout_source", e.TimeoutSource)
+			}
 			l.Int("dgram_up", e.DatagramsUp)
 			l.Int("dgram_down", e.DatagramsDown)
 			l.Int("udp_client_in", int64(e.UDPRelay.ClientIn))
@@ -544,6 +547,8 @@ func (j *sessionJournal) connEnd(id, transport, client string, e *socks5.ConnEnd
 			}
 		}
 		if tcp != nil && silentEnd(e.End()) {
+			l.Int("tcp_state", int64(tcp.State))
+			l.Int("tcp_probes", int64(tcp.Probes))
 			l.Ms("tcp_rtt_ms", tcp.RTT)
 			l.Int("tcp_unacked", int64(tcp.Unacked))
 			l.Int("tcp_retransmits", int64(tcp.Retransmits))

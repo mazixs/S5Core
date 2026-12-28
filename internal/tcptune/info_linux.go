@@ -33,6 +33,7 @@ func decodeInfo(ti *unix.TCPInfo, n uint32) (Info, bool) {
 		RTT:             c.RTT,
 		Unacked:         c.Unacked,
 		Retransmits:     c.Retransmits,
+		Probes:          ti.Probes,
 		SinceData:       c.SinceData,
 		SinceAck:        c.SinceAck,
 		State:           c.State,

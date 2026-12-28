@@ -37,8 +37,8 @@ const (
 	nativeAnswerWait = 250 * time.Millisecond
 	// An association is active this long after a datagram either way.
 	nativeActiveFor = 2 * time.Second
-	// The probe of an active association, or of one whose probe went
-	// unanswered: 400-600 ms, so that its answer keeps the path fresh.
+	// Normal active cadence. A gap in a measured stream or an unanswered
+	// probe can advance the next check (nativeWatch.gapProbe, nextProbe).
 	nativeActiveEvery  = 400 * time.Millisecond
 	nativeActiveJitter = 200 * time.Millisecond
 	// The NAT keepalive of an idle association: 10-20 s.
@@ -50,8 +50,8 @@ const (
 	// exactly where it needs it.
 	nativeMisses   = 3
 	nativeMissSpan = time.Second
-	// A path that is down, or not yet verified, is probed after 1 s, and the
-	// wait doubles up to 10 s when idle or 2 s while active.
+	// Retries double up to 10 s when idle or 2 s while active. A failed
+	// incoming stream can start at nativeAnswerWait instead of 1 s.
 	nativeRetryFirst = time.Second
 	nativeRetryMax   = 10 * time.Second
 	// A probe answered alone is recorded, and may shorten srtt, only this long
@@ -226,6 +226,14 @@ type nativeSocket struct {
 	retired atomic.Bool
 }
 
+func (s *nativeSocket) drops(allowProc bool) (uint32, bool) {
+	c, ok := s.datagramConn.(*net.UDPConn)
+	if !ok {
+		return 0, false
+	}
+	return udpbuf.SocketDrops(c, allowProc)
+}
+
 // challenge is a route challenge that came on a socket other than the
 // current one, at the client's clock.
 type challenge struct {
@@ -265,11 +273,13 @@ type nativeClient struct {
 	deliver     func([]byte)
 	// sockets are the open sockets, ended is set by close; readers are their
 	// readers, and done ends watch.
-	mu      sync.Mutex
-	sockets []*nativeSocket
-	ended   bool
-	readers sync.WaitGroup
-	done    chan struct{}
+	mu           sync.Mutex
+	sockets      []*nativeSocket
+	retiredDrops uint64 // under mu, from sockets removed by retire
+	missingDrops bool   // one retired socket could not be measured
+	ended        bool
+	readers      sync.WaitGroup
+	done         chan struct{}
 	// epoch keeps the Go monotonic clock. Liveness counters store durations
 	// from it, never wall timestamps that can jump during NTP adjustment.
 	epoch   time.Time
@@ -355,11 +365,36 @@ func (n *nativeClient) logStats(final bool) []any {
 		"native_limit", n.session.Limit(), "size_probes", n.stats.sizeProbes.Load(),
 		"native_lost", loss.Lost, "native_late", loss.Late,
 		"native_route_candidates", n.stats.routeCandidates.Load(), "native_route_moved", n.stats.routeMoved.Load()}
+	// On older kernels skip procfs for short associations without loss or fallback.
+	allowProc := !final || time.Since(n.epoch) >= time.Second || loss.Lost != 0 || n.fallbacks.Load() != 0
+	if drops, ok := n.socketDrops(allowProc); ok {
+		attrs = append(attrs, "native_socket_drops", drops)
+	}
 	if final {
 		attrs = append(attrs, "tunnel_queue_drops", queue, "tunnel_age_drops", age,
 			"native_incomplete_pairs", n.pairs.Incomplete())
 	}
 	return attrs
+}
+
+// socketDrops is a lifetime total, including route candidates and sockets
+// retired after a move. Omit an incomplete reading rather than claim zero.
+// Only report and retirement paths sample sockets, never a datagram read.
+func (n *nativeClient) socketDrops(allowProc bool) (uint64, bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.missingDrops || n.ended {
+		return 0, false
+	}
+	total := n.retiredDrops
+	for _, s := range n.sockets {
+		drops, ok := s.drops(allowProc)
+		if !ok {
+			return 0, false
+		}
+		total += uint64(drops)
+	}
+	return total, true
 }
 
 var heardProbe = []byte{nativeudp.ProbeHeard}
@@ -418,10 +453,15 @@ func (n *nativeClient) listen(s *nativeSocket) bool {
 // retire closes a socket the path no longer uses.
 func (n *nativeClient) retire(s *nativeSocket) {
 	s.retired.Store(true)
-	_ = s.Close()
 	n.mu.Lock()
-	n.sockets = slices.DeleteFunc(n.sockets, func(o *nativeSocket) bool { return o == s })
+	if i := slices.Index(n.sockets, s); i >= 0 {
+		drops, ok := s.drops(slog.Default().Enabled(context.Background(), slog.LevelWarn))
+		n.retiredDrops += uint64(drops)
+		n.missingDrops = n.missingDrops || !ok
+		n.sockets = slices.Delete(n.sockets, i, i+1)
+	}
 	n.mu.Unlock()
+	_ = s.Close()
 }
 
 // close ends the association: every socket of the path and the watcher.

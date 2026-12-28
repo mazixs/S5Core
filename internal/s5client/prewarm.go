@@ -161,9 +161,10 @@ func forSpare(ctx context.Context, cfg clientParams) clientParams {
 }
 
 type udpCadence struct {
-	key string
-	at  stamp
-	gap time.Duration
+	key       string
+	at        stamp
+	gap       time.Duration
+	estimated bool // first minute, before observing an interval
 }
 
 const (
@@ -172,8 +173,8 @@ const (
 	udpSampleMinimum = 20
 )
 
-// Observe successful opens only. Three associations must show two matching
-// intervals. A short UDP lookup must not reset an active stream's history.
+// Observe successful opens only. A short UDP lookup must not reset an
+// active stream's history.
 func (p *prewarmPool) observeUDP(cfg clientParams, stats *assocStats, native bool) func() {
 	if !cfg.Prewarm || cfg.sessionCtx == nil || cfg.via != nil || cfg.IngressRotation {
 		return func() {}
@@ -183,7 +184,7 @@ func (p *prewarmPool) observeUDP(cfg clientParams, stats *assocStats, native boo
 		ctx := cfg.sessionCtx
 		cfg = forSpare(ctx, cfg)
 		t := time.AfterFunc(udpSampleWindow, func() {
-			if totals := stats.totals(); totals.sent >= udpSampleMinimum && totals.received >= udpSampleMinimum && ctx.Err() == nil {
+			if ctx.Err() == nil {
 				p.recordUDP(cfg, stats, now, &p.activeUDP)
 			}
 		})
@@ -194,6 +195,12 @@ func (p *prewarmPool) observeUDP(cfg clientParams, stats *assocStats, native boo
 }
 
 func (p *prewarmPool) recordUDP(cfg clientParams, stats *assocStats, now stamp, history *udpCadence) {
+	native := history == &p.activeUDP
+	opening := stats.totals()
+	sparse := native && !busyBothWays(opening)
+	if sparse && !voiceTraffic(opening, udpSampleWindow) {
+		return
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if !p.on {
@@ -201,19 +208,55 @@ func (p *prewarmPool) recordUDP(cfg clientParams, stats *assocStats, now stamp, 
 	}
 	key := spareKey(cfg)
 	prev := *history
-	*history = udpCadence{key: key, at: now}
 	gap := prev.at.since(now)
-	if prev.key != key || gap < 30*time.Second || gap > 2*time.Minute {
+	fresh := prev.key != key || gap > 2*time.Minute
+	matches := prev.gap != 0 && gap-prev.gap <= udpGapTolerance && prev.gap-gap <= udpGapTolerance
+	// Sparse traffic can start a series or follow its rhythm. An unrelated
+	// short exchange must not displace a pending or learned handoff.
+	if sparse && !fresh && !matches {
 		return
 	}
-	history.gap = gap
-	if gap-prev.gap > udpGapTolerance || prev.gap-gap > udpGapTolerance {
+	*history = udpCadence{key: key, at: now}
+	if fresh {
+		if !native {
+			return
+		}
+		// The voice client in docs/plan/draft.md (Ч-39) rotates each minute.
+		// Try this once on a new stream. The next open must confirm the
+		// interval, and from then on only measured intervals matter.
+		history.gap, history.estimated = time.Minute, true
+	} else {
+		if gap < 30*time.Second {
+			return
+		}
+		history.gap = gap
+		if !matches {
+			return
+		}
+	}
+	early := history.estimated || prev.estimated
+	if early && !voiceTraffic(opening, udpSampleWindow) {
 		return
 	}
-	go p.beforeUDP(cfg.sessionCtx, forSpare(p.ctx, cfg), stats, history, *history)
+	go p.beforeUDP(cfg.sessionCtx, forSpare(p.ctx, cfg), stats, history, *history, early)
 }
 
-func (p *prewarmPool) beforeUDP(ctx context.Context, cfg clientParams, stats *assocStats, history *udpCadence, next udpCadence) {
+func busyBothWays(t assocTotals) bool {
+	return t.sent >= udpSampleMinimum && t.received >= udpSampleMinimum
+}
+
+// The quieter end of a call may send only occasional keepalives. Require
+// at least one datagram per second there and 10–100 Hz on the busier side.
+// Check both sample windows and the average since opening. A game with
+// similar traffic can match too, at the cost of one unused reservation.
+func voiceTraffic(t assocTotals, span time.Duration) bool {
+	busy := max(t.sent, t.received)
+	return min(t.sent, t.received) >= uint64(span/time.Second) &&
+		busy >= uint64(span/(100*time.Millisecond)) && busy <= uint64(span/(10*time.Millisecond)) &&
+		t.sentBytes <= 512*t.sent && t.receivedBytes <= 512*t.received
+}
+
+func (p *prewarmPool) beforeUDP(ctx context.Context, cfg clientParams, stats *assocStats, history *udpCadence, next udpCadence, early bool) {
 	// Sample the previous two seconds just before the expected handoff.
 	// No timers or extra counters run on the packet path.
 	t := time.NewTimer(next.gap - 2*udpSampleWindow - next.at.since(p.stamp()))
@@ -236,8 +279,13 @@ func (p *prewarmPool) beforeUDP(ctx context.Context, cfg clientParams, stats *as
 	if !wait() {
 		return
 	}
-	recent := stats.totals().minus(start)
-	if recent.sent < udpSampleMinimum || recent.received < udpSampleMinimum {
+	total := stats.totals()
+	recent := total.minus(start)
+	if early {
+		if !voiceTraffic(recent, udpSampleWindow) || !voiceTraffic(total, next.gap-udpSampleWindow) {
+			return
+		}
+	} else if !busyBothWays(recent) && (history != &p.activeUDP || !voiceTraffic(recent, udpSampleWindow)) {
 		return
 	}
 	cfg = cfg.attempt()

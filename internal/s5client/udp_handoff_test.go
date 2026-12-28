@@ -43,6 +43,197 @@ func handoffServer(t *testing.T, cfg clientParams, status byte) func(net.Conn) {
 	}
 }
 
+// Exercise the predictor through the actual obfs handshake and the local
+// setup's saved reply. Each replacement has a new session and counters.
+func TestNativeUDPHandoffFromFirstMinute(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server := newCountingServer(t)
+		cfg := prewarmParams(true)
+		cfg.instance = new(clientState)
+		cfg.UDPNative, cfg.requestNativeExtensions = true, true
+		p := &cfg.state().spares
+		startPool(t, p, cfg)
+		tunnel(t, p, cfg)
+		server.setServe(handoffServer(t, cfg, 0))
+		source, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		for i := range 4 {
+			cfg.sessionCtx = source
+			stats := new(assocStats)
+			stop := p.observeUDP(cfg, stats, true)
+			for second := range 60 {
+				if second == 13 {
+					// A short request burst with sparse replies must not
+					// replace the current stream's timing history.
+					lookup := new(assocStats)
+					addVoiceSample(lookup, 25, 2, 130)
+					defer p.observeUDP(cfg, lookup, true)()
+				}
+				// Take turns speaking, with sparse traffic from the listener.
+				switch i {
+				case 1:
+					addVoiceSample(stats, 50, 2, 130)
+				case 2:
+					addVoiceSample(stats, 2, 50, 130)
+				default:
+					addVoiceSample(stats, 50, 50, 130)
+				}
+				time.Sleep(time.Second)
+				synctest.Wait()
+			}
+			next, end := context.WithCancel(t.Context())
+			defer end()
+			cfg.sessionCtx = next
+			setup := new(udpSetup)
+			cfg.setup, cfg.requestSent = setup, setup.attach
+			start := time.Now()
+			c, _, err := dialAttempt(cfg, nativeHandoffRequest)
+			stop()
+			cancel()
+			source, cancel = next, end
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			synctest.Wait()
+			if time.Since(start) != 0 || !bytes.Equal(setup.handoffReply, udpTunnelReply) || setup.conn != c {
+				t.Fatalf("switch %d: setup %v, saved reply %x", i+1, time.Since(start), setup.handoffReply)
+			}
+			if got := server.count(); got != i+2 || isClosed(server.dials[i+1]) {
+				t.Fatalf("switch %d: %d dials or replacement closed with previous session", i+1, got)
+			}
+		}
+		if cfg.state().minutes.prewarmUsed.Load() != 4 || cfg.state().minutes.prewarmWasted.Load() != 0 {
+			t.Fatal("expected exactly four claimed reservations")
+		}
+	})
+}
+
+func addVoiceSample(s *assocStats, sent, received, size uint64) {
+	s.sent.Add(sent)
+	s.sentBytes.Add(sent * size)
+	s.received.Add(received)
+	s.receivedBytes.Add(received * size)
+}
+
+func TestNativeUDPHandoffLearnsDifferentPeriod(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server := newCountingServer(t)
+		cfg := prewarmParams(true)
+		cfg.instance = new(clientState)
+		cfg.UDPNative, cfg.requestNativeExtensions = true, true
+		cfg.sessionCtx = t.Context()
+		p := &cfg.state().spares
+		startPool(t, p, cfg)
+		tunnel(t, p, cfg)
+		server.setServe(handoffServer(t, cfg, 0))
+		// Keep the first association active past its original prediction.
+		// A new open supersedes it and two real 45 s gaps win.
+		var active []*assocStats
+		for i := range 3 {
+			stats := new(assocStats)
+			active = append(active, stats)
+			defer p.observeUDP(cfg, stats, true)()
+			for range 45 {
+				for _, s := range active {
+					addVoiceSample(s, 50, 50, 130)
+				}
+				time.Sleep(time.Second)
+				synctest.Wait()
+			}
+			if i < 2 && server.count() != 1 {
+				t.Fatal("reserved for a superseded or unconfirmed interval")
+			}
+		}
+		cfg.setup = new(udpSetup)
+		c := p.takeUDP(cfg, nativeHandoffRequest)
+		if c == nil {
+			t.Fatal("missed the measured 45 s cadence")
+		}
+		_ = c.Close()
+		if server.count() != 2 {
+			t.Fatal("expected exactly one reservation")
+		}
+	})
+}
+
+func TestFirstNativeUDPHandoffLimits(t *testing.T) {
+	for _, scenario := range []string{
+		"unused", "disabled", "non-native", "canceled", "silent middle", "silent end", "one way", "fast", "bulk start", "bulk end",
+	} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				server := newCountingServer(t)
+				cfg := prewarmParams(scenario != "disabled")
+				cfg.instance = new(clientState)
+				cfg.UDPNative, cfg.requestNativeExtensions = true, true
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				cfg.sessionCtx = ctx
+				p := &cfg.state().spares
+				startPool(t, p, cfg)
+				tunnel(t, p, cfg)
+				server.setServe(handoffServer(t, cfg, 0))
+				stats := new(assocStats)
+				defer p.observeUDP(cfg, stats, scenario != "non-native")()
+				if scenario == "bulk start" {
+					addVoiceSample(stats, 100, 100, 1200)
+				} else {
+					addVoiceSample(stats, 100, 100, 130)
+				}
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+				switch scenario {
+				case "silent middle":
+				case "fast":
+					addVoiceSample(stats, 54000, 54000, 130)
+				default:
+					addVoiceSample(stats, 2700, 2700, 130)
+				}
+				time.Sleep(55 * time.Second)
+				if got := server.count(); got != 1 {
+					t.Fatalf("premature reservation: %d dials", got)
+				}
+				switch scenario {
+				case "silent end":
+				case "one way":
+					addVoiceSample(stats, 100, 0, 130)
+				case "bulk end":
+					addVoiceSample(stats, 100, 100, 1200)
+				default:
+					addVoiceSample(stats, 100, 100, 130)
+				}
+				if scenario == "canceled" {
+					cancel()
+				}
+				time.Sleep(3 * time.Second)
+				synctest.Wait()
+				if scenario == "unused" {
+					p.mu.Lock()
+					ready := p.handoff != nil && p.handoff.conn != nil
+					p.mu.Unlock()
+					if server.count() != 2 || !ready {
+						t.Fatal("no confirmed reservation at the minute")
+					}
+					time.Sleep(time.Second)
+					synctest.Wait()
+					if p.handoff != nil || !isClosed(server.dials[1]) || cfg.state().minutes.prewarmWasted.Load() != 1 {
+						t.Fatal("unused first reservation survived its three-second limit")
+					}
+				} else if server.count() != 1 {
+					t.Fatal("unnecessary reservation")
+				}
+				before := server.count()
+				time.Sleep(3 * time.Minute)
+				synctest.Wait()
+				if server.count() != before {
+					t.Fatal("repeated reservation without a new association")
+				}
+			})
+		})
+	}
+}
+
 func TestNativeUDPHandoffWithMixedTraffic(t *testing.T) {
 	for _, scenario := range []string{"active", "idle", "one way", "irregular", "stopped", "expired", "refused", "canceled", "silent server"} {
 		t.Run(scenario, func(t *testing.T) {

@@ -797,6 +797,24 @@ class Udp(Files):
         self.assertNotIn("private.test", out)
         self.assertNotIn("client-secret", out)
 
+    def test_native_socket_drops_only_count_measured_client_closes(self):
+        lines = [assoc_end(at(1), "server", native_lost=3, native_queue_drops=2)]
+        client = [
+            line("UDP Tunnel running", at(), native_socket_drops=5),
+            line("link_quality", at(), reason="path_fallback", leg="native_udp", native_socket_drops=5,
+                 conn="private.invalid", native_lost=7, udp_drops=2),
+            line("UDP Tunnel closed", at(1), tunnel_drops=4, native_socket_drops=6, conn="private.invalid"),
+            line("UDP Tunnel closed", at(2), tunnel_drops=0, native_socket_drops=0),
+            line("UDP Tunnel closed", at(3), tunnel_drops=0),
+            line("UDP Tunnel closed", at(4), tunnel_drops=0, native_socket_drops=True),
+        ]
+        _, out = self.run_main(self.write("journal", lines), "--client-log", self.write("client", client))
+        local = section_of(out, "## 7.", "## 8.")
+        self.assertIn("ядро клиента сбросило 6 пакетов. Число строк со счетчиком `native_socket_drops` равно 2", local)
+        self.assertIn("`tunnel_drops` всего 4", local)
+        self.assertIn("| 7 | - | 2 | 5 |", out)
+        self.assertNotIn("private.invalid", out)
+
     def test_native_ingress_queue_is_separate_from_tunnel_drops_and_loss(self):
         lines = [assoc_end(at(1), "old", tunnel_drops=3),
                  assoc_end(at(2), "new", native_queue_drops=7),

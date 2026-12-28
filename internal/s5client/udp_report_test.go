@@ -58,7 +58,7 @@ func TestALongAssociationReportsWhatItCarried(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		logs := captureLogs(t)
 		var stats assocStats
-		r := startAssocReport(&stats, time.Now(), func() []any { return []any{"native_sent", 7} }, 0)
+		r := startAssocReport(&stats, time.Now(), func(bool) []any { return []any{"native_sent", 7} }, 0)
 
 		time.Sleep(udpReportEvery + time.Second)
 		if got := linesOf(logs.String(), "UDP Tunnel running"); len(got) != 0 {
@@ -237,6 +237,31 @@ func TestTheAgeOfAnAssociationReadsAsADuration(t *testing.T) {
 	if !strings.Contains(buf.String(), `"age":"1m30s"`) {
 		t.Errorf("no age as a duration in %s", buf.String())
 	}
+}
+
+func TestDisabledUDPReportsSkipSocketDiagnostics(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var buf bytes.Buffer
+		restoreStdLog(t)
+		original := slog.Default()
+		t.Cleanup(func() { slog.SetDefault(original) })
+		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+		var samples []bool
+		extra := func(final bool) []any {
+			samples = append(samples, final)
+			return []any{"native_socket_drops", 7}
+		}
+		var stats assocStats
+		r := startAssocReport(&stats, time.Now(), extra, time.Second)
+		stats.addSent(100)
+		time.Sleep(2 * time.Second)
+		r.stop()
+		logAssocClosed(assocEnd{by: endApplication}, time.Now(), stats.totals(), extra)
+		logAssocClosed(assocEnd{by: endTunnel}, time.Now(), stats.totals(), extra)
+		if len(samples) != 1 || !samples[0] || !strings.Contains(buf.String(), "native_socket_drops=7") {
+			t.Fatalf("diagnostic samples %v, log %s", samples, buf.String())
+		}
+	})
 }
 
 func TestDiagnosticClientReportShowsShortAndIdlePeriods(t *testing.T) {

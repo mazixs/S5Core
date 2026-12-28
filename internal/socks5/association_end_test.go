@@ -88,6 +88,29 @@ func TestAnAssociationEndIsNamedByItsCause(t *testing.T) {
 	}
 }
 
+func TestAssociationTimeoutSource(t *testing.T) {
+	s, err := New(&Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{os.NewSyscallError("read", syscall.ETIMEDOUT), "kernel"},
+		{os.ErrDeadlineExceeded, "deadline"},
+		{context.DeadlineExceeded, "context"},
+		{io.EOF, ""},
+	} {
+		req := &Request{end: &ConnEnd{}}
+		wrapped := fmt.Errorf("control: %w", &net.OpError{Op: "read", Net: "tcp", Err: tc.err})
+		s.associationEnded(req, AssociationNative, wrapped, nil)
+		if got := req.end.TimeoutSource; got != tc.want || (req.end.ClosedBy == EndedByTimeout) != (tc.want != "") {
+			t.Errorf("%v: end=%s source=%q, want %q", tc.err, req.end.ClosedBy, got, tc.want)
+		}
+	}
+}
+
 type associationEnds struct {
 	mu   sync.Mutex
 	ends [][2]string

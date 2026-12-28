@@ -133,6 +133,9 @@ type ConnEnd struct {
 	Result   string
 	Stage    string
 	ClosedBy string
+	// TimeoutSource distinguishes a socket timeout from a deadline on an
+	// association. It never includes the error text or a peer address.
+	TimeoutSource string
 	// Reset describes the first half to end on a failed CONNECT relay.
 	Reset *RelayReset
 

@@ -769,7 +769,7 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 		}
 		return attrs
 	}
-	report := startAssocReport(&stats, opened, func() []any { return extra(false) }, cfg.UDPDiagnosticsInterval)
+	report := startAssocReport(&stats, opened, extra, cfg.UDPDiagnosticsInterval)
 	end := <-errCh
 	report.stop()
 	// The relays count a datagram after writing it, so the closing line waits
@@ -784,7 +784,7 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 	_ = obfsConn.Close()
 	relays.Wait()
 	cfg.state().minutes.udp.Add(1)
-	logAssocClosed(end, opened, stats.totals(), extra(true))
+	logAssocClosed(end, opened, stats.totals(), extra)
 }
 
 // End an accepted association with Veil's authenticated FIN, including one

@@ -104,7 +104,7 @@ func (t assocTotals) quiet() string {
 type assocReport struct {
 	stats      *assocStats
 	opened     time.Time
-	extra      func() []any
+	extra      func(final bool) []any
 	every      time.Duration
 	diagnostic bool
 
@@ -115,7 +115,7 @@ type assocReport struct {
 	stopped         bool
 }
 
-func startAssocReport(stats *assocStats, opened time.Time, extra func() []any, interval time.Duration) *assocReport {
+func startAssocReport(stats *assocStats, opened time.Time, extra func(bool) []any, interval time.Duration) *assocReport {
 	every := interval
 	if every == 0 {
 		every = udpReportEvery
@@ -143,8 +143,8 @@ func (r *assocReport) tick() {
 		if q := delta.quiet(); q != "" {
 			attrs = append(attrs, "quiet", q)
 		}
-		if r.extra != nil {
-			attrs = append(attrs, r.extra()...)
+		if r.extra != nil && slog.Default().Enabled(context.Background(), slog.LevelInfo) {
+			attrs = append(attrs, r.extra(false)...)
 		}
 		slog.Info("UDP Tunnel running", attrs...)
 		r.last = now
@@ -165,7 +165,7 @@ func (r *assocReport) stop() {
 // logAssocClosed writes the line that ends an association, at Warn when it
 // did not end the way an association should or a direction was quiet: a
 // client that logs at Warn, as the full tunnel did, showed nothing of either.
-func logAssocClosed(end assocEnd, opened time.Time, t assocTotals, extra []any) {
+func logAssocClosed(end assocEnd, opened time.Time, t assocTotals, extra func(bool) []any) {
 	level := slog.LevelInfo
 	if end.by != endApplication {
 		level = slog.LevelWarn
@@ -175,5 +175,8 @@ func logAssocClosed(end assocEnd, opened time.Time, t assocTotals, extra []any) 
 		attrs = append(attrs, "quiet", q)
 		level = slog.LevelWarn
 	}
-	slog.Log(context.Background(), level, "UDP Tunnel closed", append(attrs, extra...)...)
+	if extra != nil && slog.Default().Enabled(context.Background(), level) {
+		attrs = append(attrs, extra(true)...)
+	}
+	slog.Log(context.Background(), level, "UDP Tunnel closed", attrs...)
 }

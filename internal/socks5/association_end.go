@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"syscall"
 
 	"github.com/mazixs/S5Core/internal/sockerr"
@@ -56,6 +57,18 @@ func associationEnd(err error) string {
 func (s *Server) associationEnded(req *Request, kind string, err error, egress *rotatingUDP) {
 	reason := associationEnd(err)
 	req.end.associationEnded(kind, reason, egress)
+	if reason == EndedByTimeout && req.end != nil {
+		switch {
+		case sockerr.Is(err, syscall.ETIMEDOUT):
+			req.end.TimeoutSource = "kernel"
+		case errors.Is(err, os.ErrDeadlineExceeded):
+			req.end.TimeoutSource = "deadline"
+		case errors.Is(err, context.DeadlineExceeded):
+			req.end.TimeoutSource = "context"
+		default:
+			req.end.TimeoutSource = "unknown"
+		}
+	}
 	if s.config.OnAssociationEnd != nil {
 		s.config.OnAssociationEnd(kind, reason)
 	}

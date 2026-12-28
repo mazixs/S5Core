@@ -3,6 +3,7 @@ package s5client
 import (
 	"log/slog"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/mazixs/S5Core/pkg/nativeudp"
@@ -21,6 +22,10 @@ type nativeWatch struct {
 	reported   bool          // a path never heard was logged
 	srtt       time.Duration // see onACK, 0 before the first round trip
 	strayUntil time.Time     // see nativeStrayFor
+	lastACK    time.Time
+	received   uint64 // application datagrams at lastACK
+	stream     bool   // a sustained incoming flow on a measured, low RTT route
+	gapSent    bool   // wait for an ordinary interval before rearming
 	// The search for the limit of the path (docs/veil-spec.md, 10.7).
 	search             *nativeudp.Search
 	roundAt            time.Time // when the round in flight went out, zero when none is
@@ -88,6 +93,7 @@ type nativeWake uint8
 
 const (
 	wakeProbe nativeWake = iota
+	wakeGap
 	wakeTell
 	wakeSearch
 	wakeRecovery
@@ -103,6 +109,9 @@ func (w *nativeWatch) wait(now time.Time) (time.Duration, nativeWake) {
 		return w.echoDue.Sub(now), wakeRoute
 	}
 	next, event := w.nextProbe(now), wakeProbe
+	if at, ok := w.gapProbe(now); ok && at.Before(next) {
+		next, event = at, wakeGap
+	}
 	// A stalled write or another ready event can leave this deadline
 	// in the past. Wake immediately and recheck hearing on the timer.
 	if at, ok := w.deafening(now); ok && at.Before(next) {
@@ -125,6 +134,12 @@ func (w *nativeWatch) wait(now time.Time) (time.Duration, nativeWake) {
 func (w *nativeWatch) onTimer(now time.Time, event nativeWake) {
 	n := w.client
 	switch event {
+	case wakeGap:
+		// Data can keep arriving without waking the watcher.
+		if at, ok := w.gapProbe(now); ok && !at.After(now) {
+			w.gapSent = true
+			w.probe(now)
+		}
 	case wakeRoute:
 		w.routeStep(now)
 	case wakeRecovery:
@@ -157,6 +172,41 @@ func (w *nativeWatch) onTimer(now time.Time, event nativeWake) {
 func (w *nativeWatch) active(now time.Time) bool {
 	n := w.client
 	return n.clock(now)-n.lastUsed.Load() < int64(nativeActiveFor)
+}
+
+// A gap in a steady stream brings the first two probes forward. It never
+// declares loss: hears still requires two overdue probes and nativeFresh
+// of silence. Reuse the watch timer, without signalling on every datagram.
+const nativeStreamGap = 125 * time.Millisecond
+
+func (w *nativeWatch) gapProbe(now time.Time) (time.Time, bool) {
+	n := w.client
+	if !w.stream || w.unanswered >= 2 || !n.up.Load() || !w.active(now) {
+		return time.Time{}, false
+	}
+	last := max(n.lastSeen.Load(), n.clock(w.lastProbe))
+	return n.epoch.Add(time.Duration(last-1) + nativeStreamGap), true
+}
+
+// Only an ordinary interval with enough incoming data can arm gap probes.
+// Otherwise regular batches 180 ms apart could trigger one on every batch.
+// Allow two smoothed round trips per gap and exclude recent RTT spikes.
+func (w *nativeWatch) observeStream(now time.Time, lone bool) {
+	received := w.client.stats.received.Load()
+	w.stream = lone && !w.gapSent && !w.awaiting && !now.Before(w.strayUntil) && w.samples >= 3 &&
+		w.srtt > 0 && w.srtt <= nativeStreamGap/2 && slices.Max(w.recent[:]) <= 80*time.Millisecond &&
+		now.Sub(w.lastACK) <= time.Second && received-w.received >= 8
+	w.received, w.lastACK, w.gapSent = received, now, false
+}
+
+// A gap probe can leave before the first probe expires. Account for the
+// first timeout once, on the next answer or the next probe, whichever wins.
+func (w *nativeWatch) waiting(now time.Time) {
+	elapsed := now.Sub(w.firstSent)
+	w.client.probes.Waiting(elapsed)
+	if w.gapSent && w.unanswered == 2 && w.lastProbe.Sub(w.firstSent) < nativeAnswerWait && elapsed >= nativeAnswerWait {
+		w.client.overdue.Add(1)
+	}
 }
 
 func (w *nativeWatch) probe(now time.Time) {
@@ -198,7 +248,7 @@ func (w *nativeWatch) probe(now time.Time) {
 		w.firstSent = now
 		w.probeErrorBaseline = n.stats.probeWriteErrors.Load()
 	} else if w.active(now) && now.Sub(w.lastProbe) >= max(nativeAnswerWait, 2*w.srtt) {
-		n.probes.Waiting(now.Sub(w.firstSent))
+		w.waiting(now)
 		n.overdue.Add(1)
 	}
 	_ = n.sendProbe(nativeudp.ExtendedProbe{Heard: heard, Limit: w.announce, Generation: w.announceGeneration})
@@ -219,6 +269,9 @@ func (w *nativeWatch) nextProbe(now time.Time) time.Time {
 		if w.active(now) {
 			every = min(every, 2*time.Second)
 		}
+	case w.stream && n.told.Load() && w.active(now):
+		// Try to restore native promptly while TCP carries the stream.
+		every = nativeAnswerWait
 	case w.unanswered > 0 || w.active(now):
 		every = nativeActiveEvery + time.Duration(w.draw*float64(nativeActiveJitter))
 		// Retry the first missed probe sooner only on a measured, stable
@@ -264,6 +317,9 @@ func (w *nativeWatch) lost(now time.Time) bool {
 	n.flow.NativeLost(w.unanswered)
 	w.strayUntil = w.lastProbe.Add(nativeStrayFor)
 	w.unanswered, w.retry = 0, nativeRetryFirst
+	if w.stream && w.active(now) && n.told.Load() {
+		w.retry = nativeAnswerWait // then double as usual
+	}
 	if w.awaiting && w.retired != nil {
 		// The new route went silent before the server answered there. The
 		// path stays on it, and the answers go by TCP once told.
@@ -302,10 +358,11 @@ func (w *nativeWatch) onACK() {
 	}
 	if w.unanswered > 1 {
 		if w.active(now) {
-			n.probes.Waiting(now.Sub(w.firstSent))
+			w.waiting(now)
 		}
 		w.strayUntil = w.lastProbe.Add(nativeStrayFor)
 	}
+	w.observeStream(now, lone)
 	w.unanswered = 0
 	n.deafAt.Store(math.MaxInt64)
 	w.retry = nativeRetryFirst
@@ -549,4 +606,6 @@ func (w *nativeWatch) onChallenge(c challenge) {
 	// The liveness of the new route starts afresh: the answers to the
 	// probes of the old one stay on its socket.
 	w.srtt, w.unanswered, w.strayUntil = 0, 0, time.Time{}
+	w.stream, w.gapSent, w.samples = false, false, 0
+	clear(w.recent[:])
 }

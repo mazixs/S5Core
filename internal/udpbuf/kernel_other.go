@@ -19,3 +19,6 @@ func limit() int { return 0 }
 
 // ReceiveDrops has no count to read outside Linux.
 func ReceiveDrops() (uint64, bool) { return 0, false }
+
+// SocketDrops has no per-socket count to read outside Linux.
+func SocketDrops(*net.UDPConn, bool) (uint32, bool) { return 0, false }

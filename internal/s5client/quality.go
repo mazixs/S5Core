@@ -1,6 +1,7 @@
 package s5client
 
 import (
+	"context"
 	"log/slog"
 	"net"
 
@@ -16,7 +17,7 @@ func (cfg clientParams) watchTCP(c net.Conn, leg string) func() {
 	if leg == "tunnel_tcp" && cfg.via == nil {
 		l.AckTimeout = cfg.TunnelDeadTimeout
 	}
-	return cfg.watchLink(c, l)
+	return cfg.watchLink(c, l, nil)
 }
 
 func (cfg clientParams) watchUDP(c net.Conn, s *assocStats, n *nativeClient) func() {
@@ -36,17 +37,23 @@ func (cfg clientParams) watchUDP(c net.Conn, s *assocStats, n *nativeClient) fun
 		}
 		return u
 	}
-	return cfg.watchLink(c, l)
+	return cfg.watchLink(c, l, n)
 }
 
-func (cfg clientParams) watchLink(c net.Conn, l quality.Link) func() {
+func (cfg clientParams) watchLink(c net.Conn, l quality.Link, n *nativeClient) func() {
 	id, transport := obfs.LogIDOf(c), string(cfg.effectiveTransport())
 	flow := diagnostics.FlowOf(c)
 	l.Emit = func(e quality.Event) {
 		if e.Incident() {
 			flow.QualitySpike()
 		}
-		e.Log(slog.Default(), id, transport)
+		logger := slog.Default()
+		if n != nil && logger.Enabled(context.Background(), e.Level()) {
+			if drops, ok := n.socketDrops(true); ok {
+				logger = logger.With("native_socket_drops", drops)
+			}
+		}
+		e.Log(logger, id, transport)
 	}
 	return cfg.state().quality.Watch(l)
 }

@@ -322,7 +322,7 @@ func TestUDPClosingLineSeparatesRejectedFramesFromExpiredFrames(t *testing.T) {
 		if err := <-done; err != nil {
 			t.Fatal(err)
 		}
-		logAssocClosed(assocEnd{by: endApplication}, l.start, assocTotals{}, l.client.logStats(true))
+		logAssocClosed(assocEnd{by: endApplication}, l.start, assocTotals{}, l.client.logStats)
 		lines := linesOf(logs.String(), "UDP Tunnel closed")
 		if len(lines) != 1 {
 			t.Fatalf("closing lines %q", lines)
