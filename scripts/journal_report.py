@@ -41,7 +41,7 @@ reload failed dropped conn account auth transport client cmd dst_net dst_port ds
 relay_direction relay_op relay_error
 server_timeouts resets dial_ms dial_tries dial_backups dial_backup_won first_byte_ms dur_ms up down dgram_up
 dgram_down rotations answered native_up native_down path_moves native_lost native_late native_queue_drops assocs
-rcvbuf_drops tcp_rtt_ms tcp_unacked tcp_retransmits tcp_since_data_ms tcp_since_ack_ms
+rcvbuf_drops tcp_rtt_ms tcp_unacked tcp_retransmits tcp_since_data_ms tcp_since_ack_ms tcp_state tcp_probes timeout_source
 udp_client_in udp_target_out udp_target_in udp_client_out udp_drops target_write_errors
 """.split())
 
@@ -54,6 +54,7 @@ NUMERIC_FIELDS = QUALITY_NUMBERS | TUNNEL_COUNTS | frozenset("""
 seq pid uptime_s conns open reload dropped dst_port server_timeouts resets dial_ms dial_tries dial_backups
 first_byte_ms dur_ms up down dgram_up dgram_down rotations native_up native_down path_moves native_lost
 native_late native_queue_drops assocs rcvbuf_drops tcp_rtt_ms tcp_unacked tcp_retransmits tcp_since_data_ms tcp_since_ack_ms
+tcp_state tcp_probes
 udp_client_in udp_target_out udp_target_in udp_client_out udp_drops target_write_errors
 """.split())
 TCP_FIELDS = (("tcp_rtt_ms", "rtt, мс"), ("tcp_unacked", "unacked"), ("tcp_retransmits", "retransmits"),
@@ -439,6 +440,7 @@ class Journal:
         self.relay_resets = Counter()
         self.assoc_cmd = defaultdict(Counter)
         self.assoc_ends = defaultdict(Counter)
+        self.assoc_timeouts = Counter()
         self.native = Counter()
         self.native_queue = Top(opts.top)
         self.flagged = Top(opts.top)
@@ -580,6 +582,14 @@ class Journal:
             c["rotated"] += 1
             c["answered"] += d.get("answered") is True
         self.assoc_ends[cmd][end] += 1
+        if end == "timeout":
+            source = text(d, "timeout_source")
+            state, probes = d.get("tcp_state"), d.get("tcp_probes")
+            self.assoc_timeouts[(
+                source if source in ("kernel", "deadline", "context", "unknown") else "-",
+                state if type(state) is int and 0 <= state <= 255 else "-",
+                probes if type(probes) is int and 0 <= probes <= 255 else "-",
+            )] += 1
         if cmd != "native":
             return
         n = self.native
@@ -793,6 +803,12 @@ def section_clusters(j, out):
         if not any(e == end for e, _, _ in j.silent):
             continue
         out += [f"#### {title}", ""]
+        if end == "timeout" and j.assoc_timeouts:
+            out += ["Источник таймаута относится к первой ошибке ассоциации. "
+                    "Число неотвеченных проб само по себе не доказывает сбой keepalive. "
+                    "Прочерк означает отсутствие данных.", ""]
+            rows = [[*key, count] for key, count in j.assoc_timeouts.most_common()]
+            out += table(["timeout_source", "tcp_state", "tcp_probes", "ассоциаций"], rows, right={1, 2, 3})
         out += table(["поле", "кластеры: n", "медиана", "максимум", "вне кластеров: n", "медиана", "максимум"],
                      tcp_rows(stats, end, fields), right={1, 2, 3, 4, 5, 6})
         for in_cluster, name in ((True, "в кластерах"), (False, "вне кластеров")):

@@ -430,6 +430,21 @@ class Clusters(Files):
         self.assertIn("| rtt, мс | 0 | - | - | 1 | 10 | 10 |", st)
         self.assertNotIn("99", section)
 
+    def test_assoc_timeout_source_keeps_missing_and_zero_probe_counts_separate(self):
+        lines = [
+            assoc_end(at(1), "a1", end="timeout", timeout_source="kernel", tcp_state=7, tcp_probes=9),
+            assoc_end(at(2), "a2", end="timeout", timeout_source="deadline", tcp_state=1, tcp_probes=0),
+            assoc_end(at(3), "a3", end="timeout"),
+            assoc_end(at(4), "a4", end="timeout", timeout_source="raw socket text", tcp_state=True, tcp_probes=-1),
+            assoc_end(at(5), "a5", end="client", timeout_source="kernel", tcp_state=7, tcp_probes=9),
+        ]
+        _, out = self.run_main(self.write("s.jsonl", lines))
+        group = section_of(out, "#### timeout (assoc_end)", "### silent_burst")
+        self.assertIn("| kernel | 7 | 9 | 1 |", group)
+        self.assertIn("| deadline | 1 | 0 | 1 |", group)
+        self.assertIn("| - | - | - | 2 |", group)
+        self.assertNotIn("raw socket text", out)
+
     def test_without_silent_ends_the_tcp_section_says_so(self):
         _, out = self.run_main(self.write("s.jsonl", [conn_end(at(1), "c1")]))
         self.assertIn("Таких строк нет.", section_of(out, "### Состояние сокета", "### silent_burst"))
