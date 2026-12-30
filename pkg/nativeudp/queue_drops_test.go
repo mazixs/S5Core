@@ -109,24 +109,10 @@ func TestDataQueueDropsAreCountedAndTheQueueRecovers(t *testing.T) {
 	for range 64 {
 		(<-s.Packets()).Release()
 	}
-	// A smaller wave never filled the reserve. Once it starts draining,
-	// refilling the reserve on each read would still prolong a backlog.
-	for range 80 {
-		send()
-	}
-	waitForExtendedStats(t, hub, func(st ExtendedStats) bool { return st.DataEnqueued == 210 })
-	for range 16 {
-		(<-s.Packets()).Release()
-	}
-	send()
-	waitForExtendedStats(t, hub, func(st ExtendedStats) bool { return st.DataQueueDrops == 66 })
-	for range 64 {
-		(<-s.Packets()).Release()
-	}
 	for range 128 {
 		send()
 	}
-	waitForExtendedStats(t, hub, func(st ExtendedStats) bool { return st.DataEnqueued == 338 })
+	waitForExtendedStats(t, hub, func(st ExtendedStats) bool { return st.DataEnqueued == 130+128 })
 	for range 128 {
 		p := <-s.Packets()
 		if string(p.Data) != "game" {
@@ -138,9 +124,64 @@ func TestDataQueueDropsAreCountedAndTheQueueRecovers(t *testing.T) {
 	// A packet already settled by the reader can reach the overflow
 	// accounting step after Remove. Neither final count may move.
 	hub.recordDataQueueDrop(s)
-	if s.DataQueueDrops() != 66 || hub.ExtendedStats().DataQueueDrops != 66 || s.FinalLoss() != (Loss{}) {
+	if s.DataQueueDrops() != 65 || hub.ExtendedStats().DataQueueDrops != 65 || s.FinalLoss() != (Loss{}) {
 		t.Fatalf("after removal: drops=%d hub=%+v loss=%+v", s.DataQueueDrops(), hub.ExtendedStats(), s.FinalLoss())
 	}
+}
+
+func TestDataQueuePartiallyDrainedBurst(t *testing.T) {
+	client, server := pair(t)
+	hub, err := Listen("127.0.0.1:0", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hub.Close()
+	s := hub.RegisterPeer(server.keys, netip.MustParseAddr("127.0.0.1"))
+	defer hub.Remove(s)
+	c := dialHub(t, hub)
+	write := func(wire []byte) error { _, err := c.Write(wire); return err }
+	var total uint64
+	send := func(n, pending int, drops uint64) {
+		t.Helper()
+		for range n {
+			if err := client.SealWrite(KindData, []byte("game"), write); err != nil {
+				t.Fatal(err)
+			}
+		}
+		total += uint64(n)
+		waitForExtendedStats(t, hub, func(st ExtendedStats) bool {
+			return st.DataEnqueued+st.DataQueueDrops == total
+		})
+		st := hub.ExtendedStats()
+		if len(s.packets) != pending || st.DataQueueDrops != drops || s.DataQueueDrops() != drops || s.Loss() != (Loss{}) {
+			t.Fatalf("after %d sends: pending=%d (want %d), drops=%d (want %d), hub=%+v loss=%+v",
+				total, len(s.packets), pending, s.DataQueueDrops(), drops, st, s.Loss())
+		}
+	}
+	drainTo := func(depth int) {
+		for len(s.packets) > depth {
+			(<-s.Packets()).Release()
+		}
+	}
+	// Interleave a short read with one 128-packet wave. The reader
+	// must not forfeit the 48 unused reserve admissions or earn 8 more.
+	send(80, 80, 0)
+	drainTo(72)
+	send(48, 120, 0)
+	send(8, 120, 8)
+	// Sustained overload: reads leaving 33 pending cannot replenish
+	// the reserve. Each round must settle at 64 outstanding.
+	for i := range 4 {
+		drainTo(33)
+		send(32, 64, uint64(9+i))
+	}
+	// Independent waves can arrive before the channel empties. At
+	// half the steady backlog the receiver has caught up enough.
+	for range 3 {
+		drainTo(32)
+		send(96, 128, 12)
+	}
+	drainTo(0)
 }
 
 func TestProbeACKQueueDropsAreCountedWithoutBlockingData(t *testing.T) {

@@ -11,13 +11,23 @@ import (
 )
 
 // Run with -benchtime=12x. One association pauses through a 128-packet
-// wave or consumes one fourth of a longer stream. A second association
+// wave or reads four packets after every 16 arrivals. A second association
 // on the same socket keeps receiving throughout. Latency is measured from
 // sealing to dequeue on loopback, not a game RTT. Drops are reported apart
 // from latency percentiles of delivered packets.
 func BenchmarkHubIngress(b *testing.B) {
-	for _, wave := range []int{128, 1024} {
-		b.Run(fmt.Sprint(wave), func(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		wave int
+		read bool
+	}{
+		{"128", 128, false},
+		{"128-interleaved", 128, true},
+		{"1024", 1024, true},
+		{"8192", 8192, true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			wave := tc.wave
 			h, sender, data, socket := benchHub(b)
 			peer, server := pairOf(b, 11)
 			control := h.RegisterPeer(server.keys, netip.MustParseAddr("127.0.0.1"))
@@ -59,7 +69,7 @@ func BenchmarkHubIngress(b *testing.B) {
 						b.Fatal("the control association stalled")
 					}
 					peak = max(peak, len(data.Packets()))
-					if wave > 128 {
+					if tc.read {
 						if len(data.Packets()) < 4 {
 							b.Fatal("missing data ahead of the control packet")
 						}

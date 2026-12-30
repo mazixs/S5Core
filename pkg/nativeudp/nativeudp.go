@@ -48,12 +48,12 @@ const (
 	window = lookAhead + lookBehind
 )
 
-// A 128-packet wave can arrive in a millisecond. Allow one such wave on
-// the server. Once the receiver starts draining the reserve, don't refill
-// it until that association catches up. Buffers are borrowed on demand.
+// A 128-packet wave can arrive in a millisecond. Allow up to 64 admissions
+// above the steady backlog per wave. Buffers are borrowed on demand.
 const (
 	dataQueueSteady = 64
 	dataQueueBurst  = 128
+	dataQueueRearm  = dataQueueSteady / 2
 )
 
 var ErrPacket = errors.New("nativeudp: invalid or replayed datagram")
@@ -119,7 +119,7 @@ type Session struct {
 	routeChallengeAt time.Time
 	legacyPeer       netip.Addr
 	packets          chan Packet
-	burstHigh        int // highest depth in the burst reserve, hub reader only
+	burstUsed        int // admissions above the steady backlog, hub reader only
 	heard            chan struct{}
 	// heardTop is the highest counter of a heard probe plus one: probes that
 	// come while one is pending share one wake, and the newest must survive.
@@ -512,9 +512,10 @@ func (s *Session) missing() uint64 {
 
 func (s *Session) Packets() <-chan Packet { return s.packets }
 
-// DataQueueDrops counts verified data packets refused by this session's full
-// input queue. They arrived, so they are not part of Loss. Hub.Remove freezes
-// the count.
+// DataQueueDrops counts verified data packets refused by this session's
+// input queue, including when its burst allowance runs out. Each part of a
+// split datagram counts separately, before reassembly. The packets arrived,
+// so they are not part of Loss. Hub.Remove freezes the count.
 func (s *Session) DataQueueDrops() uint64 {
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
@@ -1024,13 +1025,14 @@ func (h *Hub) read() {
 		if p.Kind != KindData {
 			continue
 		}
-		// Only this goroutine enqueues. A drop in depth means the receiver
-		// has made progress. Let it return to the steady backlog instead
-		// of permanently adding a burst's worth of delay under overload.
+		// Only this goroutine enqueues. A read during a wave neither
+		// cancels the remaining allowance nor earns another slot. Wait
+		// for a deep drain before rearming so sustained overload settles
+		// at the steady backlog even if the channel never empties.
 		pending := len(s.packets)
-		if pending == 0 {
-			s.burstHigh = 0
-		} else if pending >= dataQueueSteady && pending < s.burstHigh {
+		if pending <= dataQueueRearm {
+			s.burstUsed = 0
+		} else if pending >= dataQueueSteady && s.burstUsed >= dataQueueBurst-dataQueueSteady {
 			h.recordDataQueueDrop(s)
 			continue
 		}
@@ -1039,7 +1041,7 @@ func (h *Hub) read() {
 		select {
 		case s.packets <- packet:
 			if pending >= dataQueueSteady {
-				s.burstHigh = pending + 1
+				s.burstUsed++
 			}
 			h.dataEnqueued.Add(1)
 		default:

@@ -632,7 +632,12 @@ func TestNativeInputQueueDropsReachLiveQualityAndAssociationEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer target.Close()
-	body := socksDatagram(&socks5.AddrSpec{IP: net.IPv4(127, 0, 0, 1), Port: target.LocalAddr().(*net.UDPAddr).Port}, []byte("tick"))
+	dst := &socks5.AddrSpec{IP: net.IPv4(127, 0, 0, 1), Port: target.LocalAddr().(*net.UDPAddr).Port}
+	body := socksDatagram(dst, []byte("tick"))
+	large := socksDatagram(dst, make([]byte, 1440))
+	write := func(piece []byte) error {
+		return client.SealWrite(nativeudp.KindData, piece, func(b []byte) error { _, err := udp.Write(b); return err })
+	}
 	// Fill the real queue before starting the relay so no scheduler timing
 	// determines how many packets are discarded.
 	capacity := cap(a.session.Packets())
@@ -640,20 +645,30 @@ func TestNativeInputQueueDropsReachLiveQualityAndAssociationEnd(t *testing.T) {
 	// retry over the stream without creating a packet sequence gap.
 	var tx udpframe.Pairs
 	second := false
-	if err := tx.Send(make([]byte, 1450), client.MaxPayload(), func(piece []byte) error {
+	if err := tx.Send(large, client.MaxPayload(), func(piece []byte) error {
 		if second {
 			return io.ErrShortWrite
 		}
 		second = true
-		return client.SealWrite(nativeudp.KindData, piece, func(b []byte) error { _, err := udp.Write(b); return err })
+		return write(piece)
 	}); !errors.Is(err, io.ErrShortWrite) {
 		t.Fatalf("second write: %v", err)
 	}
-	for range capacity - 1 + 3 {
-		if err := client.SealWrite(nativeudp.KindData, body, func(b []byte) error { _, err := udp.Write(b); return err }); err != nil {
+	var sent int64
+	send := func(d []byte) {
+		t.Helper()
+		if err := tx.Send(d, client.MaxPayload(), write); err != nil {
 			t.Fatal(err)
 		}
+		sent++
 	}
+	for range capacity - 1 {
+		send(body)
+	}
+	// Refuse a whole pair and a single packet. Both halves are dropped
+	// before reassembly, so only the earlier abandoned pair is incomplete.
+	send(large)
+	send(body)
 	for until := time.Now().Add(3 * time.Second); a.hub.ExtendedStats().DataQueueDrops != 3; {
 		if time.Now().After(until) {
 			t.Fatalf("native input: %+v", a.hub.ExtendedStats())
@@ -692,6 +707,9 @@ func TestNativeInputQueueDropsReachLiveQualityAndAssociationEnd(t *testing.T) {
 	_ = conn.Close()
 	select {
 	case e := <-ended:
+		if sent-e.NativeUp != 2 || sent-e.DatagramsUp != 2 {
+			t.Fatalf("sent %d datagrams, native_up=%d dgram_up=%d, want two missing", sent, e.NativeUp, e.DatagramsUp)
+		}
 		if e.NativeIncompletePairs != 1 {
 			t.Fatalf("got %d incomplete pairs, want the abandoned message", e.NativeIncompletePairs)
 		}

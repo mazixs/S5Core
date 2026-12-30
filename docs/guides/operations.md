@@ -342,7 +342,7 @@ also contribute, so the count alone cannot identify a keepalive failure.
 |---|---|
 | `native_lost`, `native_late` | Native sequence gaps and reordering in the receiving direction, including probes. |
 | `native_socket_drops` | Linux kernel receive drops on this client association's native sockets, including candidates and retired routes. An absent value means the count is unavailable. |
-| `native_queue_drops` | Verified data packets refused by the server's per-association queue before reassembly and relay. |
+| `native_queue_drops` | Verified data packets refused by the server's per-association queue before reassembly and relay. Dropping both parts of one split datagram counts twice. |
 | `native_incomplete_pairs` | Two-packet messages started but never reassembled by this receiver, including evicted, expired and still pending pieces at close. The missing piece may already count as a sequence gap or a queue drop. The sender may also have retried over TCP. |
 | `tunnel_queue_drops` | Outgoing fallback frames rejected at admission by the frame or queue limits. |
 | `tunnel_age_drops` | Queued frames that expired before the stream writer could send them. |
@@ -360,9 +360,12 @@ The counter can include control traffic and overlap `native_lost`. Never add
 them together. On the server, `RcvbufErrors` covers the entire network
 namespace and the native listener is shared by many associations.
 
-The server queue normally holds 64 packets. A short burst can use another
-64. Once the receiver drains part of that reserve it cannot refill until
-the queue empties. The fallback writer has separate limits of 1,024 frames
+The server queue normally holds 64 packets. A short burst can place
+64 more packets above that level. A read during a burst leaves the
+unused allowance available. Once the allowance runs out, the queue
+accepts new packets only below the normal limit. The full allowance
+returns when the server next finds 32 or fewer packets waiting.
+The fallback writer has separate limits of 1,024 frames
 and 2 MiB. Under pressure it first frees entries older than 250 ms and
 counts them as age drops. Fresh arrivals can still be refused when the
 remaining queue is full.
