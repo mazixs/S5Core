@@ -196,6 +196,7 @@ type ingressPool struct {
 	ctx            context.Context
 	endpoints      []ingressEndpoint
 	probe          func(context.Context, clientParams) error
+	nativeProbe    func(context.Context, clientParams) (netip.AddrPort, error)
 	rotate         bool
 	mu             sync.Mutex
 	obfs, wss      ingressState
@@ -204,7 +205,7 @@ type ingressPool struct {
 
 func newIngressPool(ctx context.Context, endpoints []ingressEndpoint) *ingressPool {
 	return &ingressPool{
-		ctx: ctx, endpoints: endpoints, probe: probeIngress,
+		ctx: ctx, endpoints: endpoints, probe: probeIngress, nativeProbe: probeNativeIngress,
 	}
 }
 
@@ -473,22 +474,60 @@ func (p *ingressPool) findHealthy(ctx context.Context, cfg clientParams) int {
 			return current
 		}
 	}
-	for step := 1; step < len(p.endpoints); step++ {
-		next := (current + step) % len(p.endpoints)
-		err, stop := p.probeIfAllowed(ctx, p.withEndpoint(cfg, next))
-		if stop {
+	best, score := -1, -1
+	// After a backup fails, try the primary again before lower-priority
+	// backups. The current address already had its two checks above.
+	alternates := len(p.endpoints) - 1
+	for step := range alternates {
+		next := step
+		if next >= current {
+			next++
+		}
+		candidate := p.withEndpoint(cfg, next)
+		// Keep the first authenticated connection available for the retry
+		// until a strictly better candidate has answered.
+		if cfg.probeOffer != nil {
+			candidate.probeOffer = &checkedIngress{ctx: cfg.probeOffer.ctx, index: current}
+		}
+		err, stop := p.probeIfAllowed(ctx, candidate)
+		if stop || err != nil {
+			if !stop && ingressPathFailure(err) && ctx.Err() == nil {
+				continue
+			}
+			// A later timeout or an inconclusive check should not revoke
+			// the working TCP route. An auth rejection vetoes the switch.
+			if best >= 0 && (!stop || ctx.Err() != nil) {
+				break
+			}
 			return current
 		}
-		if err == nil {
-			return next
+		if best < 0 {
+			if !cfg.UDPNative || cfg.via != nil || step == alternates-1 {
+				cfg.probeOffer.replace(candidate.probeOffer)
+				return next
+			}
+			var cancel context.CancelFunc
+			ctx, cancel = ingressComparison(ctx, cfg.probeOffer)
+			defer cancel()
 		}
-		if !ingressPathFailure(err) {
+		heard, rejected := p.nativeScore(ctx, candidate)
+		if rejected {
+			candidate.probeOffer.discard()
 			return current
+		}
+		if heard > score {
+			best, score = next, heard
+			cfg.probeOffer.replace(candidate.probeOffer)
+		} else {
+			candidate.probeOffer.discard()
+		}
+		if score == ingressNativeFlows || ctx.Err() != nil {
+			break
 		}
 	}
-	// No address answered. Do not treat authentication refusal, cancellation
-	// or a reachable primary as evidence of a complete outage.
-	return -1
+	// A blocked native path still has a TCP fallback. Only a complete lack
+	// of authenticated alternatives reports an outage.
+	return best
 }
 
 // All ingress addresses and transports use the same credentials. An explicit
@@ -528,6 +567,41 @@ type checkedIngress struct {
 	stop  func() bool
 }
 
+func (o *checkedIngress) replace(next *checkedIngress) {
+	if o != nil {
+		o.discard()
+		*o = *next
+	}
+}
+
+func (o *checkedIngress) discard() {
+	if o != nil && o.conn != nil && o.stop() {
+		closeIngressProbe(o.conn)
+	}
+}
+
+func closeIngressProbe(c net.Conn) {
+	// Use the same bounded Veil FIN for an unused greeting and for a
+	// short-lived native association. Neither may hold up a waiting dial.
+	finishControl(c)
+	if err := c.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		slog.Debug("Closing ingress probe", "error", err)
+	}
+}
+
+func ingressProbeConfig(attempt clientParams) clientParams {
+	cfg := waitingForUpgrade(attempt)
+	cfg.sessionCtx, cfg.retryDialCtx, cfg.probeOffer = nil, nil, nil
+	cfg.noFastOpen = true
+	cfg.ingressProbe = true
+	if cfg.wsDialer != nil {
+		cfg.wsDialer = cfg.wsDialer.WithConnectTimeout(ingressProbeConnect)
+	}
+	cfg.deferGreeting = false
+	cfg.requestSent, cfg.setup, cfg.policy = nil, nil, nil
+	return cfg
+}
+
 // Probe the authenticated tunnel up to its SOCKS greeting and optional auth.
 // It sends no CONNECT, so no destination, public service or IP checker votes.
 func probeIngress(ctx context.Context, attempt clientParams) error {
@@ -539,15 +613,7 @@ func probeIngress(ctx context.Context, attempt clientParams) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cfg := waitingForUpgrade(attempt)
-	cfg.sessionCtx = nil // The probe owns cancellation until it hands off.
-	cfg.noFastOpen = true
-	cfg.ingressProbe = true
-	if cfg.wsDialer != nil {
-		cfg.wsDialer = cfg.wsDialer.WithConnectTimeout(ingressProbeConnect)
-	}
-	cfg.deferGreeting = false
-	cfg.requestSent, cfg.setup, cfg.policy = nil, nil, nil
+	cfg := ingressProbeConfig(attempt)
 	cfg.HandshakeTimeout = timeout
 	var stop func() bool
 	conn, _, err := handshakeTunnel(cfg, nil, func(cfg clientParams) (net.Conn, bool, error) {
@@ -563,14 +629,10 @@ func probeIngress(ctx context.Context, attempt clientParams) error {
 		}
 		if offer := attempt.probeOffer; offer != nil && offer.index != attempt.ingressIndex {
 			offer.index, offer.conn = attempt.ingressIndex, conn
-			offer.stop = context.AfterFunc(offer.ctx, func() {
-				endWrite(conn)
-				_ = conn.Close()
-			})
+			offer.stop = context.AfterFunc(offer.ctx, func() { closeIngressProbe(conn) })
 			return nil
 		}
-		endWrite(conn)
-		_ = conn.Close()
+		closeIngressProbe(conn)
 	}
 	return err
 }

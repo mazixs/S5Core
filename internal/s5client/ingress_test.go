@@ -180,3 +180,34 @@ func TestIngressKeepsWorkingAlternate(t *testing.T) {
 		t.Fatal("active address changed")
 	}
 }
+
+func TestOrderedIngressRetriesPrimaryBeforeLastResort(t *testing.T) {
+	points := []ingressEndpoint{{serverAddr: "primary"}, {serverAddr: "backup"}, {serverAddr: "last"}}
+	for _, tc := range []struct {
+		name        string
+		primaryDown bool
+		want        []int
+		chosen      int
+	}{
+		{"primary recovered", false, []int{1, 1, 0}, 0},
+		{"only last resort works", true, []int{1, 1, 0, 2}, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := newIngressPool(t.Context(), points)
+			pool.obfs.active = 1
+			var got []int
+			pool.probe = func(_ context.Context, cfg clientParams) error {
+				got = append(got, cfg.ingressIndex)
+				if cfg.ingressIndex == 1 || (cfg.ingressIndex == 0 && tc.primaryDown) {
+					return &tunnelError{phase: phaseDial, err: errors.New("unreachable")}
+				}
+				return nil
+			}
+			cfg := clientParams{ingress: pool}
+			pool.refresh(cfg.attempt())
+			if next := cfg.attempt(); next.ingressIndex != tc.chosen || !slices.Equal(got, tc.want) {
+				t.Fatalf("chose %d after %v, want %d after %v", next.ingressIndex, got, tc.chosen, tc.want)
+			}
+		})
+	}
+}

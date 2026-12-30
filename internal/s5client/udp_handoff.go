@@ -117,7 +117,7 @@ func (h *udpHandoff) discard() {
 	h.stop()
 	h.expire.Stop()
 	if h.conn != nil {
-		finishUDP(h.conn)
+		finishControl(h.conn)
 		_ = h.conn.Close()
 	}
 	h.cancel()

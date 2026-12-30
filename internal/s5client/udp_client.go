@@ -779,7 +779,7 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 	// being written to it would fail on a closed one and count as an error.
 	_ = udpConn.SetReadDeadline(time.Now())
 	if end.by == endApplication && errors.Is(end.err, io.EOF) {
-		finishUDP(obfsConn)
+		finishControl(obfsConn)
 	}
 	_ = obfsConn.Close()
 	relays.Wait()
@@ -787,11 +787,12 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 	logAssocClosed(end, opened, stats.totals(), extra)
 }
 
-// End an accepted association with Veil's authenticated FIN, including one
-// prepared for a handoff that never happened. Bound even a blocked writer.
-func finishUDP(c net.Conn) {
-	const finBudget = 150 * time.Millisecond
-	if err := c.SetWriteDeadline(time.Now().Add(finBudget)); err == nil {
+const controlFINBudget = 150 * time.Millisecond
+
+// End an accepted association or an unused ingress probe with Veil's
+// authenticated FIN. Bound even a blocked writer.
+func finishControl(c net.Conn) {
+	if err := c.SetWriteDeadline(time.Now().Add(controlFINBudget)); err == nil {
 		endWrite(c)
 	}
 }

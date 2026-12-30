@@ -456,8 +456,9 @@ Each follow-up check gives TCP up to 500 ms within a total budget of
 handshake. A high-latency path can miss these limits. Single
 endpoints and the carousel keep their configured dial limits.
 
-After two failed checks of the active IP the client tests alternates in
-order. Only the request that initiated the check can take the authenticated
+After two failed checks of the active IP the client tests the other
+addresses in configured order, starting with the primary if a backup
+failed. Only the request that initiated the check can take the authenticated
 alternate connection. Its request must still be unsent, and the original
 setup deadline still applies. Other callers share the route decision and
 open separate connections. A shared check can finish after the caller
@@ -489,11 +490,33 @@ For applications using system DNS, see the optional loopback
 after two successful probes. Neither forwarder is started by the client.
 
 A failed tunnel dial, greeting or authentication exchange can start a
-check of the selected transport. A probe verifies the SOCKS greeting and
-any password without requesting a destination. Unclaimed probes close.
-The first alternate to pass becomes active for that transport. An explicit
-SOCKS credential refusal pauses automatic probes on both transports for
-ten minutes. Applications can still connect during that pause.
+check of the selected transport. Each check verifies the SOCKS greeting
+and any password without requesting a destination. An explicit SOCKS
+credential refusal pauses automatic checks on both transports for ten
+minutes. Applications can still connect during that pause.
+
+With ordered failover, the first authenticated alternate normally wins.
+When `UDP_NATIVE=true` on a direct tunnel and more addresses remain,
+the client also checks whether different UDP source ports work. It opens
+three short-lived native associations in parallel on the candidate. Each
+uses its own socket and sends only control traffic to the tunnel server.
+The log entry `Ingress native UDP check` reports the zero-based ingress
+`index`, the number of distinct sockets that received authenticated
+replies (`answered`) and the number attempted (`flows`).
+
+Three replies end the search. With fewer replies, the client can check
+the next address. The most replies win, with ties going to the earlier
+candidate. If no UDP probe succeeds, the first authenticated alternate
+still provides TCP fallback. A sole remaining candidate needs no
+comparison. These checks do not run on a healthy primary or in carousel
+mode.
+
+The three probes share a 900 ms timeout per candidate, including up to
+150 ms to close connections cleanly. After the first
+alternate authenticates, the client budgets up to 2.3 seconds for the
+whole comparison, including further TCP checks. A shorter setup deadline
+can reduce or skip the comparison to leave 500 ms for the pending request.
+Unused connections close after the check.
 
 Existing TCP streams and UDP associations keep their original connection. A new request can retry once on a confirmed backup if its initial dial failed before sending the request. The client stays on a working backup until that address fails.
 

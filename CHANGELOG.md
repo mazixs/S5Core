@@ -42,6 +42,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Compare three independent native UDP paths per candidate during
+  [ordered ingress failover](docs/guides/configuration.md). Prefer the
+  most replies and keep the configured order on ties. After a backup
+  fails, check the primary before lower-priority backups. A server reachable
+  only over TCP remains available as a fallback.
 - Apply TCP packet size limits, native UDP recovery and bounded fallback
   queues automatically on shared tunnels. Current peers negotiate
   two-packet delivery for oversized UDP payloads. Older peers keep
@@ -61,8 +66,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the kernel acts late on the configured acknowledgment timeout.
 - Preserve resets on interrupted uploads after a target half-close and
   distinguish abnormal WebSocket reads from clean completion.
-- Reclaim expired UDP fallback entries on admission. Give each native
-  server queue a temporary 64-packet reserve for short bursts.
+- Reclaim expired UDP fallback entries on admission. Keep the unused
+  part of the server's 64-packet native UDP burst reserve available
+  when the receiver reads during a burst. The queue stays capped at 128.
 
 - Keep delayed native UDP pieces across bursts of completed pairs. Both
   peers report incomplete messages at close without increasing the
