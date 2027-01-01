@@ -41,19 +41,46 @@ over obfs or WSS. It is useful for applications or router setups that cannot
 speak the encrypted transport directly. Other integrations do not need this
 local listener.
 
-Download `s5client` for your OS/architecture from the
-[latest release](https://github.com/mazixs/S5Core/releases/latest), rename it to
-`s5client`, and securely copy `.env.client` from the server to the same directory.
-On Linux or macOS:
+Use an `s5client` build with `--profile` support. For this checkout, run
+`go build -o s5client ./cmd/s5client` (use `s5client.exe` on Windows).
+The v2.4.0 and v2.5.0-rc.1 binaries predate profile import. Copy only the
+generated `.env.client` from the server over a private channel. Anyone with
+this file can use the account. Keep the server's `.env` on the server.
+
+On Linux or macOS run
 
 ```bash
 chmod 600 .env.client
 chmod +x ./s5client
-set -a
-. ./.env.client
-set +a
-./s5client
+./s5client --profile .env.client
 ```
+
+On Windows run
+
+```powershell
+.\s5client.exe --profile .env.client
+```
+
+For an offline check use `--check-profile .env.client` instead. It validates
+the configuration and exits before opening a listener or contacting the server.
+The portable profile uses the default obfs setup. It supports the six generated
+fields, optional `UDP_NATIVE`, `INGRESS_IPS` and `INGRESS_CAROUSEL`. The listener
+must be on loopback. Diagnostics and local SOCKS credentials stay local.
+Use the existing environment-based launch without flags for custom WSS trust,
+member keys, routing policy and other advanced settings.
+
+For several IPs of **one server**, put one line in the file. List every
+address you want to use, including the primary. Replace the documentation IPs
+below with real IPs of that server. Use a literal IP in `SERVER_ADDR`.
+
+```dotenv
+INGRESS_IPS=192.0.2.10,192.0.2.11
+```
+
+The list enables rotation in profile mode. Rotation and pre-established UDP
+handoff cannot run together in this build. For a voice profile that relies on
+handoff, leave the list unset. Native UDP also requires the server's
+`docker-compose.udp.yml` overlay and a reachable UDP port.
 
 In another terminal, test it and then configure your application to use
 `127.0.0.1:1080` as SOCKS5 with remote DNS:
@@ -64,7 +91,7 @@ curl --fail --proxy socks5h://127.0.0.1:1080 https://example.com
 
 The Docker server uses port 28173 for plain SOCKS5, so it does not conflict with
 the client's default local port 1080. If another service occupies 1080, set
-`CLIENT_LISTEN_ADDR=127.0.0.1:1081` and use port 1081 in the client test.
+`CLIENT_LISTEN_ADDR=127.0.0.1:1081` in the profile and use port 1081 in the client test.
 Windows and system-wide routing: [client/VPN guide](#windows-full-tunnel-s5vpn-winps1).
 
 ### s5client on a router

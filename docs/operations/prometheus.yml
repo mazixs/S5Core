@@ -1,0 +1,9 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+rule_files:
+  - runtime.rules.yml
+scrape_configs:
+  - job_name: s5core
+    static_configs:
+      - targets: ["s5core:8789"]

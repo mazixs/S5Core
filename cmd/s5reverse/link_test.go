@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 	"time"
 )
 
@@ -138,33 +139,37 @@ func TestTUNFramesAreBoundedAndIndependent(t *testing.T) {
 
 func TestTUNRelayStopsOnCancellationOrInvalidFrame(t *testing.T) {
 	for _, cancelFirst := range []bool{false, true} {
-		ctx, cancel := context.WithCancel(t.Context())
-		dev, app := net.Pipe()
-		conn, remote := net.Pipe()
-		done := make(chan error, 1)
-		a, b := packetLANs()
-		go func() {
-			done <- (l3Config{local: a, peer: b}).relay(ctx, dev, func() { closeEndpoint(dev) }, conn, 1300)
-		}()
-		if cancelFirst {
-			cancel()
-		} else {
-			_ = remote.SetWriteDeadline(time.Now().Add(2 * time.Second))
-			if _, err := remote.Write([]byte{0xff, 0xff}); err != nil {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			dev, app := net.Pipe()
+			conn, remote := net.Pipe()
+			done := make(chan error, 1)
+			a, b := packetLANs()
+			go func() {
+				done <- (l3Config{local: a, peer: b}).relay(ctx, dev, func() { closeEndpoint(dev) }, conn, 1300)
+			}()
+			// Make both readers block before triggering either shutdown path.
+			synctest.Wait()
+			if cancelFirst {
 				cancel()
-				t.Fatal(err)
+			} else {
+				_ = remote.SetWriteDeadline(time.Now().Add(2 * time.Second))
+				if _, err := remote.Write([]byte{0xff, 0xff}); err != nil {
+					cancel()
+					t.Fatal(err)
+				}
 			}
-		}
-		select {
-		case err := <-done:
-			if err == nil {
-				t.Error("expected terminal read error")
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Error("expected terminal read error")
+				}
+			case <-time.After(2 * time.Second):
+				t.Error("blocked packet reader survived link closure")
 			}
-		case <-time.After(2 * time.Second):
-			t.Error("blocked packet reader survived link closure")
-		}
-		cancel()
-		closeEndpoint(app)
-		closeEndpoint(remote)
+			cancel()
+			closeEndpoint(app)
+			closeEndpoint(remote)
+		})
 	}
 }

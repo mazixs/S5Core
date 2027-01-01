@@ -27,15 +27,29 @@ func Main(checkTimezone func(string)) int {
 	}
 
 	var cfg clientParams
-	if err := env.Parse(&cfg); err != nil {
-		slog.Error("Failed to parse env config", "error", err)
+	args := os.Args[1:]
+	profile := len(args) == 2 && (args[0] == "--profile" || args[0] == "--check-profile")
+	switch {
+	case profile:
+		err = readClientProfile(args[1], &cfg)
+	case len(args) == 0 || (len(args) == 1 && args[0] == "timezone"):
+		err = env.Parse(&cfg)
+	default:
+		slog.Info("Usage: s5client [--profile FILE | --check-profile FILE | timezone]")
+		if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
+			return 0
+		}
+		return 1
+	}
+	if err != nil {
+		slog.Error("Failed to read client configuration", "error", err)
 		return 1
 	}
 
 	// "s5client timezone" runs the GeoIP lookup and nothing else: the check is
 	// still available to anyone who wants it, it just no longer happens behind
 	// the user's back on every start.
-	if len(os.Args) > 1 && os.Args[1] == "timezone" {
+	if len(args) == 1 && args[0] == "timezone" {
 		if cfg.ServerAddr == "" {
 			slog.Error("SERVER_ADDR is required")
 			return 1
@@ -52,6 +66,10 @@ func Main(checkTimezone func(string)) int {
 	cfg.LocalAuth = auth
 	if !prepare(&cfg) {
 		return 1
+	}
+	if profile && args[0] == "--check-profile" {
+		slog.Info("Client profile valid (offline)", "carousel", cfg.IngressRotation, "addresses", max(1, len(cfg.ingressEndpoints)))
+		return 0
 	}
 
 	if cfg.TimezoneCheck {

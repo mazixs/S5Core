@@ -54,6 +54,12 @@ verify the complete proxy path using your chosen client.
 
 ### 2. Choose how to connect
 
+For the local SOCKS5 adapter, copy only `.env.client` over a private channel.
+With a client built from this checkout, run `./s5client --profile .env.client`
+or `.\s5client.exe --profile .env.client` on Windows. Set the application proxy
+to `socks5h://127.0.0.1:1080`. The profile holds credentials. Keep it private.
+[Check the profile and configure multiple addresses](docs/guides/testing.md#connect-via-s5client).
+
 | Connection | When to use it |
 | --- | --- |
 | Direct SOCKS5 | Your application supports SOCKS5 and can reach the server over a trusted network |

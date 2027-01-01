@@ -247,7 +247,7 @@ def decode(raw, skipped):
 
 Closed = namedtuple("Closed", "t closed_by dur_ms")
 CLIENT_NUMBERS = frozenset(("dur_ms", "up", "down"))
-CLIENT_UDP_NUMBERS = TUNNEL_COUNTS | {"native_socket_drops"}
+CLIENT_UDP_NUMBERS = TUNNEL_COUNTS | {"native_socket_drops", "native_lost", "native_late"}
 
 
 def tunnel_split(d):
@@ -299,9 +299,21 @@ class ClientLog:
                 if d.get("event") == "link_quality":
                     quality_record(self.quality, d, "клиент")
                     continue
-                if d.get("msg") == "UDP Tunnel closed" and "tunnel_drops" in d:
+                if d.get("msg") == "UDP Tunnel closed":
+                    # The handoff flag is also present on non-native sessions.
+                    # A general transport spare is not a prepared UDP association.
+                    if isinstance(d.get("udp_handoff"), bool):
+                        self.udp["handoff_reports"] += 1
+                        self.udp["handoffs"] += int(d["udp_handoff"])
                     check_numbers(d, self.bad, CLIENT_UDP_NUMBERS)
-                    count_udp_close(self.udp, d)
+                    for field in ("native_lost", "native_late"):
+                        value = d.get(field)
+                        if isinstance(value, int) and not isinstance(value, bool) and is_number(value) and value >= 0:
+                            self.udp[field + "_reports"] += 1
+                            self.udp[field] += value
+                            self.udp[field + "_affected"] += value > 0
+                    if "tunnel_drops" in d:
+                        count_udp_close(self.udp, d)
                     drops = num(d, "native_socket_drops", -1)
                     if drops >= 0:
                         self.udp["socket_reports"] += 1
@@ -978,6 +990,16 @@ def section_client(j, client, out):
                 + drop_causes(client.udp), ""]
     if client.udp["pair_reports"]:
         out += [pair_summary(client.udp, "клиенте"), ""]
+    for field in ("native_lost", "native_late"):
+        reports = client.udp[field + "_reports"]
+        if reports:
+            out += [f"От сервера к клиенту `{field}` всего {client.udp[field]}. "
+                    f"Ненулевых значений в закрытых ассоциациях {client.udp[field + '_affected']} из {reports}. "
+                    "Счетчик относится к native UDP, включая служебные пакеты.", ""]
+    if client.udp["handoff_reports"]:
+        out += [f"Готовую UDP-ассоциацию получили {client.udp['handoffs']} из {client.udp['handoff_reports']} "
+                "закрытых сессий с полем `udp_handoff`. Это число использований резерва. "
+                "Лог не определяет, сколько раз приложение переключало голосовой канал.", ""]
     if client.udp["socket_reports"]:
         out += [f"По данным `UDP Tunnel closed` ядро клиента сбросило {client.udp['socket_drops']} пакетов. "
                 f"Число строк со счетчиком `native_socket_drops` равно {client.udp['socket_reports']}. "
@@ -1134,7 +1156,7 @@ def build_parser():
     ap.add_argument("journal", nargs="+", metavar="FILE",
                     help="файл журнала: JSONL или .gz (в том числе ротированные); порядок не важен")
     ap.add_argument("--client-log", action="append", default=[], metavar="FILE",
-                    help="JSON-лог s5client со строками 'TCP Tunnel closed'; ключ можно повторить для файлов archive/")
+                    help="JSON-лог s5client с завершениями TCP и UDP. Ключ можно повторить для файлов archive/")
     ap.add_argument("--service-log", action="append", default=[], metavar="FILE",
                     help="служебный лог сервера: из него берутся только строки silent_burst (в журнал они не "
                          "пишутся); ключ можно повторить")

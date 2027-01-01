@@ -812,6 +812,24 @@ class Udp(Files):
         self.assertNotIn("private.test", out)
         self.assertNotIn("client-secret", out)
 
+    def test_client_loss_and_handoff_only_count_reported_final_values(self):
+        lines = [assoc_end(at(1), "server", native_lost=17)]
+        client = [
+            line("UDP Tunnel running", at(), native_lost=999, udp_handoff=True),
+            line("UDP Tunnel established", at(), udp_handoff=True),
+            line("UDP Tunnel closed", at(), native_lost=4, native_late=0,
+                 tunnel_drops=0, udp_handoff=False, transport_spare=True),
+            line("UDP Tunnel closed", at(), native_lost=0, udp_handoff=True),
+            line("UDP Tunnel closed", at(), tunnel_drops=0, native_late=3),
+            line("UDP Tunnel closed", at(), native_lost=True, native_late=-1, udp_handoff="false"),
+        ]
+        _, out = self.run_main(self.write("journal", lines), "--client-log", self.write("client", client))
+        local = section_of(out, "## 7.", "## 8.")
+        for field, value in [("native_lost", 4), ("native_late", 3)]:
+            self.assertIn(f"От сервера к клиенту `{field}` всего {value}. "
+                          "Ненулевых значений в закрытых ассоциациях 1 из 2.", local)
+        self.assertIn("Готовую UDP-ассоциацию получили 1 из 2", local)
+
     def test_native_socket_drops_only_count_measured_client_closes(self):
         lines = [assoc_end(at(1), "server", native_lost=3, native_queue_drops=2)]
         client = [

@@ -1,14 +1,54 @@
 # Monitoring & Metrics
 
-S5Core utilizes OpenTelemetry. By default, the standalone app runs an OTel Prometheus exporter. If `METRICS_PORT` is set (default `8080`), it exposes metrics at `http://<IP>:8080/metrics`.
+The standalone server uses the OpenTelemetry Metrics SDK and exposes a
+Prometheus scrape endpoint at `/metrics`. The binary defaults to port `8080`.
+Docker Compose publishes it on `127.0.0.1:8789`. This endpoint exposes the
+current process counters. History requires a scraper. Session log correlation
+uses `conn` and the optional Go execution trace is local to one process.
+The server does not export distributed spans.
+
+## Collect and graph metrics with Docker Compose
+
+The optional [monitoring overlay](../../docker-compose.monitoring.yml) runs
+Prometheus on the same Compose network. Start it alongside the standard
+server after generating `.env`. Keep any other Compose overlays in the command.
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.monitoring.yml up -d
+```
+
+The [scrape config](../operations/prometheus.yml) targets `s5core:8789` every
+15 seconds. Adjust that target if you change the container's `METRICS_PORT`.
+The UI listens on host loopback at `http://127.0.0.1:9090/query`.
+History lives in the `s5-metrics` volume with retention targets of 48 hours
+and 512 MB. Leave disk space for the active block and write-ahead log.
+
+Select **Graph** and enter one expression at a time.
+
+| Question | PromQL |
+| --- | --- |
+| Is the scraper reaching this server? | `up{job="s5core"}` |
+| Is the proxy forwarding payload? | `sum(rate(s5core_traffic_bytes_out_total{job="s5core"}[5m]))` |
+| Are native datagrams missing at the server? | `sum(increase(s5core_native_udp_lost_total{job="s5core"}[5m]))` |
+| Did server-side queues drop packets? | `sum(increase(s5core_native_udp_queue_drops_total{job="s5core"}[5m]))` |
+| Did the kernel report UDP receive buffer drops? | `sum(increase(s5core_udp_receive_buffer_drops_total{job="s5core"}[5m]))` |
+
+Wait for at least two samples before checking rates. An absent series can
+mean no observations or an unsupported metric. Check `up` and
+`s5core_build_info` first. Compare the receiver's native sequence gaps
+with `native_lost` in the client's final UDP log for the opposite direction.
+Probes count too. Socket and queue drops can overlap with sequence gaps.
+Keep connection IDs out of metric labels.
+
+## Metric reference
 
 Available metrics:
 - `s5core_connections_active` (UpDownCounter): Current number of active TCP sessions.
 - `s5core_connections_total` (Counter): Total number of accepted connections since start.
 - `s5core_connections_rejected_total` (Counter, labels `transport`, `reason`): Connections closed on arrival. `reason="limit"` is the server at `MAX_CONNECTIONS` - without it a server at its ceiling looks exactly like a server nobody is using. `reason="setup_failed"` is a connection the transport layer could not wrap at all; the listener stays up, so this is the only place a listener that refuses everything it accepts becomes visible.
 - `s5core_auth_failures_total` (Counter): Total number of failed authentication attempts.
-- `s5core_traffic_bytes_in` (Counter): Total volume of incoming traffic in bytes (TCP + UDP).
-- `s5core_traffic_bytes_out` (Counter): Total volume of outgoing traffic in bytes (TCP + UDP).
+- `s5core_traffic_bytes_in_total` counts incoming TCP and UDP payload bytes.
+- `s5core_traffic_bytes_out_total` counts outgoing TCP and UDP payload bytes.
 - `s5core_tls_handshake_failures_total` counts incoming TLS handshakes that failed before HTTP on the WSS listener. It has no labels and works at every log level. Compare its increase during an incident with the Veil failures below. An increase alone cannot identify the peer or establish why it disconnected.
 - `s5core_obfs_handshake_failures_total` (Counter, labels `reason`, `transport`): Obfuscated frames rejected before they reached SOCKS5.
 - `s5core_obfs_bytes_before_failure` (Histogram, bytes, same labels): How much a peer sent before its connection was rejected.
@@ -202,9 +242,9 @@ Each connection reports at most one failure, so a peer that keeps retrying on on
 
 `transport` is `obfs` or `ws`. There is deliberately no label for the source address: it would both leak who connects and make the metric unbounded in cardinality. For the full rule see [docs/design/observability-policy.md](../design/observability-policy.md). Per-connection detail is available on demand at `LOG_LEVEL=debug` (see [Hot Reloading](#hot-reloading)), which logs the reason and the byte count - still without the address.
 
-`s5core_traffic_bytes_in` and `s5core_traffic_bytes_out` count forwarded payload for CONNECT and UDP. UDP uses the same payload level for standard Associate, TCP fallback (`0x83`) and native UDP (`0x84`); SOCKS5 headers are excluded. The fallback payload is counted once. These definitions replace the previous counters that also included TCP framing and could count fallback UDP payload twice; comparisons across that change require the corresponding version and metric definition.
+`s5core_traffic_bytes_in_total` and `s5core_traffic_bytes_out_total` count forwarded payload for CONNECT and UDP. UDP uses the same payload level for standard Associate, TCP fallback (`0x83`) and native UDP (`0x84`); SOCKS5 headers are excluded. The fallback payload is counted once. These definitions replace the previous counters that also included TCP framing and could count fallback UDP payload twice; comparisons across that change require the corresponding version and metric definition.
 
-`s5core_tcp_stream_bytes_in` and `s5core_tcp_stream_bytes_out` separately count the decrypted TCP stream, including SOCKS5 negotiation and UDP framing. They exclude obfuscation and TLS overhead. Neither counter proves delivery to the remote application: a successful write only establishes local acceptance of the bytes.
+`s5core_tcp_stream_bytes_in_total` and `s5core_tcp_stream_bytes_out_total` separately count the decrypted TCP stream, including SOCKS5 negotiation and UDP framing. They exclude obfuscation and TLS overhead. Neither counter proves delivery to the remote application: a successful write only establishes local acceptance of the bytes.
 
 Per-account traffic accounting is separate from telemetry. Its batching threshold is 64 KiB, with an additional one-second check while packets arrive and a final flush when the relay ends. Idle CONNECT sessions also check account status every second; revocation, expiry and quota apply through the configured grace period. Batched spend and the polling interval allow a bounded accounting delay, so telemetry totals are not an exact instantaneous quota balance.
 
