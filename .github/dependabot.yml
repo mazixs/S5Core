@@ -4,14 +4,22 @@ updates:
     directory: /
     schedule:
       interval: monthly
+    open-pull-requests-limit: 0
     groups:
-      actions:
+      security-actions:
+        applies-to: security-updates
         patterns: ["*"]
   - package-ecosystem: gomod
     directories: ["/", "/scripts/matrix"]
     schedule:
       interval: monthly
+    open-pull-requests-limit: 0
+    groups:
+      security-go:
+        applies-to: security-updates
+        patterns: ["*"]
   - package-ecosystem: docker
     directory: /
     schedule:
       interval: monthly
+    open-pull-requests-limit: 0
