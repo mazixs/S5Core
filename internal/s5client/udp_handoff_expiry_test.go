@@ -21,7 +21,7 @@ func TestStaleUDPHandoffDoesNotWaitForFIN(t *testing.T) {
 		c, remote := net.Pipe()
 		defer remote.Close()
 		fin := make(chan error, 1)
-		p.activeUDP = next
+		p.activeUDP[0] = next
 		p.handoff = &udpHandoff{
 			source: cfg.sessionCtx, next: next, cfg: cfg,
 			cancel: func() {}, stop: func() bool { return true },

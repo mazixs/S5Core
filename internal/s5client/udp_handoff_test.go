@@ -46,6 +46,10 @@ func handoffServer(t *testing.T, cfg clientParams, status byte) func(net.Conn) {
 // Exercise the predictor through the actual obfs handshake and the local
 // setup's saved reply. Each replacement has a new session and counters.
 func TestNativeUDPHandoffFromFirstMinute(t *testing.T) {
+	t.Run("isolated", func(t *testing.T) { checkFirstMinute(t, false) })
+	t.Run("shared", func(t *testing.T) { checkFirstMinute(t, true) })
+}
+func checkFirstMinute(t *testing.T, mixed bool) {
 	synctest.Test(t, func(t *testing.T) {
 		server := newCountingServer(t)
 		cfg := prewarmParams(true)
@@ -57,11 +61,31 @@ func TestNativeUDPHandoffFromFirstMinute(t *testing.T) {
 		server.setServe(handoffServer(t, cfg, 0))
 		source, cancel := context.WithCancel(t.Context())
 		defer cancel()
+		// A game on the same local listener starts before the first call.
+		// Its opening rate also qualifies for the two-second sample.
+		game := new(assocStats)
+		extra := 0
+		if mixed {
+			extra = 1 // The continuous game also fits the first minute. Its unused reservation must expire.
+			cfg.sessionCtx = t.Context()
+			defer p.observeUDP(cfg, game, true)()
+			addVoiceSample(game, 128, 128, 200)
+			time.Sleep(5 * time.Second)
+			synctest.Wait()
+		}
 		for i := range 4 {
 			cfg.sessionCtx = source
 			stats := new(assocStats)
 			stop := p.observeUDP(cfg, stats, true)
 			for second := range 60 {
+				if mixed {
+					addVoiceSample(game, 64, 64, 200)
+					if second == 22 {
+						burst := new(assocStats)
+						addVoiceSample(burst, 80, 80, 1100)
+						defer p.observeUDP(cfg, burst, true)()
+					}
+				}
 				if second == 13 {
 					// A short request burst with sparse replies must not
 					// replace the current stream's timing history.
@@ -99,12 +123,12 @@ func TestNativeUDPHandoffFromFirstMinute(t *testing.T) {
 			if time.Since(start) != 0 || !bytes.Equal(setup.handoffReply, udpTunnelReply) || setup.conn != c {
 				t.Fatalf("switch %d: setup %v, saved reply %x", i+1, time.Since(start), setup.handoffReply)
 			}
-			if got := server.count(); got != i+2 || isClosed(server.dials[i+1]) {
+			if got := server.count(); got != i+2+extra || isClosed(server.dials[i+1+extra]) {
 				t.Fatalf("switch %d: %d dials or replacement closed with previous session", i+1, got)
 			}
 		}
-		if cfg.state().minutes.prewarmUsed.Load() != 4 || cfg.state().minutes.prewarmWasted.Load() != 0 {
-			t.Fatal("expected exactly four claimed reservations")
+		if cfg.state().minutes.prewarmUsed.Load() != 4 || cfg.state().minutes.prewarmWasted.Load() != int64(extra) {
+			t.Fatal("expected four claims and only the initial game prediction to expire")
 		}
 	})
 }
@@ -406,7 +430,7 @@ func readyNativeHandoff(t *testing.T, cfg clientParams) (clientParams, context.C
 	cfg.sessionCtx = t.Context()
 	p.mu.Lock()
 	next := udpCadence{key: spareKey(cfg), at: p.stamp(), gap: time.Minute}
-	p.activeUDP = next
+	p.activeUDP[0] = next
 	p.prepareUDP(source, cfg, next)
 	p.mu.Unlock()
 	for until := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {

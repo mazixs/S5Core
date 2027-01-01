@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"net"
+	"slices"
 	"time"
 
 	"github.com/mazixs/S5Core/internal/socks5"
@@ -143,7 +144,7 @@ func (p *prewarmPool) takeUDP(cfg clientParams, req []byte) net.Conn {
 		return nil
 	}
 	p.handoff = nil
-	valid := p.on && p.ctx.Err() == nil && offset < udpGapTolerance && h.source.Err() == nil && p.activeUDP == h.next
+	valid := p.on && p.ctx.Err() == nil && offset < udpGapTolerance && h.source.Err() == nil && slices.Contains(p.activeUDP[:], h.next)
 	p.mu.Unlock()
 	if !valid || hungUp(h.conn) {
 		// The pool has detached this reservation. Its FIN can block and

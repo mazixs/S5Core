@@ -48,7 +48,7 @@ type prewarmPool struct {
 	lastKey   string // the key of the last new tunnel
 	lastAt    stamp
 	udp       udpCadence
-	activeUDP udpCadence
+	activeUDP [4]udpCadence
 	handoff   *udpHandoff
 	now       func() time.Time // the wall clock: time.Now unless a test sets it
 }
@@ -107,7 +107,8 @@ func (p *prewarmPool) stop() {
 	p.mu.Lock()
 	p.on = false
 	p.gen++
-	p.lastKey, p.lastAt, p.udp, p.activeUDP = "", stamp{}, udpCadence{}, udpCadence{}
+	p.lastKey, p.lastAt, p.udp = "", stamp{}, udpCadence{}
+	clear(p.activeUDP[:])
 	s := p.spare
 	p.spare = nil
 	h := p.handoff
@@ -161,6 +162,7 @@ func forSpare(ctx context.Context, cfg clientParams) clientParams {
 }
 
 type udpCadence struct {
+	voice     bool
 	key       string
 	at        stamp
 	gap       time.Duration
@@ -185,7 +187,7 @@ func (p *prewarmPool) observeUDP(cfg clientParams, stats *assocStats, native boo
 		cfg = forSpare(ctx, cfg)
 		t := time.AfterFunc(udpSampleWindow, func() {
 			if ctx.Err() == nil {
-				p.recordUDP(cfg, stats, now, &p.activeUDP)
+				p.recordUDP(cfg, stats, now, nil)
 			}
 		})
 		return func() { t.Stop() }
@@ -194,8 +196,35 @@ func (p *prewarmPool) observeUDP(cfg clientParams, stats *assocStats, native boo
 	return func() {}
 }
 
+// Select under p.mu. Opens closer than the shortest supported rotation
+// belong to different streams. Prefer a predicted boundary over learning
+// a new period. Bound the history independently of the number of sockets.
+func (p *prewarmPool) cadence(key string, now stamp, voice bool) *udpCadence {
+	var learn, oldest *udpCadence
+	for i := range p.activeUDP {
+		h := &p.activeUDP[i]
+		if oldest == nil || h.at.mono.Before(oldest.at.mono) {
+			oldest = h
+		}
+		if h.key != key || h.voice != voice {
+			continue
+		}
+		gap := h.at.since(now)
+		if h.gap > 0 && gap >= h.gap-udpGapTolerance && gap <= h.gap+udpGapTolerance {
+			return h
+		}
+		if gap >= 30*time.Second && gap <= 2*time.Minute && (learn == nil || h.at.mono.After(learn.at.mono)) {
+			learn = h
+		}
+	}
+	if learn != nil {
+		return learn
+	}
+	return oldest
+}
+
 func (p *prewarmPool) recordUDP(cfg clientParams, stats *assocStats, now stamp, history *udpCadence) {
-	native := history == &p.activeUDP
+	native := history == nil
 	opening := stats.totals()
 	sparse := native && !busyBothWays(opening)
 	if sparse && !voiceTraffic(opening, udpSampleWindow) {
@@ -207,16 +236,20 @@ func (p *prewarmPool) recordUDP(cfg clientParams, stats *assocStats, now stamp, 
 		return
 	}
 	key := spareKey(cfg)
+	voice := native && voiceTraffic(opening, udpSampleWindow)
+	if native {
+		history = p.cadence(key, now, voice)
+	}
 	prev := *history
 	gap := prev.at.since(now)
-	fresh := prev.key != key || gap > 2*time.Minute
+	fresh := prev.key != key || gap > 2*time.Minute || prev.voice != voice
 	matches := prev.gap != 0 && gap-prev.gap <= udpGapTolerance && prev.gap-gap <= udpGapTolerance
 	// Sparse traffic can start a series or follow its rhythm. An unrelated
 	// short exchange must not displace a pending or learned handoff.
 	if sparse && !fresh && !matches {
 		return
 	}
-	*history = udpCadence{key: key, at: now}
+	*history = udpCadence{key: key, at: now, voice: voice}
 	if fresh {
 		if !native {
 			return
@@ -285,7 +318,7 @@ func (p *prewarmPool) beforeUDP(ctx context.Context, cfg clientParams, stats *as
 		if !voiceTraffic(recent, udpSampleWindow) || !voiceTraffic(total, next.gap-udpSampleWindow) {
 			return
 		}
-	} else if !busyBothWays(recent) && (history != &p.activeUDP || !voiceTraffic(recent, udpSampleWindow)) {
+	} else if !busyBothWays(recent) && (history == &p.udp || !voiceTraffic(recent, udpSampleWindow)) {
 		return
 	}
 	cfg = cfg.attempt()
@@ -298,7 +331,7 @@ func (p *prewarmPool) beforeUDP(ctx context.Context, cfg clientParams, stats *as
 		ctx.Err() != nil || next.at.since(p.stamp()) >= next.gap {
 		return
 	}
-	if history == &p.activeUDP {
+	if history != &p.udp {
 		p.prepareUDP(ctx, cfg, next)
 		return
 	}
