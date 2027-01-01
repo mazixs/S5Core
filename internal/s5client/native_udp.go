@@ -452,10 +452,12 @@ func (n *nativeClient) listen(s *nativeSocket) bool {
 
 // retire closes a socket the path no longer uses.
 func (n *nativeClient) retire(s *nativeSocket) {
-	s.retired.Store(true)
+	if s.retired.Swap(true) {
+		return
+	}
+	drops, ok := s.drops(slog.Default().Enabled(context.Background(), slog.LevelWarn))
 	n.mu.Lock()
 	if i := slices.Index(n.sockets, s); i >= 0 {
-		drops, ok := s.drops(slog.Default().Enabled(context.Background(), slog.LevelWarn))
 		n.retiredDrops += uint64(drops)
 		n.missingDrops = n.missingDrops || !ok
 		n.sockets = slices.Delete(n.sockets, i, i+1)

@@ -171,6 +171,12 @@ func (p *peer) markReady() {
 // follows the SDK's recovery window.
 func (p *peer) openLink(name string) (*s5session.Stream, error) {
 	var drainingUntil time.Time
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for {
 		st, err := p.session.Open(p.ctx, name)
 		// Reset frees a local slot before the peer's handler has exited.
@@ -184,10 +190,15 @@ func (p *peer) openLink(name string) (*s5session.Stream, error) {
 		default:
 			return st, err
 		}
+		if timer == nil {
+			timer = time.NewTimer(100 * time.Millisecond)
+		} else {
+			timer.Reset(100 * time.Millisecond)
+		}
 		select {
 		case <-p.ctx.Done():
 			return nil, context.Cause(p.ctx)
-		case <-time.After(100 * time.Millisecond):
+		case <-timer.C:
 		}
 	}
 }
@@ -200,6 +211,12 @@ func (p *peer) connect(addr netip.AddrPort) error {
 	// The SDK owns reconnection once a path has been established. Retry only
 	// the initial dial of this generation, including after a remote restart.
 	var nextLog time.Time
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for delay := 250 * time.Millisecond; p.ctx.Err() == nil; delay = min(2*delay, 5*time.Second) {
 		if _, err := p.session.Connect(p.ctx, dial); err == nil {
 			p.markReady()
@@ -210,9 +227,14 @@ func (p *peer) connect(addr netip.AddrPort) error {
 			log.Print("Could not establish an authenticated session. Retrying")
 			nextLog = now.Add(time.Minute)
 		}
+		if timer == nil {
+			timer = time.NewTimer(delay)
+		} else {
+			timer.Reset(delay)
+		}
 		select {
 		case <-p.ctx.Done():
-		case <-time.After(delay):
+		case <-timer.C:
 		}
 	}
 	return context.Cause(p.ctx)

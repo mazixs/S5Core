@@ -182,3 +182,75 @@ func TestNativeCheckRejectionPausesOtherTransport(t *testing.T) {
 		t.Fatalf("after rejection active ingress %d, total TCP checks %d", got, checked.Load())
 	}
 }
+
+func TestOrderedIngressRejectionDiscardsPriorOffer(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		rejectOnNative bool
+	}{
+		{"tcp auth rejection on later candidate", false},
+		{"native auth rejection on later candidate", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := newIngressPool(t.Context(), []ingressEndpoint{{}, {}, {}})
+			offerCtx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			offer := &checkedIngress{ctx: offerCtx, index: 0}
+			cfg := clientParams{ingress: pool, UDPNative: true, probeOffer: offer}
+			var peer1, peer2 net.Conn
+			pool.probe = func(_ context.Context, c clientParams) error {
+				switch c.ingressIndex {
+				case 0:
+					return &tunnelError{phase: phaseDial}
+				case 1:
+					conn, peer := net.Pipe()
+					peer1 = peer
+					c.probeOffer.index, c.probeOffer.conn = 1, conn
+					c.probeOffer.stop = context.AfterFunc(c.probeOffer.ctx, func() { closeIngressProbe(conn) })
+					return nil
+				case 2:
+					if !tc.rejectOnNative {
+						return &tunnelError{phase: phaseAuthRejected, err: errors.New("rejected")}
+					}
+					conn, peer := net.Pipe()
+					peer2 = peer
+					c.probeOffer.index, c.probeOffer.conn = 2, conn
+					c.probeOffer.stop = context.AfterFunc(c.probeOffer.ctx, func() { closeIngressProbe(conn) })
+					return nil
+				default:
+					return nil
+				}
+			}
+			pool.nativeProbe = func(_ context.Context, c clientParams) (netip.AddrPort, error) {
+				if c.ingressIndex == 1 {
+					return netip.AddrPort{}, context.DeadlineExceeded
+				}
+				return netip.AddrPort{}, &tunnelError{phase: phaseAuthRejected, err: errors.New("rejected")}
+			}
+			pool.refresh(cfg.attempt())
+			if peer1 == nil {
+				t.Fatal("first alternate did not populate an offered connection")
+			}
+			defer peer1.Close()
+			if peer2 != nil {
+				defer peer2.Close()
+			}
+			if got := cfg.attempt().ingressIndex; got != 0 {
+				t.Fatalf("active ingress %d after rejection, want 0", got)
+			}
+			if offer.conn != nil {
+				t.Fatal("prior offered connection remained attached after rejection")
+			}
+			for _, peer := range []net.Conn{peer1, peer2} {
+				if peer == nil {
+					continue
+				}
+				_ = peer.SetReadDeadline(time.Now().Add(time.Second))
+				var buf [1]byte
+				if _, err := peer.Read(buf[:]); err == nil {
+					t.Fatal("discarded offered connection stayed open")
+				}
+			}
+		})
+	}
+}

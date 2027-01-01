@@ -25,17 +25,17 @@ func TestIngressConnectBudget(t *testing.T) {
 			cfg            clientParams
 			outer, tcp, ws time.Duration
 		}{
-			{clientParams{}, 10000, 10000, 0},
-			{clientParams{IngressRotation: true, IngressIPs: "192.0.2.2"}, 10000, 10000, 0},
-			{clientParams{IngressFallbacks: "192.0.2.2"}, 10000, 1250, 1250},
-			{clientParams{IngressFallbacks: "192.0.2.2"}, 1000, 1000, 1250},
-			{clientParams{ingressProbe: true}, 1500, 500, 500},
+			{clientParams{}, 10 * time.Second, 10 * time.Second, 0},
+			{clientParams{IngressRotation: true, IngressIPs: "192.0.2.2"}, 10 * time.Second, 10 * time.Second, 0},
+			{clientParams{IngressFallbacks: "192.0.2.2"}, 10 * time.Second, 1250 * time.Millisecond, 1250 * time.Millisecond},
+			{clientParams{IngressFallbacks: "192.0.2.2"}, time.Second, time.Second, 1250 * time.Millisecond},
+			{clientParams{ingressProbe: true}, 1500 * time.Millisecond, 500 * time.Millisecond, 500 * time.Millisecond},
 		} {
-			ctx, cancel := context.WithTimeout(t.Context(), tc.outer*time.Millisecond)
+			ctx, cancel := context.WithTimeout(t.Context(), tc.outer)
 			_, err := dialTCP(ctx, tc.cfg)
 			cancel()
 			ws := tc.cfg.wsOptions().ConnectTimeout
-			if err == nil || budget != tc.tcp*time.Millisecond || ws != tc.ws*time.Millisecond {
+			if err == nil || budget != tc.tcp || ws != tc.ws {
 				t.Fatalf("TCP budget %v, WS connect limit %v, err %v", budget, ws, err)
 			}
 		}

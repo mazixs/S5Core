@@ -84,17 +84,12 @@ func (s *Store) SetKDFBudget(bytes int64) {
 	s.kdf = newKDFGate(bytes)
 }
 
-// readFileLimited reads a file with a size limit to prevent unbounded memory consumption.
-func readFileLimited(path string, maxSize int64) ([]byte, error) {
-	return configfile.Read(path, maxSize)
-}
-
 // LoadFromFile reads and parses a users JSON file into the store.
 // Existing users are replaced entirely. Traffic counters are reset.
 func (s *Store) LoadFromFile(path string) error {
 	s.ioMu.Lock()
 	defer s.ioMu.Unlock()
-	data, err := readFileLimited(path, maxUsersFileSize)
+	data, err := configfile.Read(path, maxUsersFileSize)
 	if err != nil {
 		return fmt.Errorf("userstore: read file %s: %w", path, err)
 	}
@@ -155,7 +150,7 @@ func (s *Store) LoadFromFile(path string) error {
 func (s *Store) Reload(path string) error {
 	s.ioMu.Lock()
 	defer s.ioMu.Unlock()
-	data, err := readFileLimited(path, maxUsersFileSize)
+	data, err := configfile.Read(path, maxUsersFileSize)
 	if err != nil {
 		return fmt.Errorf("userstore: reload read %s: %w", path, err)
 	}
@@ -242,7 +237,7 @@ func (s *Store) saveToFileLocked(path string) error {
 	if !written {
 		// A directory fsync can fail after rename: the write is visible,
 		// although durability is unproven. Track it without reporting success.
-		actual, readErr := readFileLimited(path, maxUsersFileSize)
+		actual, readErr := configfile.Read(path, maxUsersFileSize)
 		written = readErr == nil && sha256.Sum256(actual) == digest
 	}
 	if written {
@@ -265,7 +260,7 @@ func (s *Store) checkFileUnchanged(path string) error {
 	if !known {
 		return nil
 	}
-	data, err := readFileLimited(path, maxUsersFileSize)
+	data, err := configfile.Read(path, maxUsersFileSize)
 	if err != nil || sha256.Sum256(data) != expected {
 		return ErrFileChanged
 	}

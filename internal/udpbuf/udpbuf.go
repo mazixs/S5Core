@@ -82,11 +82,6 @@ func DialRoute(ctx context.Context, remote *net.UDPAddr, control func(string, st
 	return c, nil
 }
 
-// Grow asks for Want and reports what the socket got, with the ceiling.
-func Grow(c *net.UDPConn) (Got, error) {
-	return growWithLimit(c, Want)
-}
-
 func growWithLimit(c *net.UDPConn, want int) (Got, error) {
 	got, err := grow(c, want)
 	if got.Bytes > 0 {

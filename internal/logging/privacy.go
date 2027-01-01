@@ -62,14 +62,13 @@ func minimalAttr(groups []string, a slog.Attr) slog.Attr {
 			return slog.String(a.Key, a.Value.String())
 		}
 		return slog.String(a.Key, "Service event")
-	case "event", "phase", "closed_by", "dial_stage", "dial_reason", "transport", "game_profile", "quiet":
+	case "event", "phase", "closed_by", "dial_stage", "dial_reason", "transport", "quiet":
 		if a.Value.Kind() == slog.KindString {
 			switch a.Value.String() {
 			case "link_quality", "quality_limited", "process_start", "process_stop", "minute", "reload", "plain", "obfs", "ws",
 				"dial", "greeting", "auth", "auth_rejected", "connect", "connect_reply", "early_upgrade",
 				"tcp_connect", "dns", "tls", "upgrade", "timeout", "refused", "canceled", "other",
-				"app", "application", "server", "tunnel_error", "local", "tunnel", "up", "down",
-				"low-latency", "stable-route":
+				"app", "application", "server", "tunnel_error", "local", "tunnel", "up", "down":
 				return a
 			}
 		}

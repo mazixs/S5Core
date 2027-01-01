@@ -211,3 +211,7 @@ func TestOrderedIngressRetriesPrimaryBeforeLastResort(t *testing.T) {
 		})
 	}
 }
+
+func (p *ingressPool) refresh(cfg clientParams) {
+	p.refreshContext(p.ctx, cfg)
+}

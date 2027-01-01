@@ -336,10 +336,6 @@ func ingressPathFailure(err error) bool {
 	return false
 }
 
-func (p *ingressPool) refresh(cfg clientParams) {
-	p.refreshContext(p.ctx, cfg)
-}
-
 func (p *ingressPool) refreshContext(ctx context.Context, cfg clientParams) {
 	if ctx.Err() != nil {
 		return
@@ -475,6 +471,12 @@ func (p *ingressPool) findHealthy(ctx context.Context, cfg clientParams) int {
 		}
 	}
 	best, score := -1, -1
+	var stopCompare context.CancelFunc
+	defer func() {
+		if stopCompare != nil {
+			stopCompare()
+		}
+	}()
 	// After a backup fails, try the primary again before lower-priority
 	// backups. The current address already had its two checks above.
 	alternates := len(p.endpoints) - 1
@@ -499,6 +501,7 @@ func (p *ingressPool) findHealthy(ctx context.Context, cfg clientParams) int {
 			if best >= 0 && (!stop || ctx.Err() != nil) {
 				break
 			}
+			cfg.probeOffer.discard()
 			return current
 		}
 		if best < 0 {
@@ -506,13 +509,12 @@ func (p *ingressPool) findHealthy(ctx context.Context, cfg clientParams) int {
 				cfg.probeOffer.replace(candidate.probeOffer)
 				return next
 			}
-			var cancel context.CancelFunc
-			ctx, cancel = ingressComparison(ctx, cfg.probeOffer)
-			defer cancel()
+			ctx, stopCompare = ingressComparison(ctx, cfg.probeOffer)
 		}
 		heard, rejected := p.nativeScore(ctx, candidate)
 		if rejected {
 			candidate.probeOffer.discard()
+			cfg.probeOffer.discard()
 			return current
 		}
 		if heard > score {
@@ -575,8 +577,13 @@ func (o *checkedIngress) replace(next *checkedIngress) {
 }
 
 func (o *checkedIngress) discard() {
-	if o != nil && o.conn != nil && o.stop() {
-		closeIngressProbe(o.conn)
+	if o == nil || o.conn == nil {
+		return
+	}
+	conn := o.conn
+	o.conn = nil
+	if o.stop() {
+		closeIngressProbe(conn)
 	}
 }
 

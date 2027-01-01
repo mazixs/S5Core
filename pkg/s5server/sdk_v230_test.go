@@ -92,6 +92,7 @@ var (
 	_ func(*nativeudp.Session, nativeudp.Probe, bool, int, func([]byte) error) error = (*nativeudp.Session).SealWriteAnswer
 	_ func(*nativeudp.Hub, veil.DatagramKeys) *nativeudp.Session                     = (*nativeudp.Hub).Register
 	_ func(*nativeudp.Hub) nativeudp.Stats                                           = (*nativeudp.Hub).Stats
+	_ func(net.Conn, obfs.Config) (net.Conn, error)                                  = obfs.NewConn
 	_ func(s5server.Config) error                                                    = s5server.ValidateConfig
 	_ func(s5server.Config) (*s5server.Server, error)                                = s5server.NewServer
 	_ func(tlsdecoy.Config) (*tlsdecoy.Listener, error)                              = tlsdecoy.NewListener
@@ -249,5 +250,41 @@ func TestV230ManualBuildInfoIsAdditive(t *testing.T) {
 	}
 	if got := counter.calls.Load(); got != 3 {
 		t.Fatalf("manual build info count = %d, want 3", got)
+	}
+}
+
+func TestV230ObfsNewConn(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	psk := make([]byte, 32)
+	if _, err := obfs.NewConn(a, obfs.Config{PSK: psk}); err == nil {
+		t.Fatal("NewConn accepted RoleUnset")
+	}
+	client, err := obfs.NewConn(a, obfs.Config{PSK: psk, Role: obfs.RoleClient})
+	if err != nil {
+		t.Fatalf("NewConn(client): %v", err)
+	}
+	defer client.Close()
+	server, err := obfs.NewConn(b, obfs.Config{PSK: psk, Role: obfs.RoleServer})
+	if err != nil {
+		t.Fatalf("NewConn(server): %v", err)
+	}
+	defer server.Close()
+	msg := []byte("ping")
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := client.Write(msg)
+		errCh <- err
+	}()
+	buf := make([]byte, len(msg))
+	if _, err := server.Read(buf); err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if string(buf) != string(msg) {
+		t.Fatalf("got %q, want %q", buf, msg)
 	}
 }

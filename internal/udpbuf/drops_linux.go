@@ -37,15 +37,26 @@ func procSocketDrops(c *net.UDPConn) (uint32, bool) {
 	}); err != nil || statErr != nil || st.Ino == 0 {
 		return 0, false
 	}
-	path := "/proc/self/net/udp"
-	if c.LocalAddr().(*net.UDPAddr).IP.To4() == nil {
-		path += "6"
+	addr, ok := c.LocalAddr().(*net.UDPAddr)
+	if !ok {
+		return 0, false
 	}
+	if addr.IP.To4() == nil {
+		return procSocketDropsFile("/proc/self/net/udp6", st.Ino)
+	}
+	if drops, ok := procSocketDropsFile("/proc/self/net/udp", st.Ino); ok {
+		return drops, true
+	}
+	// Dual-stack IPv6 sockets bound to an IPv4-mapped address live in udp6.
+	return procSocketDropsFile("/proc/self/net/udp6", st.Ino)
+}
+
+func procSocketDropsFile(path string, inode uint64) (uint32, bool) {
 	f, err := os.Open(path)
 	if err != nil {
 		return 0, false
 	}
-	drops, ok := parseSocketDrops(f, st.Ino)
+	drops, ok := parseSocketDrops(f, inode)
 	if err := f.Close(); err != nil {
 		return 0, false
 	}
