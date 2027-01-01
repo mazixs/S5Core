@@ -434,10 +434,6 @@ func (s *Server) relayConnect(ctx context.Context, conn conn, req *Request, targ
 		})
 	}
 
-	// Start proxying
-	proxyCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
 	toDestination, toClient := s.connectHalves(conn, req, target, targetSrc, closeTargetWrite)
 	// A half passes its end on before it reports it, and the end it passes on
 	// can end the other half, whose report then arrives first. Each half marks
@@ -463,12 +459,15 @@ func (s *Server) relayConnect(ctx context.Context, conn conn, req *Request, targ
 	go func() { results <- relay.Result{Err: toClient.Run()} }()
 
 	torn := false
+	shutdown := ctx.Done()
 	closeBoth := func(abortTarget bool) {
 		if torn {
 			return
 		}
 		torn = true
-		cancel()
+		// Local teardown must still collect the first half's result. Its
+		// FIN can trigger a reset whose report arrives before the FIN's.
+		shutdown = nil
 		// Force-close connections to unblock the other goroutine
 		if abortTarget {
 			relay.Abort(targetBudget.Conn)
@@ -535,7 +534,7 @@ func (s *Server) relayConnect(ctx context.Context, conn conn, req *Request, targ
 			default:
 				sess.Enter(session.HalfClosed)
 			}
-		case <-proxyCtx.Done():
+		case <-shutdown:
 			// The relay was ended by the context rather than by either peer:
 			// the server is stopping, or the caller gave up. Both sides are
 			// closed so the halves stop copying, and then they are waited
@@ -547,7 +546,7 @@ func (s *Server) relayConnect(ctx context.Context, conn conn, req *Request, targ
 			// connection the caller was closing, so a shutdown raced every
 			// live relay instead of ending it.
 			if firstErr == nil {
-				firstErr = proxyCtx.Err()
+				firstErr = ctx.Err()
 			}
 			if closedBy == "" {
 				closedBy = ClosedByShutdown

@@ -3,8 +3,10 @@ package socks5
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -69,10 +71,12 @@ func TestTheSideThatEndsFirstEndsTheRelay(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		clientFirst bool
+		reset       bool
 		want        string
 	}{
-		{"client FIN, target answers", true, ClosedByClient},
-		{"target FIN, client answers", false, ClosedByTarget},
+		{"client FIN, target answers", true, false, ClosedByClient},
+		{"target FIN, client answers", false, false, ClosedByTarget},
+		{"target FIN, client resets", false, true, ClosedByTarget},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -91,7 +95,13 @@ func TestTheSideThatEndsFirstEndsTheRelay(t *testing.T) {
 				} else {
 					upstream, closeUpstream := io.Pipe()
 					fromClient = upstream
-					client = &answersFIN{Conn: serverSide, answer: func() { _ = closeUpstream.Close() }}
+					client = &answersFIN{Conn: serverSide, answer: func() {
+						if tc.reset {
+							_ = closeUpstream.CloseWithError(syscall.ECONNRESET)
+							return
+						}
+						_ = closeUpstream.Close()
+					}}
 					_ = peer.Close()
 				}
 
@@ -100,10 +110,11 @@ func TestTheSideThatEndsFirstEndsTheRelay(t *testing.T) {
 					t.Fatal(err)
 				}
 				end := &ConnEnd{}
-				if err := server.relayConnect(context.Background(), client, &Request{
+				err = server.relayConnect(context.Background(), client, &Request{
 					bufConn: fromClient, session: auditRelaySession(session.SLA{}), end: end,
-				}, target); err != nil {
-					t.Fatal(err)
+				}, target)
+				if tc.reset && !errors.Is(err, syscall.ECONNRESET) || !tc.reset && err != nil {
+					t.Fatalf("reset=%t, relay error=%v", tc.reset, err)
 				}
 				if end.ClosedBy != tc.want {
 					t.Errorf("closed by %q, want %q", end.ClosedBy, tc.want)
