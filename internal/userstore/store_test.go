@@ -78,14 +78,16 @@ func createTestFile(t *testing.T, users []UserAccount) string {
 }
 
 func testUsers() []UserAccount {
+	now := time.Now().UTC()
+	from, until := now.Add(-24*time.Hour), now.Add(24*time.Hour)
 	return []UserAccount{
 		{
 			ID:                "u-001",
 			Username:          "alice",
 			Password:          "pass1",
 			Comment:           "test user",
-			ValidFrom:         testTime("2026-01-01T00:00:00Z"),
-			ValidUntil:        testTime("2027-01-01T00:00:00Z"),
+			ValidFrom:         &from,
+			ValidUntil:        &until,
 			TrafficLimitBytes: 1024 * 1024, // 1MB
 			Enabled:           true,
 		},
@@ -105,7 +107,7 @@ func testUsers() []UserAccount {
 			ID:         "u-004",
 			Username:   "expired",
 			Password:   "pass4",
-			ValidUntil: testTime("2020-01-01T00:00:00Z"),
+			ValidUntil: &from,
 			Enabled:    true,
 		},
 	}
