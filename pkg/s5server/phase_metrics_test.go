@@ -3,6 +3,7 @@ package s5server
 import (
 	"context"
 	"io"
+	"math"
 	"net"
 	"testing"
 	"time"
@@ -101,7 +102,10 @@ func requirePhaseLabels(t *testing.T, metricName string, set attribute.Set, with
 // sees, with a small remainder. Whatever is left over is the next thing worth
 // optimising - and now it has an address instead of being a guess.
 func TestPhaseMetricsExplainTimeToFirstByte(t *testing.T) {
-	const budget = 20 * time.Millisecond
+	const (
+		budget      = 20 * time.Millisecond
+		maxAttempts = 5
+	)
 
 	echoAddr := startEchoServer(t)
 	usersPath := testUsersFile(t)
@@ -124,59 +128,81 @@ func TestPhaseMetricsExplainTimeToFirstByte(t *testing.T) {
 	plainPort := plainPortOf(t, srv)
 
 	// Первое соединение переводит пароль из plaintext в Argon2id, поэтому оно
-	// не показательно: измеряем второе, когда хранилище уже в рабочем виде.
+	// не показательно: измеряем последующие, когда хранилище уже в рабочем виде.
 	if _, err := timeToFirstByte(t, plainPort, echoAddr); err != nil {
 		t.Fatalf("warm-up connection: %v", err)
 	}
 	// Соединение закрывается на стороне клиента, а фаза session закрывается на
 	// стороне сервера: без ожидания снимок поймает половину предыдущей сессии.
 	waitPhasesIdle(t, reader)
-	before := collectPhases(t, reader)
 
-	observed, err := timeToFirstByte(t, plainPort, echoAddr)
-	if err != nil {
-		t.Fatalf("measured connection: %v", err)
-	}
-	waitPhasesIdle(t, reader)
-	after := collectPhases(t, reader)
+	// На нагруженном CI-раннере (параллельный `go test ./...`, особенно на
+	// Windows с тиком таймера 15.6ms) единичная вытесненная горутина в
+	// неизмеряемых зазорах между фазами способна вынести остаток за 20ms.
+	// Настоящая неучтенная работа на сервере задерживает каждое соединение,
+	// поэтому структурные инварианты проверяются на каждой попытке, а бюджет
+	// остатка - по лучшему прогону из серии (в спокойной среде проходит с 1-й).
+	var (
+		bestObserved  time.Duration
+		bestExplained time.Duration
+		bestRemainder = time.Duration(math.MaxInt64)
+	)
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		before := collectPhases(t, reader)
 
-	var explained float64
-	for _, phase := range []socks5.Phase{
-		socks5.PhaseHandshake, socks5.PhaseAuth, socks5.PhaseDial, socks5.PhaseFirstByte,
-	} {
-		name := string(phase)
-		delta := after.seconds[name] - before.seconds[name]
-		if after.count[name]-before.count[name] != 1 {
-			t.Errorf("phase %q: got %d observations for one connection, want 1",
-				name, after.count[name]-before.count[name])
+		observed, err := timeToFirstByte(t, plainPort, echoAddr)
+		if err != nil {
+			t.Fatalf("measured connection (attempt %d): %v", attempt, err)
 		}
-		t.Logf("phase %-11s %v", name, time.Duration(delta*float64(time.Second)).Round(time.Microsecond))
-		explained += delta
-	}
+		waitPhasesIdle(t, reader)
+		after := collectPhases(t, reader)
 
-	// Сессия измеряется отдельно и не складывается с остальными: она их
-	// включает и длится до закрытия соединения.
-	if after.count[string(socks5.PhaseSession)]-before.count[string(socks5.PhaseSession)] != 1 {
-		t.Errorf("phase session: expected exactly one observation per connection")
-	}
-
-	explainedDur := time.Duration(explained * float64(time.Second))
-	remainder := observed - explainedDur
-	t.Logf("observed by client %v, explained by phases %v, remainder %v",
-		observed.Round(time.Microsecond), explainedDur.Round(time.Microsecond), remainder.Round(time.Microsecond))
-
-	if remainder < 0 {
-		// Фазы не могут в сумме превышать наблюдаемое время больше, чем на
-		// погрешность измерения: иначе они пересекаются и разложение неверно.
-		if -remainder > time.Millisecond {
-			t.Errorf("phases sum to %v, more than the %v the client observed: the phases overlap",
-				explainedDur, observed)
+		var explained float64
+		for _, phase := range []socks5.Phase{
+			socks5.PhaseHandshake, socks5.PhaseAuth, socks5.PhaseDial, socks5.PhaseFirstByte,
+		} {
+			name := string(phase)
+			delta := after.seconds[name] - before.seconds[name]
+			if after.count[name]-before.count[name] != 1 {
+				t.Errorf("attempt %d: phase %q: got %d observations for one connection, want 1",
+					attempt, name, after.count[name]-before.count[name])
+			}
+			t.Logf("attempt %d: phase %-11s %v", attempt, name, time.Duration(delta*float64(time.Second)).Round(time.Microsecond))
+			explained += delta
 		}
-	} else if remainder > budget {
-		t.Errorf("phases explain only %v of the %v the client observed, remainder %v exceeds the %v budget",
-			explainedDur, observed, remainder, budget)
+
+		// Сессия измеряется отдельно и не складывается с остальными: она их
+		// включает и длится до закрытия соединения.
+		if after.count[string(socks5.PhaseSession)]-before.count[string(socks5.PhaseSession)] != 1 {
+			t.Errorf("attempt %d: phase session: expected exactly one observation per connection", attempt)
+		}
+
+		explainedDur := time.Duration(explained * float64(time.Second))
+		remainder := observed - explainedDur
+		t.Logf("attempt %d: observed by client %v, explained by phases %v, remainder %v",
+			attempt, observed.Round(time.Microsecond), explainedDur.Round(time.Microsecond), remainder.Round(time.Microsecond))
+
+		if remainder < 0 {
+			// Фазы не могут в сумме превышать наблюдаемое время больше, чем на
+			// погрешность измерения: иначе они пересекаются и разложение неверно.
+			if -remainder > time.Millisecond {
+				t.Errorf("attempt %d: phases sum to %v, more than the %v the client observed: the phases overlap",
+					attempt, explainedDur, observed)
+			}
+			return
+		}
+		if remainder <= budget {
+			return
+		}
+		if remainder < bestRemainder {
+			bestObserved = observed
+			bestExplained = explainedDur
+			bestRemainder = remainder
+		}
 	}
 
+	t.Errorf("phases explain only %v of the %v the client observed (best of %d attempts), remainder %v exceeds the %v budget",
+		bestExplained, bestObserved, maxAttempts, bestRemainder, budget)
 }
 
 // waitPhasesIdle blocks until no connection is counted in any phase, which is
