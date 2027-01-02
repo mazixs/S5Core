@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"flag"
+	"fmt"
 	"net"
 	"net/http"
 	"strconv"
@@ -24,10 +25,30 @@ type countKey struct {
 	size int
 }
 
+// Keep one bit per sequence number. Gaps and reordering are normal when
+// the probe crosses a path MTU boundary.
+type sequences map[uint32]uint64
+
+func (s *sequences) first(seq uint32) bool {
+	if *s == nil {
+		*s = make(sequences)
+	}
+	word, bit := seq/64, uint64(1)<<(seq%64)
+	if (*s)[word]&bit != 0 {
+		return false
+	}
+	(*s)[word] |= bit
+	return true
+}
+
 type count struct {
-	Up    int `json:"up"`
-	UpBad int `json:"up_bad,omitempty"`
-	Asked int `json:"asked"`
+	Up              int `json:"up"`
+	UpBad           int `json:"up_bad,omitempty"`
+	Asked           int `json:"asked"`
+	UpDup           int `json:"up_duplicates,omitempty"`
+	AskDup          int `json:"ask_duplicates,omitempty"`
+	ReplyErr        int `json:"reply_errors,omitempty"`
+	upSeen, askSeen sequences
 }
 
 type echoState struct {
@@ -54,6 +75,9 @@ func runEcho(args []string) {
 	initial := fs.Uint("initial", 0, "InitialPacketSize of the HTTP/3 origin; 0 keeps the quic-go default")
 	pmtud := fs.Bool("pmtud", true, "path MTU discovery of the HTTP/3 origin")
 	must(fs.Parse(args))
+	if *initial > 65535 {
+		must(fmt.Errorf("invalid initial QUIC packet size"))
+	}
 
 	st := &echoState{counts: map[countKey]*count{}}
 	if *udpAddr != "" {
@@ -69,7 +93,7 @@ func runEcho(args []string) {
 	if *httpAddr != "" {
 		l, err := net.Listen("tcp", *httpAddr)
 		must(err)
-		go func() { _ = (&http.Server{Handler: bulkMux(), ReadHeaderTimeout: 10 * time.Second}).Serve(l) }()
+		go func() { must((&http.Server{Handler: bulkMux(), ReadHeaderTimeout: 10 * time.Second}).Serve(l)) }()
 	}
 	if *h3Addr != "" {
 		ua, err := net.ResolveUDPAddr("udp", *h3Addr)
@@ -81,11 +105,15 @@ func runEcho(args []string) {
 			TLSConfig: http3.ConfigureTLSConfig(&tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13}),
 			QUICConfig: &quic.Config{MaxIdleTimeout: 60 * time.Second, InitialPacketSize: uint16(*initial),
 				DisablePathMTUDiscovery: !*pmtud, Tracer: mtu.tracer("server")}}
-		go func() { _ = srv.Serve(pc) }()
+		go func() { must(srv.Serve(pc)) }()
 	}
 	m := http.NewServeMux()
 	m.HandleFunc("/count", func(w http.ResponseWriter, r *http.Request) {
-		run, _ := strconv.ParseUint(r.URL.Query().Get("run"), 10, 32)
+		run, err := strconv.ParseUint(r.URL.Query().Get("run"), 10, 32)
+		if err != nil {
+			http.Error(w, "invalid run", http.StatusBadRequest)
+			return
+		}
 		out := map[string]count{}
 		st.mu.Lock()
 		for k, c := range st.counts {
@@ -115,26 +143,39 @@ func (e *echoState) serveUDP(c *net.UDPConn) {
 		e.mu.Lock()
 		switch kind {
 		case kindUp:
-			if n == size {
-				e.at(run, size).Up++
+			v := e.at(run, size)
+			if n != size {
+				v.UpBad++
+			} else if v.upSeen.first(seq) {
+				v.Up++
 			} else {
-				e.at(run, size).UpBad++
+				v.UpDup++
 			}
 		case kindAsk:
-			e.at(run, size).Asked++
+			v := e.at(run, size)
+			if v.askSeen.first(seq) {
+				v.Asked++
+			} else {
+				v.AskDup++
+			}
 		}
 		e.mu.Unlock()
 		if kind == kindAsk && size >= hdrLen && size <= len(back) {
 			putHeader(back, kindBack, run, size, seq)
-			_, _ = c.WriteToUDPAddrPort(back[:size], a)
+			if _, err := c.WriteToUDPAddrPort(back[:size], a); err != nil {
+				e.mu.Lock()
+				e.at(run, size).ReplyErr++
+				e.mu.Unlock()
+			}
 		}
 	}
 }
 
 func writeTo(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
-	b, _ := json.Marshal(v)
-	_, _ = w.Write(b)
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		return
+	}
 }
 
 // bulkMux serves /bytes?n=N and takes /sink uploads, for TCP and HTTP/3.
@@ -143,7 +184,11 @@ func bulkMux() *http.ServeMux {
 	chunk := make([]byte, 64<<10)
 	_, _ = rand.Read(chunk)
 	m.HandleFunc("/bytes", func(w http.ResponseWriter, r *http.Request) {
-		n, _ := strconv.ParseInt(r.URL.Query().Get("n"), 10, 64)
+		n, err := strconv.ParseInt(r.URL.Query().Get("n"), 10, 64)
+		if err != nil || n < 0 {
+			http.Error(w, "invalid byte count", http.StatusBadRequest)
+			return
+		}
 		w.Header().Set("Content-Length", strconv.FormatInt(n, 10))
 		for n > 0 {
 			k := min(n, int64(len(chunk)))

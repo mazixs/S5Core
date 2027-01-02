@@ -98,7 +98,7 @@ func TestSocks5Handshake_ReadsFragmentedFrames(t *testing.T) {
 
 	resCh := make(chan result, 1)
 	go func() {
-		req, cmd, fqdn, err := socks5Handshake(serverConn)
+		req, cmd, fqdn, err := socks5Handshake(serverConn, nil)
 		resCh <- result{
 			req:  append([]byte(nil), req...),
 			cmd:  cmd,
@@ -331,7 +331,7 @@ func runClientHandshake(t *testing.T, chunks [][]byte) (req []byte, cmd byte, fq
 	}
 	resCh := make(chan result, 1)
 	go func() {
-		r, c, f, e := socks5Handshake(serverConn)
+		r, c, f, e := socks5Handshake(serverConn, nil)
 		resCh <- result{append([]byte(nil), r...), c, f, e}
 	}()
 

@@ -1,6 +1,7 @@
 package nativeudp
 
 import (
+	"errors"
 	"net"
 	"net/netip"
 
@@ -24,20 +25,26 @@ const sourceSpace = 64
 // socket on a wildcard address is dual-stack, and there IPV6_PKTINFO covers
 // IPv4 as well, with the address v4-mapped; IP_PKTINFO is for a socket that
 // is IPv4 only.
-func askForDestination(c *net.UDPConn) sourceFamily {
+func askForDestination(c *net.UDPConn) (sourceFamily, error) {
 	raw, err := c.SyscallConn()
 	if err != nil {
-		return sourceOff
+		return sourceOff, err
 	}
 	family := sourceOff
-	_ = raw.Control(func(fd uintptr) {
-		if unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_RECVPKTINFO, 1) == nil {
+	var setupErr error
+	if err := raw.Control(func(fd uintptr) {
+		v6 := unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_RECVPKTINFO, 1)
+		if v6 == nil {
 			family = source6
-		} else if unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_PKTINFO, 1) == nil {
+		} else if v4 := unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_PKTINFO, 1); v4 == nil {
 			family = source4
+		} else {
+			setupErr = errors.Join(v6, v4)
 		}
-	})
-	return family
+	}); err != nil {
+		return sourceOff, err
+	}
+	return family, setupErr
 }
 
 func destinationOf(oob []byte) (netip.Addr, bool) {

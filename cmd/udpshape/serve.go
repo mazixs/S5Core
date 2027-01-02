@@ -15,9 +15,11 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/mazixs/S5Core/internal/logging"
 )
 
-func serveMain(args []string) error {
+func serveMain(args []string) (retErr error) {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	listen := fs.String("listen", "", "UDP ports to listen on, [HOST]:PORT[,PORT...] (required)")
 	logPath := fs.String("log", "", "append JSON lines to this file instead of stdout")
@@ -50,17 +52,17 @@ func serveMain(args []string) error {
 
 	out := io.Writer(os.Stdout)
 	if *logPath != "" {
-		f, err := os.OpenFile(*logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+		f, err := logging.OpenRotating(logging.FileOptions{Path: *logPath})
 		if err != nil {
 			return err
 		}
-		defer f.Close()
+		defer func() { retErr = errors.Join(retErr, f.Close()) }()
 		out = f
 	}
-	log := &logger{enc: json.NewEncoder(out)}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	log := &logger{enc: json.NewEncoder(out), stop: stop}
 
 	var lc net.ListenConfig
 	conns := make([]*net.UDPConn, 0, len(ports))
@@ -85,7 +87,7 @@ func serveMain(args []string) error {
 		log.write(event{Time: stamp(time.Now()), Event: "listen", Addr: c.LocalAddr().String()})
 		wg.Go(func() { s.serve(c) })
 	}
-	go s.table.sweep(ctx)
+	wg.Go(func() { s.table.sweep(ctx) })
 
 	<-ctx.Done()
 	for _, c := range conns {
@@ -93,7 +95,7 @@ func serveMain(args []string) error {
 	}
 	wg.Wait()
 	s.table.flush(time.Now())
-	return nil
+	return log.err
 }
 
 type server struct {
@@ -286,8 +288,10 @@ type event struct {
 }
 
 type logger struct {
-	mu  sync.Mutex
-	enc *json.Encoder
+	mu   sync.Mutex
+	enc  *json.Encoder
+	stop context.CancelFunc
+	err  error
 }
 
 func (l *logger) write(e event) {
@@ -296,7 +300,12 @@ func (l *logger) write(e event) {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	_ = l.enc.Encode(e)
+	if l.err == nil {
+		l.err = l.enc.Encode(e)
+		if l.err != nil {
+			l.stop()
+		}
+	}
 }
 
 func stamp(t time.Time) string {

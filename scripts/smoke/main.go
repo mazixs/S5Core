@@ -300,6 +300,8 @@ func dialOK(ctx context.Context, addr string) bool {
 
 type samples map[string]float64
 
+func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
 // scrape reads the Prometheus text format into "name{labels}" -> value; the
 // keys keep the labels exactly as exposed, so a caller matches on fragments.
 func scrape(ctx context.Context, url string) (samples, error) {
@@ -307,7 +309,7 @@ func scrape(ctx context.Context, url string) (samples, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := http.Client{Timeout: 2 * time.Second}
+	c := http.Client{Timeout: 2 * time.Second, CheckRedirect: noRedirect}
 	resp, err := c.Do(req)
 	if err != nil {
 		return nil, err
@@ -444,7 +446,11 @@ func startTarget() (*target, error) {
 	})
 	mux.HandleFunc("/upload", func(w http.ResponseWriter, r *http.Request) {
 		h := sha256.New()
-		n, _ := io.Copy(h, r.Body)
+		n, err := io.Copy(h, r.Body)
+		if err != nil {
+			http.Error(w, "incomplete upload", http.StatusBadRequest)
+			return
+		}
 		_, _ = fmt.Fprintf(w, "%d %x", n, h.Sum(nil))
 	})
 	t.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
@@ -479,7 +485,17 @@ func (t *target) exchange(ctx context.Context, proxy string) error {
 			if err != nil {
 				return nil, err
 			}
+			// The HTTP timeout does not bound a blocked SOCKS handshake
+			// inside a custom dialer.
+			if err := c.SetDeadline(time.Now().Add(readyTimeout)); err != nil {
+				_ = c.Close()
+				return nil, err
+			}
 			if err := connect(c, t.tcp.Addr().(*net.TCPAddr)); err != nil {
+				_ = c.Close()
+				return nil, err
+			}
+			if err := c.SetDeadline(time.Time{}); err != nil {
 				_ = c.Close()
 				return nil, err
 			}
@@ -487,7 +503,7 @@ func (t *target) exchange(ctx context.Context, proxy string) error {
 		},
 	}
 	defer tr.CloseIdleConnections()
-	hc := http.Client{Transport: tr, Timeout: 30 * time.Second}
+	hc := http.Client{Transport: tr, Timeout: 30 * time.Second, CheckRedirect: noRedirect}
 
 	get, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/download", nil)
 	if err != nil {
@@ -496,6 +512,10 @@ func (t *target) exchange(ctx context.Context, proxy string) error {
 	resp, err := hc.Do(get)
 	if err != nil {
 		return err
+	}
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		return fmt.Errorf("download: %s", resp.Status)
 	}
 	h := sha256.New()
 	n, err := io.Copy(h, resp.Body)
@@ -520,8 +540,15 @@ func (t *target) exchange(ctx context.Context, proxy string) error {
 	if err != nil {
 		return fmt.Errorf("upload: %w", err)
 	}
-	reply, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		return fmt.Errorf("upload: %s", resp.Status)
+	}
+	reply, err := io.ReadAll(io.LimitReader(resp.Body, 128))
 	_ = resp.Body.Close()
+	if err != nil {
+		return fmt.Errorf("upload acknowledgement: %w", err)
+	}
 	want := fmt.Sprintf("%d %x", uploadSize, sha256.Sum256(up))
 	if string(reply) != want {
 		return fmt.Errorf("upload: server saw %q, want %q", reply, want)
@@ -556,7 +583,7 @@ func request(c net.Conn, cmd byte, to *net.UDPAddr) (*net.UDPAddr, error) {
 	if _, err := io.ReadFull(c, r[:]); err != nil {
 		return nil, err
 	}
-	if r[0] != 5 || r[1] != 0 || r[3] != 1 {
+	if r[0] != 5 || r[1] != 0 || r[2] != 0 || r[3] != 1 {
 		return nil, fmt.Errorf("request %#x answered %v", cmd, r)
 	}
 	return &net.UDPAddr{IP: net.IP(r[4:8]), Port: int(binary.BigEndian.Uint16(r[8:10]))}, nil
@@ -580,7 +607,9 @@ func udpThroughTunnel(ctx context.Context, proxy string, echo *net.UDPConn, metr
 		return err
 	}
 	defer func() { _ = ctl.Close() }()
-	_ = ctl.SetDeadline(time.Now().Add(readyTimeout + nativeWait + 15*time.Second))
+	if err := ctl.SetDeadline(time.Now().Add(readyTimeout + nativeWait + 15*time.Second)); err != nil {
+		return err
+	}
 	if err := greet(ctl); err != nil {
 		return err
 	}
@@ -590,6 +619,9 @@ func udpThroughTunnel(ctx context.Context, proxy string, echo *net.UDPConn, metr
 	}
 	if relay.IP.IsUnspecified() {
 		relay.IP = net.IPv4(127, 0, 0, 1)
+	}
+	if !relay.IP.IsLoopback() || relay.Port == 0 {
+		return errors.New("invalid loopback UDP relay address")
 	}
 	app, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -607,16 +639,19 @@ func udpThroughTunnel(ctx context.Context, proxy string, echo *net.UDPConn, metr
 		payload := make([]byte, size)
 		binary.BigEndian.PutUint32(payload, seq)
 		seq++
-		if _, err := app.WriteToUDP(append(append([]byte(nil), header...), payload...), relay); err != nil {
+		packet := append(append([]byte(nil), header...), payload...)
+		if _, err := app.WriteToUDP(packet, relay); err != nil {
 			return err
 		}
 		buf := make([]byte, 2048)
-		_ = app.SetReadDeadline(time.Now().Add(2 * time.Second))
-		n, _, err := app.ReadFromUDP(buf)
+		if err := app.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			return err
+		}
+		n, from, err := app.ReadFromUDP(buf)
 		if err != nil {
 			return fmt.Errorf("datagram %d of %d bytes got no echo: %w", seq-1, size, err)
 		}
-		if n < len(header) || !bytes.Equal(buf[len(header):n], payload) {
+		if !from.IP.Equal(relay.IP) || from.Port != relay.Port || !bytes.Equal(buf[:n], packet) {
 			return fmt.Errorf("datagram %d came back changed", seq-1)
 		}
 		return nil

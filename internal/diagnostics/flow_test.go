@@ -20,6 +20,20 @@ func everyEvent(f Flow, addr net.Addr) {
 	f.NativeMoved(86*time.Millisecond, 57*time.Millisecond, 2)
 }
 
+func TestQualityClaimUsesSelectedFlowAndCooldown(t *testing.T) {
+	r := testRecorder(t)
+	f := FlowOf(ObserveConn(&fakeConn{}, "outer", "obfs"))
+	now := time.Now()
+	f.QualitySpike()
+	if first, more := r.tick(now); first.reason != spikeQuality || first.flow != f.s.flow || more != 0 {
+		t.Fatalf("claim %+v", first)
+	}
+	f.QualitySpike()
+	if first, _ := r.tick(now.Add(time.Second)); first.reason != 0 {
+		t.Fatal("cooldown ignored")
+	}
+}
+
 // With diagnostics off FlowOf walks nothing, and the zero Flow it returns
 // records nothing; with them on, so does the Flow of a socket the recorder
 // never took. Neither allocates.

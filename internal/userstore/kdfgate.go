@@ -110,14 +110,7 @@ func (g *kdfGate) runWithMemory(cost int64, f func() bool) (ok, ran bool) {
 		if cost <= g.budget-g.used {
 			g.used += cost
 			g.mu.Unlock()
-			defer func() {
-				g.mu.Lock()
-				g.used -= cost
-				close(g.changed)
-				g.changed = make(chan struct{})
-				g.mu.Unlock()
-			}()
-			return f(), true
+			break
 		}
 		changed := g.changed
 		g.mu.Unlock()
@@ -127,4 +120,12 @@ func (g *kdfGate) runWithMemory(cost int64, f func() bool) (ok, ran bool) {
 			return false, false
 		}
 	}
+	defer func() {
+		g.mu.Lock()
+		g.used -= cost
+		close(g.changed)
+		g.changed = make(chan struct{})
+		g.mu.Unlock()
+	}()
+	return f(), true
 }

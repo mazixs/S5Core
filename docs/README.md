@@ -35,7 +35,8 @@ Use the [agent index](../llms.txt) for the shortest path from a setup task to th
 
 | Topic | Reference |
 | --- | --- |
-| Open work | [Known defects](fix-plan.md), [backlog](backlog.md), [MIPS client](plan/mips.md), [game sessions](plan/gaming.md) |
+| Open work | [Development backlog](backlog.md) |
+| Background | [Defect history](fix-plan.md), [plans and evidence](plan/README.md) |
 | Historical investigations | [Reports](reports/), [plans](plan/README.md), [archive](archive/) |
 
 Reports, plans and archives describe the state at their recorded date. They are

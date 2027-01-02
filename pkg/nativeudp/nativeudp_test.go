@@ -20,7 +20,7 @@ func pair(t *testing.T) (*Session, *Session) {
 
 // pairOf is a pair of its own: sessions of pairs with another seed share no
 // tags.
-func pairOf(t *testing.T, seed byte) (*Session, *Session) {
+func pairOf(t testing.TB, seed byte) (*Session, *Session) {
 	t.Helper()
 	psk := bytes.Repeat([]byte{7}, 32)
 	secret := bytes.Repeat([]byte{seed}, 40)

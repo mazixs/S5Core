@@ -37,6 +37,13 @@ type burstAsk struct {
 
 func (a burstAsk) total() int { return a.wave + a.tail }
 
+func (a burstAsk) valid() bool {
+	const maxDelay = (1<<32 - 1) * time.Microsecond
+	return a.size >= 8 && a.size <= 65000 &&
+		a.wave >= 0 && a.wave <= 100000 && a.tail >= 0 && a.tail <= 100000-a.wave && a.total() > 0 &&
+		a.waveFor >= 0 && a.waveFor <= maxDelay && a.tailEvery >= 0 && a.tailEvery <= maxDelay
+}
+
 func (a burstAsk) marshal() []byte {
 	b := append([]byte{}, burstMagic[:]...)
 	for _, v := range []uint32{a.id, uint32(a.size), uint32(a.wave), uint32(a.waveFor.Microseconds()),
@@ -55,7 +62,7 @@ func parseBurstAsk(b []byte) (burstAsk, bool) {
 		id: u(0), size: int(u(1)), wave: int(u(2)), waveFor: time.Duration(u(3)) * time.Microsecond,
 		tail: int(u(4)), tailEvery: time.Duration(u(5)) * time.Microsecond,
 	}
-	if a.size < 8 || a.size > 65000 || a.total() > 100000 {
+	if !a.valid() {
 		return burstAsk{}, false
 	}
 	return a, true
@@ -104,6 +111,7 @@ type burstResult struct {
 	Received int     `json:"received"`
 	Lost     int     `json:"lost"`
 	WaveLost int     `json:"wave_lost"`
+	FirstMs  float64 `json:"first_ms"`
 	LastMs   float64 `json:"last_ms"`
 }
 
@@ -148,6 +156,9 @@ type burstReport struct {
 // runBursts asks for one burst at a time and waits gap between them, so that
 // every burst meets empty buffers, as the ones of a match did.
 func runBursts(s burstSettings, label string) (burstReport, error) {
+	if !s.ask.valid() || s.bursts <= 0 || s.gap < 0 || s.timeout <= 0 {
+		return burstReport{}, errors.New("invalid burst shape, count, gap or timeout")
+	}
 	dst, err := net.ResolveUDPAddr("udp", s.target)
 	if err != nil {
 		return burstReport{}, fmt.Errorf("resolve %s: %w", s.target, err)
@@ -168,6 +179,8 @@ func runBursts(s burstSettings, label string) (burstReport, error) {
 	// The reader only reads: a probe that counted on the reading goroutine
 	// would be the socket that overflows.
 	arrivals := make(chan arrival, 1<<16)
+	done := make(chan struct{})
+	defer close(done)
 	go func() {
 		buf := make([]byte, 65535)
 		for {
@@ -176,8 +189,12 @@ func runBursts(s burstSettings, label string) (burstReport, error) {
 				close(arrivals)
 				return
 			}
-			if n >= 8 {
-				arrivals <- arrival{binary.BigEndian.Uint32(buf[4:8]), binary.BigEndian.Uint32(buf[0:4]), time.Now()}
+			if n == s.ask.size {
+				select {
+				case arrivals <- arrival{binary.BigEndian.Uint32(buf[4:8]), binary.BigEndian.Uint32(buf[0:4]), time.Now()}:
+				case <-done:
+					return
+				}
 			}
 		}
 	}()
@@ -194,7 +211,7 @@ func runBursts(s burstSettings, label string) (burstReport, error) {
 			return rep, fmt.Errorf("ask %d: %w", b, err)
 		}
 		seen := make([]bool, want)
-		got, last := 0, time.Duration(0)
+		got, first, last := 0, time.Duration(0), time.Duration(0)
 		until := time.NewTimer(ask.due(want-1) + s.timeout)
 	collect:
 		for got < want {
@@ -204,18 +221,22 @@ func runBursts(s burstSettings, label string) (burstReport, error) {
 					until.Stop()
 					return rep, errors.New("the path closed")
 				}
-				if a.id != ask.id || int(a.index) >= want || seen[a.index] {
+				if a.id != ask.id || a.index >= uint32(want) || seen[a.index] {
 					continue
 				}
 				seen[a.index] = true
 				got++
 				last = a.at.Sub(asked)
+				if got == 1 {
+					first = last
+				}
 			case <-until.C:
 				break collect
 			}
 		}
 		until.Stop()
-		r := burstResult{ID: ask.id, Received: got, Lost: want - got, LastMs: float64(last.Microseconds()) / 1000}
+		r := burstResult{ID: ask.id, Received: got, Lost: want - got,
+			FirstMs: float64(first.Microseconds()) / 1000, LastMs: float64(last.Microseconds()) / 1000}
 		for i := range ask.wave {
 			if !seen[i] {
 				r.WaveLost++

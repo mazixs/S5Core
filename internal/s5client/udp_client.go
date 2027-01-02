@@ -116,6 +116,18 @@ func addrOf(a net.Addr) netip.Addr {
 	return ip.Unmap()
 }
 
+// The authenticated TCP client reserves its local UDP source port before
+// requesting a relay. Learning the port from a first datagram lets another
+// process on the same host claim the association.
+func localAssociationPort(req []byte, peer netip.Addr) (uint16, bool) {
+	if (len(req) != 10 || req[3] != addrIPv4) && (len(req) != 22 || req[3] != addrIPv6) {
+		return 0, false
+	}
+	ip, ok := netip.AddrFromSlice(req[4 : len(req)-2])
+	port := binary.BigEndian.Uint16(req[len(req)-2:])
+	return port, ok && port != 0 && (ip.IsUnspecified() || ip.Unmap() == peer)
+}
+
 // socksUDPHeader reports whether d starts with a header the server's
 // socks5.ParseUDPHeader accepts. It checks the same things without building
 // the address, because it runs on every datagram.
@@ -152,6 +164,8 @@ const (
 // attempt, which an application that leaves closes. Its lock is taken per
 // datagram during setup only.
 type udpSetup struct {
+	handoffReply []byte // successful 0x84 reply, owned by the setup goroutine
+
 	mu         sync.Mutex
 	closed     bool
 	retry      bool // the request may be refused and asked again by 0x83
@@ -368,11 +382,13 @@ func handleUDPAssociate(clientConn net.Conn, dest string, attempt clientParams, 
 }
 
 func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []byte, dial tunnelDial) {
+	setupStart := time.Now()
 	defer func() { _ = clientConn.Close() }()
 	requestedNative := len(wireReq) > 1 && wireReq[1] == socks5.UDPNativeCommand
 	command := socks5.UDPTunnelCommand
 	if requestedNative {
 		command = socks5.UDPNativeCommand
+		cfg.requestNativeExtensions = true
 	}
 	optimistic := cfg.OptimisticConnect
 
@@ -387,7 +403,7 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 	udpConn, err := udpbuf.ListenUDP("udp", udpAddr)
 	if err != nil {
 		slog.Error("Failed to bind local UDP socket", "error", err)
-		_, _ = clientConn.Write([]byte{socks5Ver, socks5GenFailure, 0x00, 0x01, 0, 0, 0, 0, 0, 0}) // General failure
+		refuseLocalRequest(clientConn, socks5GenFailure)
 		return
 	}
 	defer func() { _ = udpConn.Close() }()
@@ -395,18 +411,12 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 	boundAddr := udpConn.LocalAddr().(*net.UDPAddr)
 	// VER, REP=success, RSV, then BND.ADDR and BND.PORT.
 	tcpReply := socks5.AppendAddr([]byte{socks5Ver, 0x00, 0x00}, &socks5.AddrSpec{IP: boundAddr.IP, Port: boundAddr.Port})
-	answer := func() bool {
-		if _, err := clientConn.Write(tcpReply); err != nil {
-			slog.Error("Failed to send UDP Associate reply", "error", err)
-			return false
-		}
-		return true
-	}
+	answer := func() bool { return writeLocalReply(clientConn, tcpReply) }
 	// An application told success already learns of a failure by the end of
 	// its connection, as RFC 1928 has it; one still waiting gets the code.
 	refuse := func(reply []byte) {
 		if !optimistic {
-			_, _ = clientConn.Write(reply)
+			writeLocalReply(clientConn, reply)
 		}
 	}
 
@@ -436,6 +446,7 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 	// state of the loop allocates nothing at all
 	// (docs/benchmarks/udp-over-tcp.md).
 	appIP := addrOf(clientConn.RemoteAddr())
+	appPort := cfg.localUDPPort
 	if !appIP.IsValid() {
 		slog.Warn("UDP Associate: the application's address is not an IP, so no datagram can match it",
 			"addr", clientConn.RemoteAddr())
@@ -453,9 +464,9 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 				return
 			}
 
-			// Validate it's from the same IP as the TCP connection
+			// Authenticated local clients also bind their UDP source port.
 			stats.localIn.Add(1)
-			if src.Addr().Unmap() != appIP {
+			if src.Addr().Unmap() != appIP || appPort != 0 && src.Port() != appPort {
 				stats.sourceDrops.Add(1)
 				continue // Drop packets from strangers
 			}
@@ -558,10 +569,12 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 	}
 	obfsConn = conn
 	defer func() { _ = obfsConn.Close() }()
-	serverReply, err := readSOCKSReply(obfsConn)
-	if err != nil {
-		failed(&tunnelError{phase: phaseConnectReply, err: err})
-		return
+	serverReply := setup.handoffReply
+	if serverReply == nil {
+		if serverReply, err = readSOCKSReply(obfsConn); err != nil {
+			failed(&tunnelError{phase: phaseConnectReply, err: err})
+			return
+		}
 	}
 	if requestedNative && mayPredateNative(serverReply[1]) {
 		// A server that predates 0x84 refuses it: S5Core 2.2 by its command
@@ -580,6 +593,7 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 		fallback := append([]byte(nil), wireReq...)
 		fallback[1] = socks5.UDPTunnelCommand
 		requestedNative, command = false, socks5.UDPTunnelCommand
+		cfg.requestNativeExtensions = false
 		conn, used, err := dial(cfg, fallback)
 		cfg = used
 		if err != nil {
@@ -613,7 +627,7 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 		if port := binary.BigEndian.Uint16(serverReply[len(serverReply)-2:]); port == 0 {
 			// The server knows 0x84 and has no native path to offer.
 			rememberNoNative(cfg, "no native port")
-		} else if n, err := dialNative(obfsConn, port, cfg.UDPRouteCandidates); err != nil {
+		} else if n, err := cfg.dialNative(obfsConn, port); err != nil {
 			slog.Warn("Native UDP unavailable; association using 0x83", "error", err)
 		} else {
 			native = n
@@ -641,12 +655,18 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 	}
 
 	id := obfs.LogIDOf(obfsConn)
-	established := []any{"conn", id, "local_udp", boundAddr.String()}
+	setupMS := time.Since(setupStart).Milliseconds()
+	transportSpare, handoff := takenFromSpare(obfsConn), setup.handoffReply != nil
+	established := []any{"conn", id, "local_udp", boundAddr.String(), "setup_ms", setupMS,
+		"transport_spare", transportSpare, "udp_handoff", handoff}
 	if early.taken > 0 {
 		established = append(established, "early_datagrams", early.taken, "early_dropped", early.lost)
 	}
 	slog.Info("UDP Tunnel established", established...)
+	defer cfg.state().spares.observeUDP(cfg, &stats, native != nil && canHandoff(cfg, wireReq))()
 	opened := time.Now()
+	defer cfg.watchTCP(obfsConn, "stream_tcp")()
+	defer cfg.watchUDP(obfsConn, &stats, native)()
 
 	if native != nil {
 		// The datagrams native does not carry wait for the stream on the
@@ -707,9 +727,8 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 				return
 			}
 
-			if native != nil && !native.tcpAnswer(int(packetLen)) {
-				udpFramePool.Put(framePtr)
-				continue
+			if native != nil {
+				native.tcpAnswer()
 			}
 			// Must know where the client is to send UDP back
 			addr := clientUDPAddr.Load()
@@ -741,13 +760,16 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 
 	extra := func(final bool) []any {
 		attrs := []any{"conn", id}
+		if final {
+			attrs = append(attrs, "setup_ms", setupMS, "transport_spare", transportSpare, "udp_handoff", handoff)
+		}
 		attrs = append(attrs, stats.diagnostics().attrs()...)
 		if native != nil {
 			attrs = append(attrs, native.logStats(final)...)
 		}
 		return attrs
 	}
-	report := startAssocReport(&stats, opened, func() []any { return extra(false) }, cfg.UDPDiagnosticsInterval)
+	report := startAssocReport(&stats, opened, extra, cfg.UDPDiagnosticsInterval)
 	end := <-errCh
 	report.stop()
 	// The relays count a datagram after writing it, so the closing line waits
@@ -757,15 +779,20 @@ func associateUDP(clientConn net.Conn, dest string, cfg clientParams, wireReq []
 	// being written to it would fail on a closed one and count as an error.
 	_ = udpConn.SetReadDeadline(time.Now())
 	if end.by == endApplication && errors.Is(end.err, io.EOF) {
-		// Tell the server the application left using Veil's authenticated FIN.
-		// Bound the write even if a pending datagram already holds the writer.
-		const finBudget = 150 * time.Millisecond
-		if err := obfsConn.SetWriteDeadline(time.Now().Add(finBudget)); err == nil {
-			endWrite(obfsConn)
-		}
+		finishControl(obfsConn)
 	}
 	_ = obfsConn.Close()
 	relays.Wait()
 	cfg.state().minutes.udp.Add(1)
-	logAssocClosed(end, opened, stats.totals(), extra(true))
+	logAssocClosed(end, opened, stats.totals(), extra)
+}
+
+const controlFINBudget = 150 * time.Millisecond
+
+// End an accepted association or an unused ingress probe with Veil's
+// authenticated FIN. Bound even a blocked writer.
+func finishControl(c net.Conn) {
+	if err := c.SetWriteDeadline(time.Now().Add(controlFINBudget)); err == nil {
+		endWrite(c)
+	}
 }

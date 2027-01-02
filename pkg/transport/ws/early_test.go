@@ -210,6 +210,38 @@ func TestAnEarlyDialWritesBeforeTheAnswer(t *testing.T) {
 	if _, ok := socketUnder(c).(*net.TCPConn); !ok {
 		t.Errorf("the client's socket is not reachable through NetConn: %T", socketUnder(c))
 	}
+	first := c.EarlyStats()
+	if first.Frames < 3 || first.PayloadBytes != uint64(len(msg)) ||
+		first.FrameBytes < first.PayloadBytes+6*first.Frames || first.FrameBytes > first.PayloadBytes+8*first.Frames {
+		t.Fatalf("early frames: %+v", first)
+	}
+	if _, err := c.Write([]byte("after")); err != nil {
+		t.Fatal(err)
+	}
+	if after := c.EarlyStats(); after != first {
+		t.Fatalf("upgraded write changed early totals: %+v", after)
+	}
+}
+
+type shortEarlyWriter struct{ net.Conn }
+
+func (shortEarlyWriter) Write(b []byte) (int, error) { return len(b) - 1, nil }
+
+func TestEarlyShortWriteDoesNotCountOrFinishUpgrade(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	raw := &upgradeConn{Conn: shortEarlyWriter{a}, sent: make(chan struct{})}
+	if _, err := raw.Write([]byte("GET / HTTP/1.1\r\n\r\n")); !errors.Is(err, io.ErrShortWrite) || raw.done {
+		t.Fatalf("short upgrade: %v, sent=%t", err, raw.done)
+	}
+	c := &EarlyConn{raw: raw, ready: make(chan struct{}), closed: make(chan struct{})}
+	if n, err := c.Write([]byte("data")); n != 0 || !errors.Is(err, io.ErrShortWrite) || c.EarlyStats() != (EarlyStats{}) {
+		t.Fatalf("partial frame: %d bytes, %v, %+v", n, err, c.EarlyStats())
+	}
+	if _, err := c.Write([]byte("retry")); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("partial frame left connection writable: %v", err)
+	}
 }
 
 func socketUnder(c net.Conn) net.Conn {

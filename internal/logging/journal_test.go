@@ -250,6 +250,19 @@ func TestLastEventReadsTheTail(t *testing.T) {
 	if got := LastEvent(path); got != "process_stop" {
 		t.Errorf("got %q", got)
 	}
+	for _, tail := range []string{
+		`{"event":"process_stop","seq":`,
+		`{"event":"process_stop"}`,
+		`{"event":"process_stop","seq":` + "\n",
+		`{"details":{"event":"process_stop"}}` + "\n",
+	} {
+		if err := os.WriteFile(path, []byte(body+tail), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := LastEvent(path); got != IncompleteEvent {
+			t.Errorf("tail %q read as %q", tail, got)
+		}
+	}
 }
 
 func TestTheServiceLogCountsItsLines(t *testing.T) {

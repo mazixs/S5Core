@@ -339,7 +339,7 @@ func (rt *routed) input() {
 				rt.tunnel = append(rt.tunnel, routeDatum{at: time.Since(rt.start), d: d})
 			}
 			rt.mu.Unlock()
-			if how == dropped {
+			if how != byNative && how != byTunnel {
 				rt.t.Errorf("%s was dropped", d)
 			}
 		}
@@ -559,8 +559,8 @@ func TestTheReplacedSocketDoesNotAnswerAChallenge(t *testing.T) {
 
 // A candidate wins only if it is faster by 10 ms, or by 15% of the round
 // trip if that is more: one measurement is enough, since noise only adds to
-// a round trip. A candidate that does not win is closed before its challenge
-// comes, its token never returns, and the association goes on as it was:
+// a round trip. A losing candidate still receives its challenge but never
+// returns its token, and the association goes on as it was:
 // three candidates 1.2 s apart, and not a datagram by 0x83.
 func TestACandidateMustBeFasterByAMargin(t *testing.T) {
 	for _, c := range []struct {
@@ -569,6 +569,7 @@ func TestACandidateMustBeFasterByAMargin(t *testing.T) {
 	}{
 		// 15% of 40 ms is 6 ms, less than 10.
 		{40 * ms, 33 * ms, false},
+		{50 * ms, 50 * ms, false},
 		{40 * ms, 29 * ms, true},
 		// 15% of 100 ms is 15 ms, more than 10.
 		{100 * ms, 86 * ms, false},
@@ -584,6 +585,9 @@ func TestACandidateMustBeFasterByAMargin(t *testing.T) {
 				}
 				if c.moves {
 					return
+				}
+				if got := rt.stat("native_lost"); got != uint64(0) {
+					t.Fatalf("losing route probes left %v datagrams missing on a lossless path", got)
 				}
 				for i := 1; i <= 3; i++ {
 					if !rt.socket(i).isClosed() || len(rt.echoesFrom(i)) != 0 {
@@ -605,8 +609,8 @@ func TestACandidateMustBeFasterByAMargin(t *testing.T) {
 	}
 }
 
-// The challenge of the first candidate is lost: it is closed when a winner's
-// would have come, and nothing changes. The second, 1.2 s later, wins.
+// The first candidate closes after waiting for a lost challenge. The second,
+// 1.2 s after the first, wins.
 func TestALostChallengeCostsTheCandidateOnly(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		logs := captureLogs(t)

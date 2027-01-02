@@ -90,7 +90,7 @@ independent tunnel key with `openssl rand -base64 32`; never reuse an example ke
 > the allocator for terabytes, so a hash S5Core could not check would have
 > taken the process down on whichever connection first tried to use it. Such a
 > file is refused whole, at startup or at the `SIGHUP` that introduced it, with
-> the account named in the error; a reload that fails leaves the accounts
+> a zero-based record index in the error. A failed reload leaves the accounts
 > already serving traffic exactly as they were.
 
 > **A migration can be dropped, and that is the point.** Hashing a legacy
@@ -140,10 +140,11 @@ so the keys survive a restart. Nothing else about the accounts changes, and no
 client is affected until you hand it a key: an account whose client does not
 have one keeps authenticating with its password over the shared account.
 
-The server logs a warning naming the accounts it changed and where to read
-their keys. It does not log the keys themselves - a log line is shipped,
-rotated and read by people who are not the account's owner. Read them from
-`users.json` and give each one to its client as `OBFS_MEMBER_KEY`.
+The server reports the count of changed accounts and whether the migration
+was saved. Account names, hashes and keys stay out of this warning. When
+`saved=true`, read the keys from the protected `users.json` and give each
+one to its client as `OBFS_MEMBER_KEY`. With `saved=false`, confirm that
+the current keys have been persisted before distributing them.
 
 A `SIGHUP` reload migrates in memory only and does not rewrite the file: you
 have just edited it, and a signal handler does not get to write over that.

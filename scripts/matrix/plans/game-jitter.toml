@@ -1,0 +1,55 @@
+# One minute per path. Compare the same 64 Hz stream with no injected loss.
+name = "game-jitter"
+description = "Tick delivery under variable delay without injected packet loss"
+base = "tcp"
+candidate = "native"
+
+[defaults]
+auth = "none"
+scale = 0.01666667
+scenario_timeout = "90s"
+hang_grace = "15s"
+settle = "2s"
+retries = 1
+
+[variants.raw]
+direct = true
+title = "Direct"
+
+[variants.tcp]
+ref = "worktree"
+title = "UDP over TCP"
+[variants.tcp.env.client]
+UDP_NATIVE = "false"
+
+[variants.native]
+ref = "worktree"
+title = "Native UDP"
+[variants.native.env.server]
+UDP_PORT = "41443"
+[variants.native.env.client]
+UDP_NATIVE = "true"
+
+[[series]]
+name = "steady"
+network = { rtt_ms = 50, loss_pct = 0 }
+transports = ["obfs"]
+compare = []
+group = "ticks"
+only = ["=game/64hz-200b"]
+
+[[series]]
+name = "jitter"
+network = { rtt_ms = 50, loss_pct = 0, delay_jitter_ms = 8 }
+transports = ["obfs"]
+compare = []
+group = "ticks"
+only = ["=game/64hz-200b"]
+
+[[series]]
+name = "spikes"
+network = { rtt_ms = 50, loss_pct = 0, delay_spike_ms = 100, delay_spike_len_ms = 500, delay_spike_pct = 3 }
+transports = ["obfs"]
+compare = []
+group = "ticks"
+only = ["=game/64hz-200b"]

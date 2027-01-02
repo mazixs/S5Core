@@ -3,4 +3,4 @@
 package logging
 
 // No O_NOFOLLOW here; the Lstat check in OpenRotating refuses a link.
-const noFollow = 0
+const logOpenFlags = 0

@@ -604,6 +604,7 @@ Payload - последовательность TLV: `[Type 1B][Len 1B][Value Len
 |---|---|---|
 | `0x01` | строка до 32 байт | версия сборки клиента (`internal/buildinfo`) |
 | `0x02` | строка до 32 байт | транспорт, на котором клиент считает себя: `obfs` или `ws` |
+| `0x03` | uint16 BE, uint16 BE | [Requested and required capability masks](design/capability-negotiation.md) |
 
 Пустое поле не передается. Строка длиннее 32 байт обрезается отправителем.
 Весь payload не длиннее 255 байт и ДОЛЖЕН помещаться в один кадр при MTU
@@ -639,7 +640,7 @@ Payload - TLV того же вида. Типы пространства `advice`
 | `0x05` | uint16 BE | `OBFS_MAX_PADDING` для клиента |
 | `0x06` | uint16 BE, секунды | `KEEPALIVE_MIN` для клиента |
 | `0x07` | uint16 BE, секунды | `KEEPALIVE_MAX` для клиента |
-| `0x08` | uint16 BE, битовое поле | возможности слушателя, принявшего туннель; бит 0 - ранние кадры WSS (8.5) |
+| `0x08` | uint16 BE, битовое поле | возможности слушателя, принявшего туннель; бит 0 - ранние кадры WSS (8.5) / [bit 1 selects a short UDP fallback queue](design/capability-negotiation.md) |
 
 Нулевое поле не передается и при разборе остается нулем - "мнения нет".
 Числовое поле не той ширины - ошибка `bad_control_frame`: пир, согласный в
@@ -1028,16 +1029,36 @@ uint16_BE(0) || uint64_BE(next)
 слышать сервер. Пока путь не подтвержден, данные идут по `0x83`, а интервал
 повторов растет от 1 до 10 секунд.
 
+На измеренном пути со сглаженным RTT до 125 мс клиент может повторить
+первую неотвеченную пробу через 325–375 мс. При неподтверждённой смене
+маршрута и неоднозначных замерах RTT ускорение отключается.
+
 На подтвержденном пути частота проб зависит от трафика. Пока ассоциация
 активна (датаграмма в любую сторону за последние 2 секунды) или последняя
 проба осталась без ответа, проба идет со случайным интервалом 400-600 мс, а
 первая датаграмма после паузы вызывает пробу сразу. Без трафика проба
-удержания NAT идет раз в 10-20 секунд. Путь потерян, когда без ответа
-остались три пробы подряд и от первой из них прошла хотя бы секунда: одна
-потерянная проба на пути с процентом потерь - обычное дело, и переход по ней
-уводил бы игру на TCP там, где native нужнее всего. После потери повторы
-снова растут от 1 до 10 секунд, и ответ на любой из них восстанавливает путь
-без нового SOCKS5-запроса.
+удержания NAT идет раз в 10-20 секунд.
+
+Если прерывается частый входящий поток, клиент может отправить первые две
+пробы раньше. Для этого нужны минимум три замера RTT на текущем маршруте,
+сглаженный RTT до 62,5 мс и максимум по последним восьми замерам до 80 мс.
+Между двумя ответами на пробы должно пройти не более секунды и прийти
+не менее восьми датаграмм приложения по native. Ответ на одиночную обычную
+пробу разрешает ускорение после окончания смены маршрута и периода
+неоднозначных замеров. Ответ на ускоренную пробу сам по себе повторно
+его не включает.
+
+Клиент проверяет, прошли ли 125 мс и с последнего проверенного пакета
+сервера, и с последней пробы. Если да, он высылает пробу и при сохраняющейся
+тишине повторяет её ещё через 125 мс. Для перехода на поток по-прежнему
+нужны две просроченные пробы и 400 мс тишины. Пока поток активен и уже
+запрошены ответы по TCP, клиент проверяет доступность native UDP каждые 250 мс.
+
+Путь потерян, когда без ответа остались хотя бы три пробы подряд и от первой
+из них прошла хотя бы секунда. Повторы начинаются с 1 с, при ускоренной
+проверке активного потока после перехода на TCP с 250 мс. Интервал
+удваивается до 2 с при активном трафике или до 10 с при простое. Ответ
+на пробу восстанавливает путь без нового SOCKS5-запроса.
 
 Путь, который ни разу не подтвердился, проверяется тем же правилом: если три
 пробы подряд остались без ответа и от первой прошла хотя бы секунда, клиент
@@ -1048,7 +1069,7 @@ uint16_BE(0) || uint64_BE(next)
 `0x83`. Отдельной настройки адреса native-точки нет, пока нет Б-2.
 
 Клиент слышит сервер, пока путь подтвержден и верно одно из двух:
-проверенный пакет сервера пришел меньше секунды назад или без ответа не
+проверенный пакет сервера пришел меньше 400 мс назад или без ответа не
 остались две пробы подряд. Проба остается без ответа, когда с ее отправки
 прошло время ответа: удвоенный сглаженный RTT проб (вес нового замера 1/8),
 но не меньше 250 мс. RTT замеряется там, где известно, чей это ответ: у echo
@@ -1134,7 +1155,7 @@ UDP-сокета (ICMP port unreachable и подобные) - ответ про
 пришедший, пока путь подтвержден и клиент не просил ответов по TCP, значит,
 что сервер отвечает по TCP, не зная, что клиент его слышит. Клиент считает
 такой кадр трафиком ассоциации, как датаграмму по native: ассоциация
-становится активной, и ее ближайшая проба (400-600 мс) несет `ProbeHeard`.
+становится активной, и ее ближайшая проба (обычно через 400–600 мс) несет `ProbeHeard`.
 Без этого приложение, которое только принимает, после двух потерянных проб с
 `ProbeHeard` подряд оставалось на TCP до ближайшей пробы простоя через
 10-20 с, а если и она уходила без признака, то до конца ассоциации (F2
@@ -1217,11 +1238,12 @@ native-ассоциации больше нет: сессия закрыта и�
 маршрута кандидата. Хватает одного замера: шум только удлиняет RTT, поэтому
 быстрым маршрут кандидата из-за шума не окажется.
 
-**Критерий.** Кандидат выигрывает, если его RTT короче наименьшего из
-последних 8 замеров RTT текущего маршрута хотя бы на 10 мс и хотя бы на 15 %
-этого замера. Замеры кандидата в RTT текущего маршрута не входят. Кандидат, чей
-challenge не пришел к сроку выигрыша, закрывается: echo он не шлет, и
-маршрут ответов не меняется.
+**Selection.** A candidate must beat the best of the last eight RTT samples
+on the active route by both 10 ms and 15%. Candidate RTTs do not enter that
+history. After the winning deadline a challenge can only complete receive
+accounting. The client closes the losing socket on that reply or after the
+longer of one second and the winning deadline, measured from the probe.
+It sends no echo and the server keeps the current reply address.
 
 **Переход.** С выигрыша датаграммы приложения идут по `0x83`, а старый сокет
 больше ничего не шлет, ни данных, ни проб, и только читается. Сервер
@@ -1391,28 +1413,22 @@ PTB, который дошел, подключенный сокет клиент
 предел. Потеря всех ответов также переводит данные в TCP fallback по обычным
 правилам живости.
 
-Датаграмму длиннее `L - 26` (до поиска `1400 - 26 = 1374`) сервер отправляет
-по `0x83`, как прежде, а решает ее судьбу клиент:
+### 10.7.2 Oversized datagrams
 
-- на подтвержденном пути, пока клиент слышит сервер, он отбрасывает ее
-  в обе стороны: исходящую, входящую по native и кадр по `0x83`.
-  Неподтвержденный или переставший отвечать native не ограничивает рабочий
-  TCP fallback: крупные пакеты доставляются сразу и не расходуют счетчик
-  восьми потерь. После восстановления native правило размера возвращается.
-  Поиск размера у приложения на рабочем native видит ступеньку и
-  садится ниже, а крупное не уезжает в надежный поток;
-- восьмая отброшенная датаграмма одного направления переводит ассоциацию на
-  перенос крупного по `0x83` до ее конца, с одной строкой лога уровня Info.
-  Поиск размера quic-go теряет не больше нескольких проб, а приложение,
-  которое шлет крупное постоянно (VPN поверх SOCKS5), без этого теряло бы его
-  целиком;
+For a datagram above `L - 26`, peers that negotiated bit 2 can send
+[two native packets](design/capability-negotiation.md#two-packet-native-delivery).
+The limit applies to each packet separately. The total including the
+SOCKS header must fit in 1,500 bytes. Without this extension or beyond
+that cap, the client uses the stream immediately and delivers answers
+that arrive on the stream. Older clients may still discard the first
+eight oversized packets. The path size search remains independent of
+application data.
+
 - при `L < 1248` правило то же. Минимальный пакет QUIC (1200 байт) с
   заголовком SOCKS5 для IPv6-адреса (22) и накладными native (26) в такой
   путь не влезает, `1200 + 22 + 26 = 1248`, и клиент пишет об этом строку
-  уровня Info. Отдельного правила нет: перенос крупного по `0x83` с самого
-  начала дал quic-go на стенде то же, что правило восьмой (восемь
-  отброшенных набираются на повторах его рукопожатия), а приложению,
-  которое при неудаче QUIC уходит на TCP, ранний перенос только мешает.
+  уровня Info. This limit describes a single native packet. Two smaller
+  packets can now carry this message when both ends negotiated bit 2.
 
 Ограничения:
 
@@ -1517,7 +1533,7 @@ PTB, который дошел, подключенный сокет клиент
 | 10 | `internal/socks5/udp_test.go`, `internal/socks5/deadline_test.go`, `cmd/udpprobe`, `scripts/udp_loss_matrix.sh` |
 | 10.6 | `pkg/nativeudp/nativeudp_test.go` (`TestFixedTagMatchesHMAC`, `TestLostOutOfOrderReplayAndForgery`, `TestTheWindowStaysTheSizeOfTheWindow`, `TestRecoversAfterHighRateOutage`, `TestAResyncRecoversFromMoreLostThanTheWindow`, `TestAResyncThroughTheHubKeepsItsIndexInStep`, `TestOnlyAHeardProbeReachesTheAssociation`, `TestAStalledAnswerDoesNotStopTheOtherSessions`, `TestTheAnswersFollowANewAddressOnlyWhenItLeads`, `TestGameDatagramsHaveNoFixedPrefixOrLength`), `pkg/nativeudp/source_linux_test.go` (`TestAWildcardHubAnswersFromTheAddressItWasAsked`, `TestTheSourceOfTheAnswersMovesOnlyWhenTheNewAddressLeads`), `pkg/obfs/wrappers_test.go` (`TestDatagramKeysAreFoundThroughEveryWrapper`), `internal/socks5/udp_native_reply_test.go` (`TestAConnectionWithoutANativePathIsCarriedBy0x83`, `TestAServerWithoutNativeUDPRefusesTheCommand`, `TestOneFailedNativeAnswerGoesByTCPAndTheNextGoesNative`, `TestAGoneNativePathKeepsTheAnswersOnTCP`, `TestTheEmptyFrameCarriesTheCountersBothWays`), `pkg/s5server/native_udp_test.go` (`TestNativeUDPAndTCPFallbackShareAnAssociation`, `TestAnEmptyFrameMovesTheAnswersToTCP`, `TestOnlyAProbeThatHearsTheServerBringsTheAnswersBack`, `TestTheCountersResyncAfterMoreLostThanTheWindow`, `TestANativeSendSaysWhenThePathIsGone`), `cmd/s5client/native_udp_test.go` (`TestAServerThatPredatesNativeIsAskedOnce`, `TestARefusalOfUDPIsNotTakenForAnOldServer`, `TestAnAnswerOverWebSocketIsNotTakenForTheObfsNode`), `cmd/s5client/native_liveness_synctest_test.go` (`TestThePathIsDownExactlyThreeProbesAfterItBreaks`, `TestLostProbesAreNotALostPath`, `TestAnErrorOnTheSocketIsNotTheEndOfIt`, `TestEveryRetryOfALostPathTellsTheServer`, `TestAPathThatNeverAnswersIsReportedOnce`, `TestAVerifiedPathIsNotReportedAsNeverAnswering`, `TestAProbeSaysWhenTheClientHearsTheServer`, `TestADatagramTooBigForNativeTellsTheServerNothing`, `TestAStuckSignalDoesNotStopTheProbes`), `cmd/s5client/native_timing_synctest_test.go` (`TestAnErrorOnAVerifiedPathKeepsItNative`, `TestASparseFlowKeepsTheServersAnswersNative`), `cmd/s5client/native_path_linux_test.go` (`TestAListeningApplicationGetsItsStreamBackByTCP`, `TestAListeningApplicationGetsItsStreamBackNative`, `TestAClientThatIsNotHeardMovesToTCP`, `TestTheCountersResyncWhenThePathHeals`, `TestAnICMPErrorDoesNotEndNativeUDP`), [benchmarks/data-2026-09-25/nativeudp-compat-2026-09-25.json](benchmarks/data-2026-09-25/nativeudp-compat-2026-09-25.json) (смешанные пары с настоящим 2.2.0, вне `go test`) |
 | 10.6.1 | `cmd/s5client/native_route_synctest_test.go` (`TestAFasterRouteTakesTheAssociation`, `TestTheReplacedSocketDoesNotAnswerAChallenge`, `TestACandidateMustBeFasterByAMargin`, `TestALostChallengeCostsTheCandidateOnly`, `TestALostEchoIsProvedAgainOnTheNewSocket`, `TestALostAnswerToTheEchoIsTheNextProbes`, `TestANewRouteThatGoesSilentIsLostThere`, `TestTheLimitOfTheNewRouteIsAgreed`, `TestNoCandidateGoesWhereTheSearchHasNoPlace`, `TestTheSearchWaitsForTheAssociationToLast`), `cmd/s5client/native_route_linux_test.go` (`TestTheHubFollowsTheAssociationToAFasterRoute`) |
-| 10.7 | `pkg/nativeudp/limit_test.go` (`TestTheSpecificationStatesTheLimitOfNative`, `TestPaddingNeverTakesADatagramPastTheLimit`, `TestTheLimitStaysWithinTheRangeOfTheSearch`, `TestAProbeOfASizeIsAnsweredAtItsSize`, `TestAnAnswerIsNeverLongerThanItsProbe`, `TestAProbeOfAnOlderClientGetsAnEmptyAnswer`, `TestTheLimitOfTheClientBoundsTheAnswersOfTheHub`, `TestTheSearchFindsTheLimitOfThePath`, `TestALostProbeNeverTakesTheLimitPastThePath`, `TestARoundWithoutItsControlDecidesNothing`, `TestProbesAndAnswersHaveNoConstantShape`), `pkg/nativeudp/pmtu_linux_test.go` (`TestNativeSocketsDoNotFragment`), `cmd/s5client/native_limit_synctest_test.go` (`TestTheClientFindsTheLimitOfANarrowPath`, `TestAPTBDoesNotCostTheSearchItsControl`, `TestOneRoundFindsTheLimitOfAWidePath`, `TestARoundWithoutItsControlGoesAgain`, `TestBelowTheFloorTheRuleIsTheSame`, `TestAServerWithoutTheSearchIsNotSearched`, `TestTheEighthDroppedDatagramMovesTheLongOnesTo0x83`), `cmd/s5client/native_path_linux_test.go` (`TestADatagramPastTheLimitIsDroppedUntilTheEighth`), `scripts/matrix/mtu_stand.py` и [benchmarks/mtu-native-2026-09-26.md](benchmarks/mtu-native-2026-09-26.md) (узкое звено, вне `go test`) |
+| 10.7 | `pkg/nativeudp/limit_test.go` (`TestTheSpecificationStatesTheLimitOfNative`, `TestPaddingNeverTakesADatagramPastTheLimit`, `TestTheLimitStaysWithinTheRangeOfTheSearch`, `TestAProbeOfASizeIsAnsweredAtItsSize`, `TestAnAnswerIsNeverLongerThanItsProbe`, `TestAProbeOfAnOlderClientGetsAnEmptyAnswer`, `TestTheLimitOfTheClientBoundsTheAnswersOfTheHub`, `TestTheSearchFindsTheLimitOfThePath`, `TestALostProbeNeverTakesTheLimitPastThePath`, `TestARoundWithoutItsControlDecidesNothing`, `TestProbesAndAnswersHaveNoConstantShape`), `pkg/nativeudp/pmtu_linux_test.go` (`TestNativeSocketsDoNotFragment`), `cmd/s5client/native_limit_synctest_test.go` (`TestTheClientFindsTheLimitOfANarrowPath`, `TestAPTBDoesNotCostTheSearchItsControl`, `TestOneRoundFindsTheLimitOfAWidePath`, `TestARoundWithoutItsControlGoesAgain`, `TestBelowTheFloorTheRuleIsTheSame`, `TestAServerWithoutTheSearchIsNotSearched`, `TestLargeDatagramsUseTCPWithoutMovingSmallPackets`), `cmd/s5client/native_path_linux_test.go` (`TestFirstDatagramPastTheLimitGoesByTunnel`), `scripts/matrix/mtu_stand.py` и [benchmarks/mtu-native-2026-09-26.md](benchmarks/mtu-native-2026-09-26.md) (узкое звено, вне `go test`) |
 | 11 | `pkg/obfs/failure.go` и тесты причин отказа, `pkg/s5server/replay_probe_test.go`, `pkg/s5server/decoy_probe_test.go`, [design/decoy.md](design/decoy.md) |
 
 Меняя формат, меняйте этот документ **до** кода и обновляйте записанные числа

@@ -123,8 +123,8 @@ func TestAPreF63FileMigratesOnLoad(t *testing.T) {
 	if !strings.Contains(out, "tunnel key") {
 		t.Fatalf("the migration was silent:\n%s", out)
 	}
-	if !strings.Contains(out, "alice") || !strings.Contains(out, "bob") {
-		t.Fatalf("the warning does not name the accounts it changed:\n%s", out)
+	if !strings.Contains(out, "count=2 saved=true") || strings.Contains(out, "alice") || strings.Contains(out, "bob") {
+		t.Fatalf("expected a count without account names:\n%s", out)
 	}
 	for name, key := range keys {
 		if strings.Contains(out, base64.StdEncoding.EncodeToString(key)) {
@@ -164,7 +164,8 @@ func TestMigratingTwiceKeepsTheSameKeys(t *testing.T) {
 // not write the file back underneath them.
 func TestAReloadMigratesInMemoryAndLeavesTheFileAlone(t *testing.T) {
 	path := writeRawUsers(t, preF63File)
-	store := NewStore(slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
+	var logged bytes.Buffer
+	store := NewStore(slog.New(slog.NewTextHandler(&logged, nil)))
 	if err := store.LoadFromFile(path); err != nil {
 		t.Fatalf("load: %v", err)
 	}
@@ -175,6 +176,9 @@ func TestAReloadMigratesInMemoryAndLeavesTheFileAlone(t *testing.T) {
 	}
 	if err := store.Reload(path); err != nil {
 		t.Fatalf("reload: %v", err)
+	}
+	if !strings.Contains(logged.String(), "saved=false") {
+		t.Fatal("reload did not report that its generated keys are in memory")
 	}
 
 	id, ok := store.Identity("alice")

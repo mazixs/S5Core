@@ -122,7 +122,7 @@ function Import-State {
     if (-not (Test-Path -LiteralPath $StatePath)) {
         return $null
     }
-    return Import-Clixml -Path $StatePath
+    return Import-Clixml -LiteralPath $StatePath
 }
 
 function Remove-State {
@@ -286,23 +286,27 @@ function Assert-StillRunning($Process, [string]$Name, [string[]]$Logs) {
 
 function Wait-TcpPort([string]$TargetHost, [int]$Port, [int]$TimeoutSeconds, $Process = $null, [string]$Name = "", [string[]]$Logs = @()) {
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $connected = $false
     while ((Get-Date) -lt $deadline) {
         Assert-StillRunning -Process $Process -Name $Name -Logs $Logs
+        $client = $null
         try {
             $client = New-Object Net.Sockets.TcpClient
             $iar = $client.BeginConnect($TargetHost, $Port, $null, $null)
             if ($iar.AsyncWaitHandle.WaitOne(250)) {
                 $client.EndConnect($iar)
-                $client.Dispose()
-                return
+                $connected = $true
+                break
             }
-            $client.Dispose()
         } catch {
+        } finally {
+            if ($client) { $client.Dispose() }
         }
         Start-Sleep -Milliseconds 250
     }
 
     Assert-StillRunning -Process $Process -Name $Name -Logs $Logs
+    if ($connected) { return }
     throw (Join-LogTail -Message "Timed out waiting for TCP $TargetHost`:$Port." -Logs $Logs)
 }
 
@@ -443,13 +447,13 @@ function Start-ProcessWithEnvironment {
 
         $argumentString = Join-ArgumentString $Arguments
         if ([string]::IsNullOrWhiteSpace($argumentString)) {
-            $proc = Start-Process -FilePath $FilePath `
+            $proc = Start-Process -FilePath $FilePath -WindowStyle Hidden `
                 -WorkingDirectory $WorkingDirectory `
                 -RedirectStandardOutput $StdOutPath `
                 -RedirectStandardError $StdErrPath `
                 -PassThru
         } else {
-            $proc = Start-Process -FilePath $FilePath `
+            $proc = Start-Process -FilePath $FilePath -WindowStyle Hidden `
                 -ArgumentList $argumentString `
                 -WorkingDirectory $WorkingDirectory `
                 -RedirectStandardOutput $StdOutPath `
@@ -540,6 +544,45 @@ function Get-ManagedRoute([string]$DestinationPrefix, [int]$InterfaceIndex, [str
     Get-NetRoute -AddressFamily IPv4 -PolicyStore ActiveStore -ErrorAction Stop |
         Where-Object { $_.DestinationPrefix -eq $DestinationPrefix -and
             $_.InterfaceIndex -eq $InterfaceIndex -and $_.NextHop -eq $NextHop }
+}
+
+function Show-IngressRouteStatus {
+    param([Parameter(Mandatory = $true)]$State, [switch]$Starting)
+
+    # Older journals only record routes created by this script.
+    if (-not $State.PSObject.Properties['IngressAddresses']) { return }
+    $matched = 0
+    $other = 0
+    $looped = 0
+    $unknown = 0
+    foreach ($address in $State.IngressAddresses) {
+        if ([Net.IPAddress]::IsLoopback([Net.IPAddress]::Parse($address))) { continue }
+        try {
+            # Inspect the winning route, including routes owned by other VPNs.
+            $route = Find-NetRoute -RemoteIPAddress $address -ErrorAction Stop |
+                Where-Object { $_.PSObject.Properties['DestinationPrefix'] } |
+                Select-Object -First 1
+            if (-not $route) {
+                $unknown++
+            } elseif ($route.InterfaceIndex -eq $State.TunInterfaceIndex) {
+                $looped++
+            } elseif ($route.InterfaceIndex -eq $State.PrimaryInterfaceIndex -and $route.NextHop -eq $State.PrimaryGateway) {
+                $matched++
+            } else {
+                $other++
+            }
+        } catch {
+            $unknown++
+        }
+    }
+    Write-Info "Ingress routes: uplink=$matched other=$other own-tunnel=$looped unknown=$unknown"
+    if ($looped) {
+        $message = 'An ingress routes back into this tunnel. Check overlapping VPN routes.'
+        if ($Starting) { throw $message }
+        Write-WarnMsg $message
+    }
+    if ($other) { Write-WarnMsg 'Another route wins for an ingress. Check whether nested routing is intentional.' }
+    if ($unknown) { Write-WarnMsg 'Could not verify every ingress route.' }
 }
 
 function Add-ManagedRoute {
@@ -865,6 +908,7 @@ function Start-Tunnel {
     $state = [pscustomobject]@{
         StartedAt            = Get-Date
         ServerIp             = $serverIp
+        IngressAddresses     = @($ingressAddresses)
         ServerPort           = $Config.ServerPort
         WssEndpoint          = $(if ($wss) { '{0}:{1}' -f $wss.IP, $wss.Port })
         LocalProxyUri        = ("socks5://{0}" -f $Config.ClientListenAddr)
@@ -920,6 +964,7 @@ function Start-Tunnel {
         Add-ManagedRoute -State $state -DestinationPrefix "0.0.0.0/1" -InterfaceIndex ([int]$state.TunInterfaceIndex) -NextHop $Config.TunIp -RouteMetric 1
         Add-ManagedRoute -State $state -DestinationPrefix "128.0.0.0/1" -InterfaceIndex ([int]$state.TunInterfaceIndex) -NextHop $Config.TunIp -RouteMetric 1
         Remove-DefaultRoutes -State $state
+        Show-IngressRouteStatus -State $state -Starting
         Write-Ok "Full-tunnel mode is active."
         Write-Host ""
         Write-Host ("Server obfs endpoint : {0}:{1}" -f $serverIp, $Config.ServerPort)
@@ -964,6 +1009,7 @@ function Show-Status {
         Write-Host ("s5client PID         : {0}" -f (Format-Optional $state.S5ClientPid))
         Write-Host ("tun2socks PID        : {0}" -f (Format-Optional $state.Tun2SocksPid))
         Write-Host ("Saved default routes : {0}" -f (@($state.SavedDefaultRoutes).Count))
+        Show-IngressRouteStatus -State $state
     } else {
         Write-Host "State file           : not found"
     }

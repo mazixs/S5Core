@@ -106,7 +106,7 @@ func ToggleDebug() slog.Level {
 
 // New builds a JSON logger bound to the shared level variable.
 func New(w io.Writer) *slog.Logger {
-	return slog.New(counting{slog.NewJSONHandler(w, &slog.HandlerOptions{Level: levelVar})})
+	return slog.New(counting{slog.NewJSONHandler(w, handlerOptions(levelVar))})
 }
 
 // NewTee is New for a file, plus a short text copy of the lines at or above
@@ -114,8 +114,8 @@ func New(w io.Writer) *slog.Logger {
 // line is only built when its own level lets it through.
 func NewTee(file, console io.Writer, consoleLevel slog.Leveler) *slog.Logger {
 	return slog.New(counting{tee{
-		slog.NewJSONHandler(file, &slog.HandlerOptions{Level: levelVar}),
-		slog.NewTextHandler(console, &slog.HandlerOptions{Level: consoleLevel}),
+		slog.NewJSONHandler(file, handlerOptions(levelVar)),
+		slog.NewTextHandler(console, handlerOptions(consoleLevel)),
 	}})
 }
 
@@ -225,5 +225,10 @@ func Setup(w io.Writer) (*slog.Logger, error) {
 	_, err := SetLevelFromEnv()
 	logger := New(w)
 	slog.SetDefault(logger)
+	switch privacyMode() {
+	case "", "normal", "minimal":
+	default:
+		logger.Warn("Unknown LOG_PRIVACY, using minimal")
+	}
 	return logger, err
 }

@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/mazixs/S5Core/internal/quality"
 	"github.com/mazixs/S5Core/internal/relay"
 	"github.com/mazixs/S5Core/internal/session"
 	"github.com/mazixs/S5Core/internal/udpbuf"
@@ -68,10 +69,15 @@ func (s *Server) handleAssociate(ctx context.Context, conn conn, req *Request) e
 	a.errCh = make(chan error, 3)
 	a.done = make(chan struct{})
 	var workers sync.WaitGroup
-	workers.Add(3)
 	defer func() {
 		cancel()
-		_ = client.SetDeadline(time.Now())
+		if err := client.SetDeadline(time.Now()); err != nil {
+			// A wrapper without deadline support still has to wake the
+			// control reader before we join it.
+			if closeErr := client.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+				s.config.Logger.Debug("Failed to close UDP control connection", "error", closeErr)
+			}
+		}
 		_ = a.clientConn.Close()
 		_ = a.targetConn.Close()
 		workers.Wait()
@@ -84,7 +90,10 @@ func (s *Server) handleAssociate(ctx context.Context, conn conn, req *Request) e
 	// stops arming a new one - it cannot retract one already set.
 	req.session.Become(session.Tunnel)
 	req.session.Enter(session.Relay)
-	_ = client.SetDeadline(time.Time{})
+	if err := client.SetDeadline(time.Time{}); err != nil {
+		s.associationEnded(req, AssociationPlain, err, nil)
+		return fmt.Errorf("clear UDP control deadline: %w", err)
+	}
 
 	// TCP Connection monitor - if TCP closes, all UDP goroutines must terminate.
 	// It reads through the handshake buffer, not the socket: a client that
@@ -92,6 +101,7 @@ func (s *Server) handleAssociate(ctx context.Context, conn conn, req *Request) e
 	// from the socket would wait for a byte that has already arrived (plan
 	// task Ф6-5).
 	var closed error
+	workers.Add(3)
 	go func() {
 		defer workers.Done()
 		var b [1]byte
@@ -154,7 +164,7 @@ func (a *plainAssociation) bind(conn conn, client net.Conn) error {
 	if bindAddr.IP == nil {
 		bindAddr.IP = net.IPv4zero
 	}
-	clientConn, err := udpbuf.ListenUDP("udp", bindAddr)
+	clientConn, err := udpbuf.ListenServerUDP("udp", bindAddr)
 	if err != nil {
 		if err := sendReply(conn, serverFailure, nil); err != nil {
 			return fmt.Errorf("failed to send reply: %w", err)
@@ -297,7 +307,14 @@ func (a *plainAssociation) fromTargets() {
 		default:
 		}
 
-		_ = a.targetConn.SetReadDeadline(time.Now().Add(udpPollInterval))
+		if err := a.targetConn.SetReadDeadline(time.Now().Add(udpPollInterval)); err != nil {
+			select {
+			case <-a.done:
+			default:
+				a.errCh <- fmt.Errorf("set UDP target deadline: %w", err)
+			}
+			return
+		}
 		n, rAddr, err := a.targetConn.ReadFromUDP(buf)
 		if err != nil {
 			if isTimeout(err) {
@@ -363,7 +380,19 @@ func (a *plainAssociation) fromTargets() {
 // carrying that forward would accumulate one layer per packet.
 func (s *Server) allowDatagram(ctx context.Context, q *datagramQuestion) bool {
 	_, allowed := s.config.Rules.Allow(ctx, &q.req)
-	return allowed
+	// Some clients encode literal IPs as SOCKS domain names. Keep the
+	// original spelling for rules, then skip the DNS queue for those IPs.
+	// Custom resolvers retain control over every name they receive.
+	if !allowed || q.dest.FQDN == "" {
+		return allowed
+	}
+	if _, standard := s.config.Resolver.(DNSResolver); standard {
+		ip, egress := net.ParseIP(q.dest.FQDN), s.config.EgressIP
+		if ip != nil && (egress == nil || (ip.To4() != nil) == (egress.To4() != nil)) {
+			q.dest.IP, q.dest.FQDN = ip, ""
+		}
+	}
+	return true
 }
 
 // datagramQuestion is the Request allowDatagram puts to the rules, made once
@@ -554,8 +583,7 @@ func (m *udpMeter) flush() {
 // session records why.
 func (s *Server) endOfAssociation(req *Request, st SessionStatus) error {
 	req.session.Exhaust(st.AccountState())
-	s.config.Logger.Debug("socks: udp association ended by its account",
-		"username", extractUsername(req), "status", st)
+	s.config.Logger.Debug("socks: udp association ended by its account", "status", st)
 	return ErrSessionNotAllowed
 }
 
@@ -581,11 +609,10 @@ func (s *Server) handleUDPTcpmux(ctx context.Context, conn conn, req *Request) e
 		return err
 	}
 	if nativeSession != nil {
-		// Loss is read after Close: the window moves no more, and the record
-		// gets the count the server's totals got.
+		// Close settles the receive window and freezes queue drops.
 		defer func() {
 			nativeSession.Close()
-			req.end.nativeLoss(nativeSession.Loss())
+			req.end.nativeEnded(nativeSession)
 		}()
 	}
 
@@ -607,6 +634,7 @@ func (s *Server) handleUDPTcpmux(ctx context.Context, conn conn, req *Request) e
 		}
 		return fmt.Errorf("failed to bind local udp socket: %w", err)
 	}
+	egress.monitor = udpbuf.NewMonitor(s.config.Logger, "target")
 	defer func() { _ = egress.Close() }()
 
 	// Reply success (BND.ADDR/PORT is irrelevant since traffic flows via TCP)
@@ -616,6 +644,19 @@ func (s *Server) handleUDPTcpmux(ctx context.Context, conn conn, req *Request) e
 	}
 	if err := sendReply(conn, successReply, &bindSpec); err != nil {
 		return fmt.Errorf("failed to send reply: %w", err)
+	}
+
+	// No relay workers may inherit a handshake deadline, even when the
+	// application is idle for a long time after opening the association.
+	kind := AssociationTunnel
+	if nativeSession != nil {
+		kind = AssociationNative
+	}
+	req.session.Become(session.Tunnel)
+	req.session.Enter(session.Relay)
+	if err := tcpConn.SetDeadline(time.Time{}); err != nil {
+		s.associationEnded(req, kind, err, egress)
+		return fmt.Errorf("clear UDP tunnel deadline: %w", err)
 	}
 
 	tunnelCtx, cancel := context.WithCancel(ctx)
@@ -662,15 +703,6 @@ func (s *Server) handleUDPTcpmux(ctx context.Context, conn conn, req *Request) e
 		}()
 		defer tcpMeter.flush()
 	}
-	// A tunnel is idle whenever the application has nothing to send, so no idle
-	// timeout may apply to it. The session's Tunnel kind is what tells the
-	// transport to stop arming the relay idle timeout; the explicit clear
-	// drops the deadline the handshake already set, which the session cannot
-	// retract on its own.
-	req.session.Become(session.Tunnel)
-	req.session.Enter(session.Relay)
-	_ = tcpConn.SetDeadline(time.Time{})
-
 	// Only one goroutine below writes to the TCP connection - the one
 	// carrying datagrams from the internet, or on a native association the
 	// TunnelWriter it queues for - so there is nothing to serialise. The
@@ -705,8 +737,17 @@ func (s *Server) handleUDPTcpmux(ctx context.Context, conn conn, req *Request) e
 			s.udpDrop(req, UDPDropPrivate)
 			return true
 		}
+		if egress.recvCount() == 0 && egress.rotations() == 0 &&
+			egress.retryFirstPort(dest, time.Now()) {
+			s.config.Logger.Debug("socks: rotated udp egress socket for a short probe", "rotation", 1)
+		}
 		socket := egress.current()
 		nw, err := socket.WriteToUDPAddrPort(payload, dest)
+		if nw == 0 && errors.Is(err, net.ErrClosed) && egress.replaced(socket) {
+			// A timer rotated the socket between current and WriteTo.
+			socket = egress.current()
+			nw, err = socket.WriteToUDPAddrPort(payload, dest)
+		}
 		if err != nil {
 			s.udpTargetWriteError(req, err)
 			return true
@@ -723,6 +764,14 @@ func (s *Server) handleUDPTcpmux(ctx context.Context, conn conn, req *Request) e
 	defer t.dispatcher.close()
 	stopReport := s.startUDPReport(tunnelCtx, req, tcpConn)
 	defer stopReport()
+	if s.config.WatchRelay != nil && req.end != nil {
+		leg := "stream_udp"
+		if nativeSession != nil {
+			leg = "native_udp"
+		}
+		defer s.config.WatchRelay(tcpConn, req.end, quality.Link{Leg: "stream_tcp", TCP: tcpConn})()
+		defer s.config.WatchRelay(tcpConn, req.end, quality.Link{Leg: leg, UDP: t.qualitySnapshot})()
+	}
 
 	// Rotate the egress socket while it hears nothing back, so a match that
 	// lands on a dead link gets a fresh draw instead of waiting out the game's
@@ -768,10 +817,9 @@ func (s *Server) handleUDPTcpmux(ctx context.Context, conn conn, req *Request) e
 	// closes once.
 	t.stop(err)
 	halves.Wait()
-	kind := AssociationTunnel
 	if nativeSession != nil {
-		kind = AssociationNative
-		req.end.pathEnded(t.path.moves.Load(), t.fallback.Dropped())
+		queue, age := t.fallback.DropCounts()
+		req.end.pathEnded(t.path.moves.Load(), queue, age)
 	}
 	s.associationEnded(req, kind, err, egress)
 	return err
@@ -829,6 +877,29 @@ type udpTunnel struct {
 	warnings   udpWarningBudget
 }
 
+func nativeQueueDrops(a NativeAssociation) uint64 {
+	if q, ok := a.(interface{ DataQueueDrops() uint64 }); ok {
+		return q.DataQueueDrops()
+	}
+	return 0
+}
+
+func (t *udpTunnel) qualitySnapshot() quality.UDP {
+	a := t.req.end.udp.Snapshot()
+	u := quality.UDP{Up: a.TargetOut, Down: a.TargetIn, Drops: a.Drops, Fallbacks: uint64(t.path.moves.Load())}
+	// The native input queue sits before frame reassembly and relay counters.
+	u.Drops += nativeQueueDrops(t.native)
+	if t.fallback != nil {
+		u.Drops += t.fallback.Dropped()
+	}
+	// Loss() on NativeAssociation finalizes gaps still open to reordering.
+	// Only read losses that have aged out while the association is live.
+	if live, ok := t.native.(interface{ LiveLoss() (uint64, uint64) }); ok {
+		u.Lost, u.Late = live.LiveLoss()
+	}
+	return u
+}
+
 // stop signals termination to every half. The cause goes first: the deadline
 // below wakes the other half with a timeout of its own, and sent after it the
 // timeout could reach errCh ahead of its cause.
@@ -862,6 +933,10 @@ func (t *udpTunnel) startFallback() *udpMeter {
 		}
 		return nil
 	})
+	if short := t.s.config.ShortUDPQueue; short != nil && short(t.tcpConn) {
+		t.fallback.RecoverAfterStall()
+		t.s.config.Logger.Debug("Selected short UDP reply queue", "recovery_age", tunnelRecoveryAge)
+	}
 	t.fallback.Count(&t.count.Drops)
 	return tcpMeter
 }
@@ -869,10 +944,21 @@ func (t *udpTunnel) startFallback() *udpMeter {
 // answers carries Internet -> client: it reads UDP responses and sends each
 // natively or writes it into the TCP stream.
 func (t *udpTunnel) answers() {
-	s, req, egress, count, nativeSession := t.s, t.req, t.egress, t.count, t.native
+	egress := t.egress
 	buf := make([]byte, 65535)
 	meter := newUDPMeter(t.acct)
 	defer meter.flush()
+	var readers sync.WaitGroup
+	defer readers.Wait()
+	var send sync.Mutex
+	deliver := func(data []byte, addr netip.AddrPort) bool {
+		// The old and new port can both answer during the brief handoff.
+		// Keep one writer for the stream and one owner for the meter.
+		send.Lock()
+		defer send.Unlock()
+		return t.tunnelAnswer(meter, data, addr)
+	}
+	firstChange := true
 	for {
 		select {
 		case <-t.tunnelCtx.Done():
@@ -881,6 +967,11 @@ func (t *udpTunnel) answers() {
 		}
 
 		c := egress.current()
+		if firstChange && egress.rotations() > 0 {
+			firstChange = false
+			egress.drainPrevious(&readers, deliver)
+			continue
+		}
 		n, rAddr, err := c.ReadFromUDPAddrPort(buf)
 		if err != nil {
 			// The socket may have been closed under this read by a
@@ -891,78 +982,88 @@ func (t *udpTunnel) answers() {
 			t.stop(fmt.Errorf("udp socket read error: %w", err))
 			return
 		}
-		egress.replied(s.config.Logger)
-		s.udpTargetIn(req)
-
-		// Length prefix, header and payload are written into one pooled
-		// buffer. The header used to be built into a slice of its own and
-		// then copied in here, which is an allocation and a copy of the
-		// whole datagram per packet (plan task Ф6-5).
-		framePtr := udpBufPool.Get().(*[]byte)
-		frame := AppendUDPHeaderFromAddrPort((*framePtr)[:2], rAddr)
-		// IPv6 UDP can carry 65527 bytes, but its SOCKS5 header adds 22:
-		// the whole body must fit the tunnel's 16-bit length. Drop it before
-		// appending or writing any part, so the next frame stays aligned.
-		if len(frame)-2+n > 65535 {
-			s.udpDrop(req, UDPDropFrameOversize)
-			udpBufPool.Put(framePtr)
-			continue
-		}
-		frame = append(frame, buf[:n]...)
-		binary.BigEndian.PutUint16(frame[0:2], uint16(len(frame)-2))
-
-		switch {
-		case nativeSession == nil:
-		case len(frame)-2 > nativeSession.MaxPayload():
-			count.AnswersOversize.Add(1)
-		case !t.path.Native():
-			count.AnswersRoute.Add(1)
-		default:
-			err := nativeSession.Send(frame[2:])
-			if err == nil {
-				s.udpClientOut(req)
-				count.AnswersNative.Add(1)
-				req.end.nativeDatagram(true)
-				udpBufPool.Put(framePtr)
-				if st := meter.outbound(n); st != SessionAllowed {
-					t.stop(s.endOfAssociation(req, st))
-					return
-				}
-				continue
-			}
-			if errors.Is(err, ErrNativePayloadTooLarge) {
-				count.AnswersOversize.Add(1)
-			} else {
-				count.AnswersFailed.Add(1)
-			}
-			// This answer goes by TCP either way; only a path that is gone
-			// takes the answers after it there (see NativeAssociation.Send).
-			if errors.Is(err, ErrNativePathGone) {
-				t.path.Gone()
-			}
-		}
-		if t.fallback != nil {
-			// A frame the stream cannot take in time is lost, as the
-			// datagram would be.
-			t.fallback.Submit(frame, nil, n)
-			udpBufPool.Put(framePtr)
-			continue
-		}
-		_, err = t.tcpConn.Write(frame)
-		udpBufPool.Put(framePtr)
-		if err != nil {
-			s.udpDrop(req, UDPDropClientWrite)
-			t.stop(fmt.Errorf("tcp write error: %w", err))
-			return
-		}
-		s.udpClientOut(req)
-		// The length prefix and the header belong to the tunnel, not to
-		// the client's transfer.
-		if st := meter.outbound(n); st != SessionAllowed {
-			t.stop(s.endOfAssociation(req, st))
+		egress.replied(c, t.s.config.Logger)
+		egress.monitor.Read(c)
+		if !deliver(buf[:n], rAddr) {
 			return
 		}
 	}
+}
+
+func (t *udpTunnel) tunnelAnswer(meter *udpMeter, buf []byte, rAddr netip.AddrPort) bool {
+	s, req, count, nativeSession := t.s, t.req, t.count, t.native
+	n := len(buf)
+	s.udpTargetIn(req)
+
+	// Length prefix, header and payload are written into one pooled
+	// buffer. The header used to be built into a slice of its own and
+	// then copied in here, which is an allocation and a copy of the
+	// whole datagram per packet (plan task Ф6-5).
+	framePtr := udpBufPool.Get().(*[]byte)
+	frame := AppendUDPHeaderFromAddrPort((*framePtr)[:2], rAddr)
+	// IPv6 UDP can carry 65527 bytes, but its SOCKS5 header adds 22:
+	// the whole body must fit the tunnel's 16-bit length. Drop it before
+	// appending or writing any part, so the next frame stays aligned.
+	if len(frame)-2+n > 65535 {
+		s.udpDrop(req, UDPDropFrameOversize)
+		udpBufPool.Put(framePtr)
+		return true
+	}
+	frame = append(frame, buf[:n]...)
+	binary.BigEndian.PutUint16(frame[0:2], uint16(len(frame)-2))
+
+	switch {
+	case nativeSession == nil:
+	case len(frame)-2 > nativeSession.MaxPayload():
+		count.AnswersOversize.Add(1)
+	case !t.path.Native():
+		count.AnswersRoute.Add(1)
+	default:
+		err := nativeSession.Send(frame[2:])
+		if err == nil {
+			s.udpClientOut(req)
+			count.AnswersNative.Add(1)
+			req.end.nativeDatagram(true)
+			udpBufPool.Put(framePtr)
+			if st := meter.outbound(n); st != SessionAllowed {
+				t.stop(s.endOfAssociation(req, st))
+				return false
+			}
+			return true
+		}
+		if errors.Is(err, ErrNativePayloadTooLarge) {
+			count.AnswersOversize.Add(1)
+		} else {
+			count.AnswersFailed.Add(1)
+		}
+		// This answer goes by TCP either way; only a path that is gone
+		// takes the answers after it there (see NativeAssociation.Send).
+		if errors.Is(err, ErrNativePathGone) {
+			t.path.Gone()
+		}
+	}
+	if t.fallback != nil {
+		// A frame the stream cannot take in time is lost, as the
+		// datagram would be.
+		t.fallback.Submit(frame, nil, n)
+		udpBufPool.Put(framePtr)
+		return true
+	}
+	_, err := t.tcpConn.Write(frame)
+	udpBufPool.Put(framePtr)
+	if err != nil {
+		s.udpDrop(req, UDPDropClientWrite)
+		t.stop(fmt.Errorf("tcp write error: %w", err))
+		return false
+	}
+	s.udpClientOut(req)
+	// The length prefix and the header belong to the tunnel, not to
+	// the client's transfer.
+	if st := meter.outbound(n); st != SessionAllowed {
+		t.stop(s.endOfAssociation(req, st))
+		return false
+	}
+	return true
 }
 
 // fromStream carries client -> Internet by the stream: it reads

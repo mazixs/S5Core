@@ -1,12 +1,26 @@
 import os
 import sys
 import unittest
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 import mtu_stand  # noqa: E402
 
 TUNNEL = 's5core_native_udp_datagrams_total{direction="from_client",path="native"}'
+
+
+class TCPDelivery(unittest.TestCase):
+    def test_require_the_origin_acknowledgement_before_reporting_upload_speed(self):
+        for body, code, status, moved in (("100", 200, 0, 100), ("99", 200, 0, 99),
+                                           ("invalid", 200, 0, None), ("100", 503, 0, None), ("100", 200, 28, 100)):
+            reply = Mock(stdout=f"{body}\n{code} {len(body)} 100 0.1 0.05", returncode=status)
+            with patch.object(mtu_stand, "nsx", return_value=reply):
+                row = mtu_stand.curl("A", "http://origin/sink", None, 1, 100, upload="file")
+            self.assertEqual(row["bytes"], moved)
+            self.assertEqual(row["sent_bytes"], 100)
+            self.assertEqual(row["complete"], moved == 100 and not status)
+            self.assertEqual(row["mb_per_s"] is not None, row["complete"])
 
 
 def result(size, mode, up, down, n=200, kernel=None):
@@ -20,6 +34,25 @@ def cell(results):
 
 
 class UDPSummary(unittest.TestCase):
+    def test_sizes_and_budget_count(self):
+        sizes = "1001,1300,1364,1400"
+        self.assertEqual(mtu_stand.udp_sizes(sizes, 1400), (sizes, 4))
+        self.assertEqual(mtu_stand.udp_sizes("auto", 1280), ("1100:1452:4", 89))
+        for bad in ("1200,1200", "1200:1400:0", "100,65536"):
+            with self.assertRaises(ValueError):
+                mtu_stand.udp_sizes(bad, 1400)
+
+    def test_smoke_requires_complete_delivery_even_with_legacy_drop_counters(self):
+        doc = cell([result(1400, "tunnel", 192, 200), result(1400, "direct", 200, 200)])
+        doc["warmup"] = result(64, "tunnel", 50, 50, 50)
+        self.assertFalse(mtu_stand.smoke_delivery(doc))
+        doc["client_closed"][0]["dropped_oversize_sent"] = 8
+        self.assertFalse(mtu_stand.smoke_delivery(doc))
+        doc["results"][0]["up"] = 200
+        self.assertTrue(mtu_stand.smoke_delivery(doc))
+        doc["warmup"]["down"] = 55
+        self.assertFalse(mtu_stand.smoke_delivery(doc))
+
     def test_a_band_is_what_is_neither_direct_nor_zero(self):
         s = mtu_stand.udp_summary(cell([
             result(1300, "tunnel", 200, 200), result(1300, "direct", 200, 200),

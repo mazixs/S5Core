@@ -48,6 +48,14 @@ const (
 	window = lookAhead + lookBehind
 )
 
+// A 128-packet wave can arrive in a millisecond. Allow up to 64 admissions
+// above the steady backlog per wave. Buffers are borrowed on demand.
+const (
+	dataQueueSteady = 64
+	dataQueueBurst  = 128
+	dataQueueRearm  = dataQueueSteady / 2
+)
+
 var ErrPacket = errors.New("nativeudp: invalid or replayed datagram")
 
 // ErrPayloadTooLarge leaves the association usable. A concurrent limit
@@ -102,6 +110,8 @@ type Session struct {
 	loss    Loss
 	gotTop  uint64
 	answers atomic.Pointer[route]
+	// Data packets discarded after reception, protected by recvMu.
+	dataQueueDrops uint64
 	// Only the hub reader changes this bounded return-path proof state.
 	candidate        route
 	routeToken       [16]byte
@@ -109,6 +119,7 @@ type Session struct {
 	routeChallengeAt time.Time
 	legacyPeer       netip.Addr
 	packets          chan Packet
+	burstUsed        int // admissions above the steady backlog, hub reader only
 	heard            chan struct{}
 	// heardTop is the highest counter of a heard probe plus one: probes that
 	// come while one is pending share one wake, and the newest must survive.
@@ -123,7 +134,11 @@ type Session struct {
 }
 
 func NewSession(keys veil.DatagramKeys) *Session {
-	s := &Session{keys: keys, recvTop: lookAhead, recvTags: make(map[[8]byte]uint64, window), packets: make(chan Packet, 64), heard: make(chan struct{}, 1)}
+	return newSession(keys, dataQueueSteady)
+}
+
+func newSession(keys veil.DatagramKeys, queue int) *Session {
+	s := &Session{keys: keys, recvTop: lookAhead, recvTags: make(map[[8]byte]uint64, window), packets: make(chan Packet, queue), heard: make(chan struct{}, 1)}
 	s.sendTag = newTagger(keys.SendTag)
 	s.recvTag = newTagger(keys.RecvTag)
 	for i := uint64(0); i < lookAhead; i++ {
@@ -497,6 +512,16 @@ func (s *Session) missing() uint64 {
 
 func (s *Session) Packets() <-chan Packet { return s.packets }
 
+// DataQueueDrops counts verified data packets refused by this session's
+// input queue, including when its burst allowance runs out. Each part of a
+// split datagram counts separately, before reassembly. The packets arrived,
+// so they are not part of Loss. Hub.Remove freezes the count.
+func (s *Session) DataQueueDrops() uint64 {
+	s.recvMu.Lock()
+	defer s.recvMu.Unlock()
+	return s.dataQueueDrops
+}
+
 // Heard receives when a probe says the client hears the server natively.
 // Probes that come while one is pending add nothing to it but their counter:
 // HeardCounter is the highest of them.
@@ -539,6 +564,7 @@ type route struct {
 // Hub is the single UDP socket shared by all native associations on a node.
 // Unknown tags, failed AEAD and replays are silently discarded.
 type Hub struct {
+	monitor             udpbuf.Monitor
 	conn                *net.UDPConn
 	source              sourceFamily
 	mu                  sync.Mutex
@@ -629,7 +655,7 @@ func Listen(addr string, logger *slog.Logger) (*Hub, error) {
 	if err != nil {
 		return nil, err
 	}
-	c, err := udpbuf.ListenUDP("udp", a)
+	c, err := udpbuf.ListenServerUDP("udp", a)
 	if err != nil {
 		return nil, err
 	}
@@ -649,11 +675,15 @@ func serve(c *net.UDPConn, wildcard bool, logger *slog.Logger) *Hub {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	h := &Hub{conn: c, sessions: make(map[*Session]struct{}), index: make(map[[8]byte]*Session), spent: make(map[[8]byte]*Session), logger: logger}
+	h := &Hub{monitor: udpbuf.NewMonitor(logger, "native_ingress"), conn: c, sessions: make(map[*Session]struct{}), index: make(map[[8]byte]*Session), spent: make(map[[8]byte]*Session), logger: logger}
 	h.write = func(wire, oob []byte, to netip.AddrPort) error { return writeTo(c, wire, oob, to) }
 	h.acks = make(chan ackRequest, ackQueue)
 	if wildcard {
-		h.source = askForDestination(c)
+		var err error
+		h.source, err = askForDestination(c)
+		if err != nil {
+			logger.Warn("Native UDP cannot read destination addresses, the kernel will choose the reply source", "error", err)
+		}
 	}
 	go h.read()
 	go h.answer()
@@ -687,8 +717,11 @@ func (h *Hub) answer() {
 	}
 }
 
-func (h *Hub) Port() int    { return h.conn.LocalAddr().(*net.UDPAddr).Port }
-func (h *Hub) Close() error { return h.conn.Close() }
+func (h *Hub) Port() int { return h.conn.LocalAddr().(*net.UDPAddr).Port }
+func (h *Hub) Close() error {
+	h.monitor.Finish(h.conn)
+	return h.conn.Close()
+}
 
 // Register registers keys without a trusted peer address. The initial UDP
 // route requires return-path proof; legacy clients without proof cannot use
@@ -702,7 +735,7 @@ func (h *Hub) Register(keys veil.DatagramKeys) *Session {
 // TCP peer's IP. An unknown peer requires proof. A legacy client reconnects
 // or uses TCP fallback after its mapping changes; it cannot migrate a route.
 func (h *Hub) RegisterPeer(keys veil.DatagramKeys, peer netip.Addr) *Session {
-	s := NewSession(keys)
+	s := newSession(keys, dataQueueBurst)
 	s.legacyPeer = peer.Unmap()
 	h.mu.Lock()
 	h.sessions[s] = struct{}{}
@@ -885,6 +918,17 @@ func (s *Session) follow(h *Hub, peer netip.AddrPort, from netip.Addr, probe Ext
 	return false
 }
 
+// Remove can run between settle and the nonblocking send. Serialize just
+// the overflow case with Remove so both counters stop at the same boundary.
+func (h *Hub) recordDataQueueDrop(s *Session) {
+	s.recvMu.Lock()
+	defer s.recvMu.Unlock()
+	if !s.closed.Load() {
+		s.dataQueueDrops++
+		h.dataQueueDrops.Add(1)
+	}
+}
+
 // read ends only when the socket is closed. Any other error is about one
 // datagram or a passing shortage, and stopping would leave every client of
 // the node without native while the port is still announced.
@@ -895,6 +939,7 @@ func (h *Hub) read() {
 	var s *Session
 	var failed int
 	var logged time.Time
+	var missingDestination bool
 	for {
 		n, oobn, peer, err := readFrom(h.conn, b[:], oob[:])
 		if err != nil {
@@ -912,6 +957,7 @@ func (h *Hub) read() {
 			}
 			continue
 		}
+		h.monitor.Read(h.conn)
 		failed = 0
 		if n < 8 || n > MaxWire {
 			h.tagDrops.Add(1)
@@ -946,7 +992,12 @@ func (h *Hub) read() {
 		h.accepted.Add(1)
 		var from netip.Addr
 		if h.source != sourceOff {
-			from, _ = destinationOf(oob[:oobn])
+			var ok bool
+			from, ok = destinationOf(oob[:oobn])
+			if !ok && !missingDestination {
+				missingDestination = true
+				h.logger.Warn("Native UDP destination address missing, replies may use another source")
+			}
 		}
 		var probe ExtendedProbe
 		var extended bool
@@ -974,13 +1025,27 @@ func (h *Hub) read() {
 		if p.Kind != KindData {
 			continue
 		}
+		// Only this goroutine enqueues. A read during a wave neither
+		// cancels the remaining allowance nor earns another slot. Wait
+		// for a deep drain before rearming so sustained overload settles
+		// at the steady backlog even if the channel never empties.
+		pending := len(s.packets)
+		if pending <= dataQueueRearm {
+			s.burstUsed = 0
+		} else if pending >= dataQueueSteady && s.burstUsed >= dataQueueBurst-dataQueueSteady {
+			h.recordDataQueueDrop(s)
+			continue
+		}
 		buf := wirePool.Get().(*[MaxWire]byte)
 		packet := Packet{Kind: KindData, Data: buf[:copy(buf[:], p.Data)], Counter: counter, buf: buf}
 		select {
 		case s.packets <- packet:
+			if pending >= dataQueueSteady {
+				s.burstUsed++
+			}
 			h.dataEnqueued.Add(1)
 		default:
-			h.dataQueueDrops.Add(1)
+			h.recordDataQueueDrop(s)
 			packet.Release()
 		}
 	}

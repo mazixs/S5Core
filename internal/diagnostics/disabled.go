@@ -3,4 +3,4 @@
 package diagnostics
 
 // Start is a no-op in release builds.
-func Start() func() { return func() {} }
+func Start() (func(), error) { return func() {}, nil }

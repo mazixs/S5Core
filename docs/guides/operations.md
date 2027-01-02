@@ -1,14 +1,54 @@
 # Monitoring & Metrics
 
-S5Core utilizes OpenTelemetry. By default, the standalone app runs an OTel Prometheus exporter. If `METRICS_PORT` is set (default `8080`), it exposes metrics at `http://<IP>:8080/metrics`.
+The standalone server uses the OpenTelemetry Metrics SDK and exposes a
+Prometheus scrape endpoint at `/metrics`. The binary defaults to port `8080`.
+Docker Compose publishes it on `127.0.0.1:8789`. This endpoint exposes the
+current process counters. History requires a scraper. Session log correlation
+uses `conn` and the optional Go execution trace is local to one process.
+The server does not export distributed spans.
+
+## Collect and graph metrics with Docker Compose
+
+The optional [monitoring overlay](../../docker-compose.monitoring.yml) runs
+Prometheus on the same Compose network. Start it alongside the standard
+server after generating `.env`. Keep any other Compose overlays in the command.
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.monitoring.yml up -d
+```
+
+The [scrape config](../operations/prometheus.yml) targets `s5core:8789` every
+15 seconds. Adjust that target if you change the container's `METRICS_PORT`.
+The UI listens on host loopback at `http://127.0.0.1:9090/query`.
+History lives in the `s5-metrics` volume with retention targets of 48 hours
+and 512 MB. Leave disk space for the active block and write-ahead log.
+
+Select **Graph** and enter one expression at a time.
+
+| Question | PromQL |
+| --- | --- |
+| Is the scraper reaching this server? | `up{job="s5core"}` |
+| Is the proxy forwarding payload? | `sum(rate(s5core_traffic_bytes_out_total{job="s5core"}[5m]))` |
+| Are native datagrams missing at the server? | `sum(increase(s5core_native_udp_lost_total{job="s5core"}[5m]))` |
+| Did server-side queues drop packets? | `sum(increase(s5core_native_udp_queue_drops_total{job="s5core"}[5m]))` |
+| Did the kernel report UDP receive buffer drops? | `sum(increase(s5core_udp_receive_buffer_drops_total{job="s5core"}[5m]))` |
+
+Wait for at least two samples before checking rates. An absent series can
+mean no observations or an unsupported metric. Check `up` and
+`s5core_build_info` first. Compare the receiver's native sequence gaps
+with `native_lost` in the client's final UDP log for the opposite direction.
+Probes count too. Socket and queue drops can overlap with sequence gaps.
+Keep connection IDs out of metric labels.
+
+## Metric reference
 
 Available metrics:
 - `s5core_connections_active` (UpDownCounter): Current number of active TCP sessions.
 - `s5core_connections_total` (Counter): Total number of accepted connections since start.
 - `s5core_connections_rejected_total` (Counter, labels `transport`, `reason`): Connections closed on arrival. `reason="limit"` is the server at `MAX_CONNECTIONS` - without it a server at its ceiling looks exactly like a server nobody is using. `reason="setup_failed"` is a connection the transport layer could not wrap at all; the listener stays up, so this is the only place a listener that refuses everything it accepts becomes visible.
 - `s5core_auth_failures_total` (Counter): Total number of failed authentication attempts.
-- `s5core_traffic_bytes_in` (Counter): Total volume of incoming traffic in bytes (TCP + UDP).
-- `s5core_traffic_bytes_out` (Counter): Total volume of outgoing traffic in bytes (TCP + UDP).
+- `s5core_traffic_bytes_in_total` counts incoming TCP and UDP payload bytes.
+- `s5core_traffic_bytes_out_total` counts outgoing TCP and UDP payload bytes.
 - `s5core_tls_handshake_failures_total` counts incoming TLS handshakes that failed before HTTP on the WSS listener. It has no labels and works at every log level. Compare its increase during an incident with the Veil failures below. An increase alone cannot identify the peer or establish why it disconnected.
 - `s5core_obfs_handshake_failures_total` (Counter, labels `reason`, `transport`): Obfuscated frames rejected before they reached SOCKS5.
 - `s5core_obfs_bytes_before_failure` (Histogram, bytes, same labels): How much a peer sent before its connection was rejected.
@@ -17,6 +57,7 @@ Available metrics:
 - `s5core_connection_phase_seconds` (Histogram, seconds, labels `phase`, `outcome`): How long each stage of a connection took.
 - `s5core_connections_in_phase` (UpDownCounter, label `phase`): How many connections are sitting in each stage right now.
 - `s5core_build_info` (Gauge, always 1, labels `version`, `go_version`, `transports`): Which build is running and which transports it listens on.
+- `s5core_known_exit_matches_total` counts matching TCP requests and confirmed native UDP associations by `leg` (`tcp`, `native`). Available only with [KNOWN_EXIT_IPS](network-incidents.md#checking-for-an-extra-hop).
 - `s5core_client_connections_total` (Counter, labels `client_version`, `transport`): Tunnels whose client introduced itself, by the client's build and the listener it arrived on. This is the distribution a migration is steered by: which builds are still out there and whether a `TRANSPORT_ADVICE` is being followed. `transport` is the listener's label, not the client's claim. `client_version` is cut to build-identifier characters and the server names at most 32 distinct builds; every later one is `other`, an empty version is `unknown`. Clients that send no hello - older builds - are the difference between `s5core_connections_total` and this counter on the same transport.
 - `s5core_sessions` (Gauge, labels `region`, `state`, `transport`): How many connections are in each state of each region of the connection state machine right now - see [Connection states](#connection-states). Read at scrape time from the registry of open sessions, so a transition costs one atomic store and nothing per metric.
 - `s5core_session_transitions_total` (Counter, labels `region`, `from`, `to`, `transport`, `illegal`): Every state change the sessions made. `illegal="true"` is a move the state machine refused, i.e. a bug in whatever drove the connection; on a healthy server it stays at zero.
@@ -201,9 +242,9 @@ Each connection reports at most one failure, so a peer that keeps retrying on on
 
 `transport` is `obfs` or `ws`. There is deliberately no label for the source address: it would both leak who connects and make the metric unbounded in cardinality. For the full rule see [docs/design/observability-policy.md](../design/observability-policy.md). Per-connection detail is available on demand at `LOG_LEVEL=debug` (see [Hot Reloading](#hot-reloading)), which logs the reason and the byte count - still without the address.
 
-`s5core_traffic_bytes_in` and `s5core_traffic_bytes_out` count forwarded payload for CONNECT and UDP. UDP uses the same payload level for standard Associate, TCP fallback (`0x83`) and native UDP (`0x84`); SOCKS5 headers are excluded. The fallback payload is counted once. These definitions replace the previous counters that also included TCP framing and could count fallback UDP payload twice; comparisons across that change require the corresponding version and metric definition.
+`s5core_traffic_bytes_in_total` and `s5core_traffic_bytes_out_total` count forwarded payload for CONNECT and UDP. UDP uses the same payload level for standard Associate, TCP fallback (`0x83`) and native UDP (`0x84`); SOCKS5 headers are excluded. The fallback payload is counted once. These definitions replace the previous counters that also included TCP framing and could count fallback UDP payload twice; comparisons across that change require the corresponding version and metric definition.
 
-`s5core_tcp_stream_bytes_in` and `s5core_tcp_stream_bytes_out` separately count the decrypted TCP stream, including SOCKS5 negotiation and UDP framing. They exclude obfuscation and TLS overhead. Neither counter proves delivery to the remote application: a successful write only establishes local acceptance of the bytes.
+`s5core_tcp_stream_bytes_in_total` and `s5core_tcp_stream_bytes_out_total` separately count the decrypted TCP stream, including SOCKS5 negotiation and UDP framing. They exclude obfuscation and TLS overhead. Neither counter proves delivery to the remote application: a successful write only establishes local acceptance of the bytes.
 
 Per-account traffic accounting is separate from telemetry. Its batching threshold is 64 KiB, with an additional one-second check while packets arrive and a final flush when the relay ends. Idle CONNECT sessions also check account status every second; revocation, expiry and quota apply through the configured grace period. Batched spend and the polling interval allow a bounded accounting delay, so telemetry totals are not an exact instantaneous quota balance.
 
@@ -229,6 +270,146 @@ For the direct TCP transport the client can also identify an explicit socket dia
 
 A timeout can result from packet loss in either direction, a slow or unavailable peer, or filtering. To narrow it down, compare the client event with observations at the VPS at the same time. A successful WSS upgrade still leaves application data delivery and the separate native UDP path to verify.
 
+### Early WebSocket writes
+
+With debug logging enabled, each connection opened through the early
+WebSocket dialer emits one `WebSocket early data summary` on close.
+`frames` counts complete frames whose writes started while the client
+was still waiting for the upgrade. `payload_bytes` sums their contents
+and `frame_bytes` includes the WebSocket headers and masks. These counts
+exclude the HTTP request, TLS and network transport. They measure local
+writes. Delivery requires a separate application check.
+
+`upgraded` reports a completed upgrade and `answered` records a successful
+read of peer data. An early dial can have zero early frames when the
+upgrade finishes before the first write. An ordinary dial, including
+a prewarmed connection, does not emit this summary. The record contains
+no URL, destination, credentials, payload or persistent connection ID.
+
+## Live link quality
+
+The client and server emit `event=link_quality` during a relay. Warnings are enabled at
+`warn` and above in verbosity. At `info` the monitor also reports nonempty one-minute
+windows. The private journal records link warnings in `SESSION_LOG=abnormal` and adds
+minute summaries in `all`. These entries include the account and, for CONNECT when
+destination logging is allowed, the port. Match the 12-digit
+hexadecimal `conn` across normal service logs and the journal. Minimal logging omits
+this identifier. No new packets, destination lookups or protocol changes are needed.
+
+| Leg | Observation |
+|---|---|
+| `tunnel_tcp` | Kernel smoothed RTT between the client and the proxy for CONNECT |
+| `target_tcp` | Proxy to destination TCP socket, measured on the server |
+| `stream_tcp` | TCP stream carrying UDP control and fallback data |
+| `native_udp` | Client probe RTT and directional association counters at each end |
+| `stream_udp` | Application datagram counters on stream-only associations |
+
+Neither a TCP ACK nor a UDP probe measures game server processing. Native RTT is only
+available to the probing client. Each side counts incoming native sequence gaps after
+the receive window advances, including probes. `native_late` counts out-of-order arrival.
+The time of the warning is when the counter changed. A packet may have gone missing earlier.
+
+The monitor samples every 500 ms, using up to 512 TCP legs and 128 UDP associations
+per instance. `quality_limited` reports omitted legs or rate-limited output. It does
+not wait for the full diagnostic recorder to select a socket. Shorter spikes can be
+missed. A warning of the same kind on one leg has a 10 s cooldown. Peaks survive in
+the minute window. Windows overlap across warnings and summaries, so do not sum them
+or add them to connection totals. Missing fields mean no measurement or zero events.
+
+* `rtt_ms` is the latest usable sample in this window. `rtt_min_ms`, `rtt_avg_ms`
+  and `rtt_max_ms` describe the window. `jitter_ms` is the mean absolute change
+  between consecutive RTT samples up to 2 s apart. `jitter_max_ms` is the largest
+  change. Idle TCP samples are excluded after the initial reading.
+* `rtt_spike` requires an increase of at least 50 ms and 50% over a slowly
+  adapting baseline. `jitter_spike` flags a step of at least 30 ms and 25% of
+  baseline while above baseline. A first reading of 500 ms or more is `high_rtt`.
+* `probe_overdue` and `probe_gap` distinguish delayed probes and at least a second
+  without an answer. `probe_wait_ms` measures silence since the first outstanding
+  probe. Ambiguous replies cannot provide a reliable round trip.
+* `send_stall` means unacknowledged TCP data for at least 1 s without progress.
+  `reply_gap` means requests continued for at least 1 s after three consecutive
+  two-way UDP samples without another reply. A loading screen can cause such a gap.
+  Other warnings distinguish retransmission timers, native loss, reordering bursts,
+  local drops and fallback to the stream.
+
+Use `scripts/journal_report.py sessions.jsonl --client-log s5client.log` to see live
+peaks alongside closed connections. For sampled flows with the recorder enabled,
+latency spikes, stalls, probe gaps and retransmission timeouts request an automatic
+incident under the usual cooldown and disk budget.
+
+### Locating a reset or a dropped datagram
+
+For a direct CONNECT, compare `ack_timeout_ms` (the configured budget)
+with `since_ack_ms`, `rto_ms`, `unacked_segments` and, when available,
+`send_window_bytes` on client stall or retransmission warnings. The
+kernel can reach the timeout on a later retransmission. With a positive
+budget and enough Linux TCP_INFO fields, the client samples every 500 ms
+and rechecks the socket before ending a stalled relay. This requires
+unacknowledged data, a retransmission and sustained silence from the
+peer. An observed zero window suspends this extra check. The kernel's
+own timeout still applies. The monitor covers up to 512 TCP legs.
+Neither mechanism promises an exact wall-clock deadline or replays data.
+
+For CONNECT with `end=reset`, the server journal records the first failed
+copy as `relay_direction` (`client_to_target` or `target_to_client`).
+When available, `relay_op=read` points to the source socket and
+`relay_op=write` to the destination of that copy. `relay_error` distinguishes
+`reset`, `broken_pipe`, `unexpected_eof`, `short_write` and `closed`.
+These fields describe the observation on the relay. They cannot establish
+which network element originally interrupted the connection.
+
+On the WSS client, `ws_close=1006` means the transport ended without a
+WebSocket Close frame. Correlate `conn` and UTC timestamps with the
+server record when logging policy permits. For instance, a server
+`target_to_client` read reset was observed on the backend socket.
+A `client_to_target` read with `unexpected_eof` points to interrupted
+input from the tunnel. A confirmed interrupted upload aborts the target
+socket, including after a target FIN. A clean half-close still drains.
+
+Use the final `assoc_end` on the server and `UDP Tunnel closed` on the client
+for per-association totals. An older log without a breakdown cannot assign
+a cause to a particular drop.
+
+Check `end` even when `result=ok`. An active native association still depends
+on its control stream. On `assoc_end` with `end=timeout`, `timeout_source` records
+the first reported failure as `kernel` (socket ETIMEDOUT), `deadline` (I/O
+deadline), `context` or `unknown`. Where TCP_INFO is available, `tcp_state`
+uses Linux state numbers and `tcp_probes` counts unanswered probes. Check
+these alongside `tcp_since_ack_ms` and `tcp_unacked`. Zero-window probes can
+also contribute, so the count alone cannot identify a keepalive failure.
+
+| Counter | Where it is counted |
+|---|---|
+| `native_lost`, `native_late` | Native sequence gaps and reordering in the receiving direction, including probes. |
+| `native_socket_drops` | Linux kernel receive drops on this client association's native sockets, including candidates and retired routes. An absent value means the count is unavailable. |
+| `native_queue_drops` | Verified data packets refused by the server's per-association queue before reassembly and relay. Dropping both parts of one split datagram counts twice. |
+| `native_incomplete_pairs` | Two-packet messages started but never reassembled by this receiver, including evicted, expired and still pending pieces at close. The missing piece may already count as a sequence gap or a queue drop. The sender may also have retried over TCP. |
+| `tunnel_queue_drops` | Outgoing fallback frames rejected at admission by the frame or queue limits. |
+| `tunnel_age_drops` | Queued frames that expired before the stream writer could send them. |
+| `tunnel_drops` | Sum of the previous two fallback counters on that sender. |
+
+Keep the two directions and these stages separate. A native packet can
+carry only part of a datagram. A zero socket receive-drop count does not
+rule out a full application queue.
+
+On Linux, compare `native_socket_drops` for the same `conn` across client
+`link_quality`, `UDP Tunnel running` and `UDP Tunnel closed` lines. This value
+is cumulative even on a windowed warning. A rise localizes drops to a client
+socket before userspace read. A full receive buffer is one possible cause.
+The counter can include control traffic and overlap `native_lost`. Never add
+them together. On the server, `RcvbufErrors` covers the entire network
+namespace and the native listener is shared by many associations.
+
+The server queue normally holds 64 packets. A short burst can place
+64 more packets above that level. A read during a burst leaves the
+unused allowance available. Once the allowance runs out, the queue
+accepts new packets only below the normal limit. The full allowance
+returns when the server next finds 32 or fewer packets waiting.
+The fallback writer has separate limits of 1,024 frames
+and 2 MiB. Under pressure it first frees entries older than 250 ms and
+counts them as age drops. Fresh arrivals can still be refused when the
+remaining queue is full.
+
 ## Latency diagnostics
 
 The latency recorder is a black box for latency that comes and goes. While it is on, it keeps the last two minutes of measurements in memory: of the outer sockets, of the other side of their CONNECT relays, of the queue in front of the socket of a native UDP association and, on the client, of the setup of each CONNECT and of the native UDP path beside an association. When a spike starts, a native UDP path is lost or the operator asks, it saves those two minutes and the 90 seconds after to disk as an incident. It is off unless `S5_DIAGNOSTICS_DIR` is set, and it works the same in `s5core` and `s5client`. Off, each place that could record costs one atomic load: an accepted connection of the server, a tunnel of the client, a CONNECT relay and a native UDP association on both ends, and on the client also an accepted CONNECT and the native path of an association; an answered probe of a native path costs one check of a pointer. On, it also reads the clock twice on every read and write of a recorded socket, and the writer of a recorded queue updates three atomics per frame without reading the clock again.
@@ -239,6 +420,7 @@ The latency recorder is a black box for latency that comes and goes. While it is
 |---|---|
 | `S5_DIAGNOSTICS_DIR` | The directory for incidents. The recorder creates it if it is missing; on POSIX it gets `0700`, on Windows an access list for the process user, `SYSTEM` and `Administrators` that passes on to the files inside. A directory that exists must be as private already: on POSIX no group or other bits and owned by the effective user; on Windows owned by one of those three, with a protected access list that grants nobody else. A symbolic link or a junction is refused. |
 | `S5_DIAGNOSTICS_RUN_ID` | Names the run in every manifest, so the incidents of the server and the client of one test can be matched. At most 256 bytes; a new UUID by default. |
+| `S5_DIAGNOSTICS_READ_WAITS` | `1` saves individual reads that returned data after at least 100 ms. The default keeps periodic reads and the per-sample maximum. |
 | `S5_DIAGNOSTICS_TRACE` | `1` also keeps a flight recorder of the Go execution trace and saves its last 30 seconds with each incident. Up to 32 MiB more memory. |
 
 The recorder starts in the background after the logging is set up. It writes `Latency diagnostics are on` or, if the directory cannot be used, `Latency diagnostics are off` with the reason; forwarding goes on either way.
@@ -265,7 +447,7 @@ The client's UDP socket of a native path is not a flow of its own: the verified 
 
 For each flow the recorder keeps:
 
-- **stage records**: one read and one write in 512, and every write that took 25 ms or more. A read waits for the peer, so a long read is not recorded on its own; the longest read between two samples goes into the next socket sample instead. On the client an outer flow that carried an accepted CONNECT also has the stage record of its setup;
+- **stage records** include one read and one write in 512, all writes of at least 25 ms and optionally [individual read waits](#tcp-read-waits). The longest read between two samples goes into the next socket sample. On the client an outer flow that carried an accepted CONNECT also has the stage record of its setup.
 - **socket samples**: the kernel's counters at the open, every 500 ms, and at the close;
 - **queue records**, for an outer flow with a native UDP association: its queue every 500 ms, right after the socket sample;
 - **native path records**, on the client, for an outer flow with a native UDP association: the changes of the path and the round trips of its probes;
@@ -294,9 +476,48 @@ The setup of a CONNECT is recorded when the server's reply comes, so it began `d
 The native path of an association and the samples of its tunnel are read side by side:
 
 - `rtt_ns` of a `native_probe` is the round trip of the client's datagrams to the server's native port and back, or less on a path whose round trip is longer than the time between two probes (see Limits); `rtt_us` of the socket sample is the kernel's round trip of the tunnel's TCP connection to the same server. A `rtt_ns` that grows while `rtt_us` stays means the delay arose on the UDP path or in the handling of the probes, not on the path of the tunnel's connection;
-- a recorded probe went out `rtt_ns` before its `elapsed_ns`. The probes of a busy association, one with a datagram either way in the last 2 s or with a probe unanswered, go out every 400–600 ms, those of an idle one every 10–20 s. While the path is up and the association busy, more than 600 ms between the sending of two recorded probes means probes in between whose answers were lost or came while the next probe was out, and then for 10 s after the last of them no round trip is recorded but the first of the association and that of the echo of a new route;
-- `lost` is the moment the client stopped sending datagrams natively, after `unanswered_probes` probes in a row went unanswered over at least a second, and `restored` the first answer after it; the probes in between go every 1 s, then 2, 4 and 8, then every 10 s. Between the two the datagrams travel in `0x83` frames on the tunnel's socket: their waits are those of the queue (`frame_wait_max_ns`, `queued_frames`) and of the socket (`not_sent_bytes`, `slow` writes) above;
+- a recorded probe went out `rtt_ns` before its `elapsed_ns`. Idle probes go out every 10–20 s. With a datagram in either direction in the last 2 s or an unanswered probe, the usual interval is 400–600 ms. A measured low-RTT route can retry a missing reply after 325–375 ms. A pause in frequent incoming traffic on a stable route can bring the first two checks forward to 125 ms of silence and another 125 ms later. A single missing reply cannot trigger fallback. Ambiguous replies suppress ordinary round-trip records for 10 s, with exceptions for the first measurement and the echo on a new route.
+- `lost` marks at least three unanswered probes spanning at least a second. The association can already be using the tunnel after two overdue probes and 400 ms without verified native packets. During this fallback an active stream on a previously stable route can probe every 250 ms. After `lost`, retry delays double from 1 s (250 ms for that stream) to 2 s during active traffic or 10 s when idle. `restored` marks the first subsequent probe reply. Inspect `frame_wait_max_ns`, `queued_frames`, `not_sent_bytes` and slow writes for delays on the fallback stream.
 - `moved` is the moment the server answered on the socket of a faster route the client found: `rtt_before_ns` is the shortest recent round trip of the route the association left, `rtt_after_ns` the round trip the candidate measured, `candidate` its number. From the candidate's win until then, about the round trip of each route, the datagrams travel in `0x83` frames, as between `lost` and `restored`. The `native_probe` records after it are the new route's. The new socket's addresses are not recorded: in a packet capture it is the native socket of the association with the other source port.
+
+### TCP read waits
+
+For a short capture of an intermittent stall, set `S5_DIAGNOSTICS_DIR` and
+`S5_DIAGNOSTICS_READ_WAITS=1` before starting the process. Check the startup
+log for `read_waits=true`. While the connection is still open, mark an
+[incident](#incidents) as soon as the symptom appears. Wait for the manifest.
+Keep both files private. They include connection addresses.
+
+```sh
+python3 scripts/read_waits.py /private/diag/ID.manifest.json --min-ms 100 --limit 20
+```
+
+The script reads the matching events file offline. Its JSON summary uses local
+flow numbers and times and excludes addresses and run names. Use `--flow 2`
+to select a single recorded flow. A wait starts when the relay calls Read and
+ends when it returns bytes. Compare `end_utc` with frame times on the same host.
+Use `start_ms` and `end_ms` for intervals within one process.
+
+- On the client, `application` waits for the local sender, which may itself be
+  a proxy such as Mihomo. On the server, `target` waits for the destination.
+  An `outer` read waits for tunnel bytes, including setup and framing.
+- `overlapping_slow_writes` counts completed slow writes overlapping the wait on
+  the indicated flow and its tunnel. `outer_tcp` gives the actual enclosing
+  sample times, RTT at both ends and counter changes across that wider interval.
+  A missing or distant sample, a counter reset or an unavailable counter yields
+  `null`. These samples can include traffic outside the wait.
+- A long read is normal on an idle connection. Scheduling, flow control and
+  network delays can all extend it. A wait alone cannot identify packet loss
+  or a stalled game. It never triggers an incident. Additional records can
+  shorten the history that fits in the ring. Check omitted flows, lost records,
+  truncation and early shutdown before interpreting an empty report.
+
+On isolated Linux loopback with two-way traffic through an obfs tunnel,
+a 712 ms pause in application sends produced a 712.5 ms client application
+read and a 712.5 ms server outer read. A 219 ms pause in destination sends
+produced a 219.5 ms server target read and a 219.5 ms client outer read.
+Neither surrounding TCP interval recorded retransmitted bytes. Traffic
+continued in the opposite direction during each pause.
 
 ### Incidents
 
@@ -326,7 +547,7 @@ A file ending in `.partial` is an incident the process did not finish: it was ki
 
 The directory may hold up to 256 MiB, and the recorder leaves at least 256 MiB free on the volume. One events or trace file takes at most 64 MiB. When an incident needs room, the oldest incident that may go is removed with all its files: an automatic incident, by its trigger, or the files of one without a manifest, such as `.partial` files, by when they were last written. A manual incident is never removed, nor the automatic incident it took over, nor what the process is still writing, nor an incident whose manifest cannot be read. The budget counts the files directly in the directory: a subdirectory is neither counted nor touched. When nothing is left to remove, the recorder stops with one line in the log, `Latency diagnostics stopped`, and forwarding goes on. An incident that reaches its share of the budget ends early and its manifest says `truncated`.
 
-In memory the recorder keeps a ring of 32 768 records of 64 bytes, 2 MiB. Socket samples (about 150 bytes each), queue records (64 bytes each), the addresses of a verified native path (about 100 bytes, once per association) and runtime samples (about 3 KiB each) come on top; a setup, a change of a native path and a probe's round trip take a record of the ring and nothing more. With the most there can be, 32 outer flows each with its queue, the keepalives of a native path and a related flow, two minutes without traffic are about 23 800 records, under three quarters of the ring, with about 2.1 MiB of socket samples, 0.5 MiB of queue records and 0.7 MiB of runtime samples. A busy native association adds the round trips of its probes, up to 300 in two minutes: 32 of them, each with its queue, make about 25 300 records in two minutes, which still fit the ring.
+In memory the recorder keeps a ring of 32 768 records of 64 bytes, 2 MiB. Socket samples (about 150 bytes each), queue records (64 bytes each), the addresses of a verified native path (about 100 bytes, once per association) and runtime samples (about 3 KiB each) come on top; a setup, a change of a native path and a probe's round trip take a record of the ring and nothing more. With the most there can be, 32 outer flows each with its queue, the keepalives of a native path and a related flow, two minutes without traffic are about 23 800 records, under three quarters of the ring, with about 2.1 MiB of socket samples, 0.5 MiB of queue records and 0.7 MiB of runtime samples. A busy native association at the ordinary 400 ms minimum interval adds about 300 probe records in two minutes. With 32 such associations and their queues, that gives about 25 300 records. Repeated bursts separated by silence can add a gap check after each ordinary interval. Alternating 400 ms and 125 ms intervals would give about 458 records per association and 30 400 total. These estimates exclude setup, route changes and other incident events. The manifest reports actual overwrites.
 
 ### Event schema
 
@@ -370,6 +591,21 @@ Every line has these fields:
 | `bytes_acked` | over the life of the connection | - |
 | `bytes_received`, `bytes_sent`, `bytes_retrans` | over the life of the connection | the same; `bytes_retrans` is 32 bits wide |
 | `timeout_episodes` | - | retransmit timeouts of the connection |
+| `busy_us` | time the sender was busy | - |
+| `rwnd_limited_us` | time limited by the peer's advertised window | the same, with TCP_INFO_v1 |
+| `sndbuf_limited_us` | time limited by the local send buffer | - |
+| `cwnd_limited_us` | - | time limited by congestion, including retransmit timeouts |
+| `app_limited_us` | - | time without enough application data, including idle time |
+
+These times are cumulative. Compare two samples on the same socket in the
+same run. On Linux, divide the change in `rwnd_limited_us` by the change
+in `busy_us` only when both counters are available and busy time increased.
+Discard intervals across a reset or counter wrap. Windows
+[TCP_INFO_v1](https://learn.microsoft.com/en-us/windows/win32/api/mstcpip/ns-mstcpip-tcp_info_v1)
+measures its three limits in 32-bit milliseconds, converted here to
+microseconds. Older Windows versions can still return the v0 fields.
+See the [upload measurements](../benchmarks/upload-window-2026-12-21.md)
+for an example of a slow transfer with no retransmissions.
 
 ### Manifest schema
 
@@ -383,7 +619,7 @@ Every line has these fields:
 | `window` | `first_seq`, `last_seq`, `start_elapsed_ns`, `end_elapsed_ns`, `start_utc`, `end_utc` of the records saved; `lost_before_capture` (records the ring gave up before they were saved); `shutdown_before_post_end`; `truncated` |
 | `trace` | `disabled`, `captured`, `failed`, `skipped` (an earlier incident's trace was still being written) or `writing` (the manifest was written before the trace was done, as when the process stops; a `<id>.trace` there is complete) |
 | `flows` | each flow in the records: `flow`, `leg`, `transport`, `local`, `remote`, and for a related flow `outer_flow` |
-| `limits` | every constant that shaped the records, from `sample_interval_ns` to `trace_max_bytes` |
+| `limits` | every constant that shaped the records, from `sample_interval_ns` to `trace_max_bytes`. The optional `read_wait_ns` gives the threshold for individual reads that returned bytes. |
 | `health` | since the start of the process: `overwritten` (records a full ring pushed out before their two minutes), `rejected_marker` (polls of a marker that could not be read), `rejected_while_manual`, `rejected_while_automatic`, `failed_snapshots`, `rotated_incidents`, and `selection`: `admitted`, `omitted_rate`, `omitted_active` of the outer sockets, and `evicted_closed` (flows found closed under their wrapper, related ones included) |
 | `runtime_histogram_bounds` | the bucket bounds of each runtime histogram; `null` is an open end |
 
@@ -393,13 +629,13 @@ Every line has these fields:
 - Only a CONNECT the server accepted has a `tunnel_setup`: a setup that failed, a refused CONNECT and a UDP association have none.
 - The round trip of a probe includes the server's handling of it and the time the client took to read the answer.
 - Only the echo of a new route and a probe answered alone by the client's count are recorded, and of the latter none for 10 s after a probe the client stopped waiting for, but the first of the association. A busy association that loses one probe in a hundred loses the round trips of about a fifth of its probes. An answer that comes more than 10 s after its probe can still pass for the answer to a later one.
-- A recorded round trip is never longer than the true one, and on a path whose round trip is longer than the 400–600 ms between two probes it is shorter. There the answer to a probe comes after the next one went out. Each time it comes while two or more probes are out, the 10 s start over; each time it comes while one is, it is taken for the probe sent last, and once the 10 s have passed it is recorded, short of the true round trip by one or more intervals between probes: a path of 700 ms with probes every 500 ms records 200 ms. How the round trip falls between the probes decides how many such records there are, from none after the first to one per probe. The first is short as well when the first answer came after the retry 1 s later; the echo's is exact. While the path is up an unanswered probe is followed by the next within 600 ms, so the probes sent then are never recorded above about 600 ms. Records that resume after 10 s or more without any and without a `lost`, and stay below 600 ms while the first or the echo's record before them, or the `rtt_us` of the tunnel's socket, is longer, fit such a path. A delay spike above the time between probes leaves a gap of the same kind, until 10 s after it ended, and short records if it lasts longer than 10 s.
+- A recorded round trip is never longer than the true one, and on a path whose round trip is longer than the interval between two probes it is shorter. There the answer to a probe comes after the next one went out. Each time it comes while two or more probes are out, the 10 s start over; each time it comes while one is, it is taken for the probe sent last, and once the 10 s have passed it is recorded, short of the true round trip by one or more intervals between probes: a path of 700 ms with probes every 500 ms records 200 ms. How the round trip falls between the probes decides how many such records there are, from none after the first to one per probe. The first is short as well when the first answer came after the retry 1 s later; the echo's is exact. While the path is up an unanswered probe is followed by the next within 600 ms, so the probes sent then are never recorded above about 600 ms. Records that resume after 10 s or more without any and without a `lost`, and stay below 600 ms while the first or the echo's record before them, or the `rtt_us` of the tunnel's socket, is longer, fit such a path. A delay spike above the time between probes leaves a gap of the same kind, until 10 s after it ended, and short records if it lasts longer than 10 s.
 - The server records neither the setup of a tunnel nor the native path: its native UDP associations start no incident.
 - A queue record shows the queue at the moment of its sample: a burst that comes and goes between two samples shows only in `frame_wait_max_ns` and in the drops.
 - On the client, an optimistic CONNECT whose tunnel is set up again on a fresh transport keeps its application flow tied to the flow of the first transport.
 - The first 32 outer sockets keep their slots for as long as they live, so on a busy server the recorded ones are not a sample of all of them.
 - A stage record times the call into the transport where the wrapper sits, TLS and WebSocket framing included. A write returns once the kernel took the bytes, not once the peer got them.
-- On Windows the counters are those of `SIO_TCP_INFO` version 0 (Windows 10 1703 and later); elsewhere but Linux and Windows a socket sample says `available: false`.
+- On Windows the recorder requests `SIO_TCP_INFO` version 1 and falls back to version 0 when needed. On systems other than Linux and Windows a socket sample says `available: false`.
 - On Windows the clock the durations are measured by advances in steps, about 0.5 ms on the machine this was checked on: a wait or a write shorter than a step reads as 0, so a `frame_wait_max_ns` of 0 there means a wait under a step, not none.
 - A socket's lowest round trip time only goes down, so a path that became longer for good goes on starting automatic incidents, at most one in two minutes per socket.
 - The recorder shares the process: an incident is written by the same process whose latency it records.

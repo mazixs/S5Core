@@ -185,6 +185,9 @@ func percentile(sorted []time.Duration, p float64) time.Duration {
 // does not wait for a reply before sending the next packet: a flow that stops
 // on every loss would measure the loss, not what the tunnel does with it.
 func probe(s settings) (results, error) {
+	if s.count <= 0 || s.timeout <= 0 || s.interval < 0 || s.size > 65507 {
+		return results{}, errors.New("need positive count and timeout, nonnegative interval and size at most 65507")
+	}
 	dst, err := net.ResolveUDPAddr("udp", s.target)
 	if err != nil {
 		return results{}, fmt.Errorf("resolve %s: %w", s.target, err)
@@ -208,6 +211,8 @@ func probe(s settings) (results, error) {
 	}
 	arrivals := make(chan arrival, s.count)
 	readErr := make(chan error, 1)
+	done := make(chan struct{})
+	defer close(done)
 
 	go func() {
 		buf := make([]byte, 65535)
@@ -217,10 +222,14 @@ func probe(s settings) (results, error) {
 				readErr <- err
 				return
 			}
-			if n < 12 {
+			if n != s.size {
 				continue
 			}
-			arrivals <- arrival{seq: binary.BigEndian.Uint32(buf[0:4]), when: time.Now()}
+			select {
+			case arrivals <- arrival{seq: binary.BigEndian.Uint32(buf[0:4]), when: time.Now()}:
+			case <-done:
+				return
+			}
 		}
 	}()
 
@@ -249,11 +258,14 @@ collect:
 	for len(seen) < s.count {
 		select {
 		case a := <-arrivals:
-			if int(a.seq) >= s.count || seen[a.seq] {
+			if uint64(a.seq) >= uint64(s.count) || seen[a.seq] {
+				continue
+			}
+			d := a.when.Sub(sentAt[a.seq])
+			if d < 0 || d > s.timeout {
 				continue
 			}
 			seen[a.seq] = true
-			d := a.when.Sub(sentAt[a.seq])
 			rtt = append(rtt, d)
 			// RFC 3550's jitter estimate: the smoothed difference between the
 			// gaps at the sender and the gaps at the receiver. A tunnel that
@@ -314,12 +326,13 @@ func openPath(s settings, dst *net.UDPAddr) (send func([]byte) (int, error), rec
 		return max(0, n-len(header)), err
 	}
 	recv = func(b []byte) (int, error) {
-		buf := make([]byte, len(b)+len(header)+32)
-		n, err := c.Read(buf)
+		// Both readers supply space for an entire UDP datagram. Strip the
+		// relay header in place, avoiding a 64 KiB allocation per reply.
+		n, err := c.Read(b)
 		if err != nil {
 			return 0, err
 		}
-		body, err := stripUDPHeader(buf[:n])
+		body, err := stripUDPHeader(b[:n])
 		if err != nil {
 			return 0, err
 		}
@@ -357,9 +370,9 @@ func associate(proxy string, timeout time.Duration) (net.Conn, *net.UDPAddr, err
 		_ = c.Close()
 		return nil, nil, fmt.Errorf("greeting reply: %w", err)
 	}
-	if greeting[1] != 0x00 {
+	if greeting[0] != 0x05 || greeting[1] != 0x00 {
 		_ = c.Close()
-		return nil, nil, fmt.Errorf("proxy wants authentication method %#x", greeting[1])
+		return nil, nil, fmt.Errorf("unexpected SOCKS greeting %x", greeting)
 	}
 
 	// ASSOCIATE with an unspecified source: the application does not know
@@ -374,6 +387,10 @@ func associate(proxy string, timeout time.Duration) (net.Conn, *net.UDPAddr, err
 	if _, err := io.ReadFull(c, head); err != nil {
 		_ = c.Close()
 		return nil, nil, fmt.Errorf("associate reply: %w", err)
+	}
+	if head[0] != 0x05 || head[2] != 0 {
+		_ = c.Close()
+		return nil, nil, errors.New("invalid SOCKS associate reply header")
 	}
 	if head[1] != 0x00 {
 		_ = c.Close()
@@ -402,6 +419,10 @@ func associate(proxy string, timeout time.Duration) (net.Conn, *net.UDPAddr, err
 			_ = c.Close()
 			return nil, nil, err
 		}
+		if l[0] == 0 {
+			_ = c.Close()
+			return nil, nil, errors.New("empty relay name")
+		}
 		name := make([]byte, l[0])
 		if _, err := io.ReadFull(c, name); err != nil {
 			_ = c.Close()
@@ -419,6 +440,10 @@ func associate(proxy string, timeout time.Duration) (net.Conn, *net.UDPAddr, err
 		return nil, nil, err
 	}
 
+	if port == [2]byte{} {
+		_ = c.Close()
+		return nil, nil, errors.New("zero relay port")
+	}
 	// The proxy may answer with an unspecified address, which means "the one
 	// you are already talking to".
 	if host == "0.0.0.0" || host == "::" {
@@ -453,21 +478,25 @@ func udpHeader(dst *net.UDPAddr) []byte {
 }
 
 func stripUDPHeader(b []byte) ([]byte, error) {
-	if len(b) < 10 {
-		return nil, fmt.Errorf("datagram shorter than a header: %d bytes", len(b))
+	if len(b) < 5 || b[0] != 0 || b[1] != 0 || b[2] != 0 {
+		return nil, errors.New("invalid or fragmented SOCKS datagram")
 	}
+	var size int
 	switch b[3] {
 	case 0x01:
-		return b[10:], nil
+		size = 10
 	case 0x04:
-		return b[22:], nil
+		size = 22
 	case 0x03:
-		l := int(b[4])
-		if len(b) < 7+l {
-			return nil, fmt.Errorf("datagram shorter than its declared name: %d bytes", len(b))
+		if b[4] == 0 {
+			return nil, errors.New("empty datagram source name")
 		}
-		return b[7+l:], nil
+		size = 7 + int(b[4])
 	default:
 		return nil, fmt.Errorf("datagram has address type %#x", b[3])
 	}
+	if len(b) < size {
+		return nil, fmt.Errorf("datagram shorter than its header: %d bytes", len(b))
+	}
+	return b[size:], nil
 }

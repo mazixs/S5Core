@@ -40,6 +40,10 @@ func SelfSigned(ip net.IP) (tls.Certificate, *x509.CertPool, string) {
 
 // Sink reads an upload to the end and answers with its length.
 func Sink(w http.ResponseWriter, r *http.Request) {
-	n, _ := io.Copy(io.Discard, r.Body)
+	n, err := io.Copy(io.Discard, r.Body)
+	if err != nil {
+		http.Error(w, "incomplete upload", http.StatusBadRequest)
+		return
+	}
 	_, _ = w.Write([]byte(strconv.FormatInt(n, 10)))
 }

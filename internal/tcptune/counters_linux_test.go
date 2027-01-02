@@ -14,7 +14,7 @@ import (
 const linuxCounters = CounterRTT | CounterRTTVar | CounterMinRTT | CounterRTO | CounterSinceData |
 	CounterSinceAck | CounterState | CounterRetransmits | CounterUnacked | CounterTotalRetrans |
 	CounterCongestionWindow | CounterNotSentBytes | CounterBytesAcked | CounterBytesReceived |
-	CounterBytesSent | CounterBytesRetrans
+	CounterBytesSent | CounterBytesRetrans | CounterBusyTime | CounterReceiveWindowLimited | CounterSendBufferLimited
 
 func TestCountersOfALiveSocket(t *testing.T) {
 	c, s := tcpPair(t)
@@ -80,6 +80,7 @@ func TestATruncatedTCPInfoSetsOnlyTheFieldsItReaches(t *testing.T) {
 	end := func(off, size uintptr) uint32 { return uint32(off + size) }
 	base := CounterRTT | CounterRTO | CounterSinceData | CounterSinceAck | CounterState | CounterRetransmits | CounterUnacked
 	old := base | CounterRTTVar | CounterCongestionWindow | CounterTotalRetrans
+	beforeTimers := old | CounterBytesAcked | CounterBytesReceived | CounterNotSentBytes | CounterMinRTT
 	for _, tc := range []struct {
 		name string
 		n    uint32
@@ -89,7 +90,10 @@ func TestATruncatedTCPInfoSetsOnlyTheFieldsItReaches(t *testing.T) {
 		{"ends at tcpi_rtt", infoBaseLen, base},
 		{"before tcpi_bytes_acked", uint32(unsafe.Offsetof(ti.Bytes_acked)), old},
 		{"ends at tcpi_bytes_received", end(unsafe.Offsetof(ti.Bytes_received), unsafe.Sizeof(ti.Bytes_received)), old | CounterBytesAcked | CounterBytesReceived},
-		{"ends at tcpi_min_rtt", end(unsafe.Offsetof(ti.Min_rtt), unsafe.Sizeof(ti.Min_rtt)), old | CounterBytesAcked | CounterBytesReceived | CounterNotSentBytes | CounterMinRTT},
+		{"ends at tcpi_min_rtt", end(unsafe.Offsetof(ti.Min_rtt), unsafe.Sizeof(ti.Min_rtt)), beforeTimers},
+		{"short busy time", end(unsafe.Offsetof(ti.Busy_time), unsafe.Sizeof(ti.Busy_time)) - 1, beforeTimers},
+		{"short receive window time", end(unsafe.Offsetof(ti.Rwnd_limited), unsafe.Sizeof(ti.Rwnd_limited)) - 1, beforeTimers | CounterBusyTime},
+		{"short send buffer time", end(unsafe.Offsetof(ti.Sndbuf_limited), unsafe.Sizeof(ti.Sndbuf_limited)) - 1, beforeTimers | CounterBusyTime | CounterReceiveWindowLimited},
 		{"one byte short of tcpi_bytes_retrans", end(unsafe.Offsetof(ti.Bytes_retrans), unsafe.Sizeof(ti.Bytes_retrans)) - 1, linuxCounters &^ CounterBytesRetrans},
 		{"ends at tcpi_snd_wnd", end(unsafe.Offsetof(ti.Snd_wnd), unsafe.Sizeof(ti.Snd_wnd)), linuxCounters | CounterSendWindow},
 	} {
@@ -111,6 +115,7 @@ func TestDecodeCountersMapsEveryField(t *testing.T) {
 		Last_ack_recv: 40, Rtt: 5000, Rttvar: 2500, Snd_cwnd: 10, Total_retrans: 3,
 		Bytes_acked: 100, Bytes_received: 200, Notsent_bytes: 300, Min_rtt: 4000,
 		Bytes_sent: 400, Bytes_retrans: 50, Snd_wnd: 65535, Rcv_wnd: 65000,
+		Busy_time: 1 << 40, Rwnd_limited: 321, Sndbuf_limited: 44,
 	}
 	got, ok := decodeCounters(&ti, uint32(unsafe.Sizeof(ti)))
 	want := Counters{
@@ -118,6 +123,7 @@ func TestDecodeCountersMapsEveryField(t *testing.T) {
 		RTT: 5 * time.Millisecond, RTTVar: 2500 * time.Microsecond, MinRTT: 4 * time.Millisecond,
 		RTO: 204 * time.Millisecond, SinceData: 30 * time.Millisecond, SinceAck: 40 * time.Millisecond,
 		BytesAcked: 100, BytesReceived: 200, BytesSent: 400, BytesRetrans: 50,
+		BusyMicros: 1 << 40, ReceiveWindowLimitedMicros: 321, SendBufferLimitedMicros: 44,
 		Unacked: 2, TotalRetrans: 3, CongestionWindow: 10, NotSentBytes: 300,
 		SendWindow: 65535, ReceiveWindow: 65000, Retransmits: 1, State: StateEstablished,
 	}

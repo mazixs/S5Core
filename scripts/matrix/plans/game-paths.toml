@@ -1,0 +1,79 @@
+# Compare automatic recovery against a stream-only control on the same build.
+name = "game-paths"
+description = "Native UDP and stream fallback on a clean link, during an outage and under load"
+base = "stream"
+candidate = "native"
+
+[defaults]
+auth = "none"
+scale = 0.01666667
+scenario_timeout = "95s"
+hang_grace = "15s"
+settle = "2s"
+retries = 0
+sample_s = 5
+
+[variants.native]
+ref = "worktree"
+title = "Normal native UDP"
+env = { server = { UDP_PORT = "41443" }, client = { UDP_NATIVE = "true", LOG_LEVEL = "info" } }
+
+[variants.stream]
+ref = "worktree"
+title = "UDP over TCP"
+env = { server = { UDP_PORT = "41443" }, client = { UDP_NATIVE = "false", LOG_LEVEL = "info" } }
+
+[variants.stable]
+ref = "worktree"
+title = "Native UDP without route search"
+env = { server = { UDP_PORT = "41443" }, client = { UDP_NATIVE = "true", UDP_NATIVE_ROUTE_CANDIDATES = "0", LOG_LEVEL = "info" } }
+
+[[series]]
+name = "steady"
+network = { rtt_ms = 50, loss_pct = 0 }
+transports = ["obfs"]
+compare = []
+group = "ticks"
+only = ["=game/64hz-200b"]
+
+[[series]]
+name = "blackout"
+# Only 0x84 has a UDP path to interrupt. Keep the stream control in the other series.
+variants = ["native", "stable"]
+network = { rtt_ms = 50, udp_blackout_after_s = 10, udp_blackout_for_s = 12 }
+transports = ["obfs"]
+compare = []
+group = "outage"
+only = ["=game/64hz-200b"]
+
+[[series]]
+name = "jitter"
+network = { rtt_ms = 50, loss_pct = 0, delay_jitter_ms = 8 }
+transports = ["obfs"]
+compare = []
+group = "ticks"
+only = ["=game/64hz-200b"]
+
+[[series]]
+name = "spikes"
+network = { rtt_ms = 50, loss_pct = 0, delay_spike_ms = 100, delay_spike_len_ms = 500, delay_spike_pct = 3 }
+transports = ["obfs"]
+compare = []
+group = "ticks"
+only = ["=game/64hz-200b"]
+
+[[series]]
+name = "fifo256"
+network = { rtt_ms = 50, uplink_mbit = 3, queue_kb = 256, queue = "fifo" }
+transports = ["obfs"]
+compare = []
+group = "load"
+only = ["=game/64hz-200b-upload"]
+
+[[series]]
+name = "wake"
+network = { rtt_ms = 50, wake_delay_ms = 260 }
+transports = ["obfs"]
+compare = []
+group = "load"
+only = ["=game/64hz-200b-wake"]

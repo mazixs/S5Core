@@ -78,78 +78,54 @@ func TestATunnelDiesOnADayOfClockSkew(t *testing.T) {
 	}
 }
 
-// The refusal must be indistinguishable from the one a wrong PSK gets. A
-// server that refused at the prologue would answer a stale replay faster
-// than it answers a wrong payload, and that difference is measurable from
-// outside.
-//
-// What a server actually does with a key it cannot use is unmask a length
-// that is now a random 16-bit number and wait for bytes that never come. So
-// the check is not "the reason is decrypt_fail" - it is that the reasons a
-// skewed clock produces are the reasons a wrong PSK produces, and nothing
-// else.
+// Both cases must reject every connection without delivering a payload or
+// sending a reply. The precise local frame error can vary across connections.
+// Two finite samples need not contain the same set of diagnostic labels.
 func TestAClockSkewIsRefusedLikeAWrongKey(t *testing.T) {
-	const rounds = 8
-	skewed := refusalReasons(t, rounds, func(base time.Time) (Config, Config) {
-		psk := bytes.Repeat([]byte("k"), 32)
-		return Config{PSK: psk, Scheme: &veil.Clocked{Now: func() time.Time { return base.Add(25 * time.Hour) }}},
-			Config{PSK: psk, Scheme: &veil.Clocked{Now: func() time.Time { return base }}}
-	})
-	wrongKey := refusalReasons(t, rounds, func(base time.Time) (Config, Config) {
-		clock := &veil.Clocked{Now: func() time.Time { return base }}
-		return Config{PSK: bytes.Repeat([]byte("k"), 32), Scheme: clock},
-			Config{PSK: bytes.Repeat([]byte("j"), 32), Scheme: clock}
-	})
-
-	for reason := range skewed {
-		if !wrongKey[reason] {
-			t.Errorf("a skewed clock is refused with reason %q, which a wrong PSK never produces - that is a distinguisher", reason)
-		}
-	}
-	if len(skewed) == 0 {
-		t.Error("a skewed clock was not refused at all")
+	base := time.Date(2026, 9, 19, 12, 30, 0, 0, time.UTC)
+	now := &veil.Clocked{Now: func() time.Time { return base }}
+	skewed := &veil.Clocked{Now: func() time.Time { return base.Add(25 * time.Hour) }}
+	psk := bytes.Repeat([]byte("k"), 32)
+	for _, tc := range []struct {
+		name   string
+		client Config
+	}{
+		{"skew", Config{PSK: psk, Scheme: skewed}},
+		{"wrong_key", Config{PSK: bytes.Repeat([]byte("j"), 32), Scheme: now}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for range 8 {
+				checkClockRefusal(t, tc.client, Config{PSK: psk, Scheme: now})
+			}
+		})
 	}
 }
 
-// refusalReasons opens `rounds` connections and collects the reasons the
-// server gave. The read deadline is short on purpose: the interesting case
-// is the server waiting for bytes that will never arrive, and the test has
-// no reason to wait as long as a real one would.
-func refusalReasons(t *testing.T, rounds int, configs func(base time.Time) (client, server Config)) map[FailureReason]bool {
+func checkClockRefusal(t *testing.T, clientCfg, serverCfg Config) {
 	t.Helper()
-	base := time.Date(2026, 9, 19, 12, 30, 0, 0, time.UTC)
-	seen := make(map[FailureReason]bool)
-
-	for range rounds {
-		clientCfg, serverCfg := configs(base)
-		reasons := make(chan FailureReason, 4)
-		serverCfg.OnFailure = func(fe *FrameError) { reasons <- fe.Reason }
-
-		clientConn, serverConn := net.Pipe()
-		client, err := NewClientConn(clientConn, clientCfg)
-		if err != nil {
-			t.Fatalf("client: %v", err)
-		}
-		server, err := NewServerConn(serverConn, serverCfg)
-		if err != nil {
-			t.Fatalf("server: %v", err)
-		}
-
-		go func() {
-			_, _ = client.Write([]byte("hello"))
-		}()
-		_ = server.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
-		if _, err := server.Read(make([]byte, 64)); err == nil {
-			t.Fatal("the server read a frame it has no key for")
-		}
-		select {
-		case reason := <-reasons:
-			seen[reason] = true
-		default:
-			t.Error("the server refused without recording a reason")
-		}
-		clientConn.Close()
-		serverConn.Close()
+	flight := firstFlight(t, clientCfg, []byte("hello"))
+	wire := newScriptConn(flight)
+	var reasons []FailureReason
+	serverCfg.OnFailure = func(fe *FrameError) { reasons = append(reasons, fe.Reason) }
+	serverCfg.RefuseLinger = time.Second
+	server, err := NewServerConn(wire, serverCfg)
+	if err != nil {
+		t.Fatal(err)
 	}
-	return seen
+	defer server.Close()
+	n, err := server.Read(make([]byte, 64))
+	if n != 0 || err == nil || server.(*conn).authenticated {
+		t.Fatalf("refused connection returned %d bytes, err=%v, authenticated=%t", n, err, server.(*conn).authenticated)
+	}
+	if wire.answered() != 0 || wire.consumed() != len(flight) {
+		t.Fatalf("server consumed %d/%d and answered %d bytes", wire.consumed(), len(flight), wire.answered())
+	}
+	if len(reasons) != 1 {
+		t.Fatalf("expected exactly one refusal, got %v", reasons)
+	}
+	switch reasons[0] {
+	case ReasonEOFBeforeFrame, ReasonShortFrame, ReasonDecryptFail:
+	default:
+		t.Fatalf("unexpected refusal: %q", reasons[0])
+	}
 }

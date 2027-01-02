@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "waivers": [
+    {
+      "rule": "PROD_PANIC",
+      "path": "internal/socks5/socks5.go",
+      "reason": "ServeConnContext reports a failed session to the observer and rethrows the original panic."
+    },
+    {
+      "rule": "PROD_PANIC",
+      "path": "pkg/veil/cipher.go",
+      "reason": "The fixed-size key and nonce cannot have invalid lengths. A programmer error must stop processing instead of sending an unmasked length."
+    },
+    {
+      "rule": "PROD_PANIC",
+      "path": "pkg/veil/roster.go",
+      "reason": "Failure to obtain system randomness must never produce a predictable refusal key."
+    }
+  ]
+}

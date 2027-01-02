@@ -15,9 +15,9 @@ const sourceOff sourceFamily = 0
 
 const sourceSpace = 0
 
-func askForDestination(*net.UDPConn) sourceFamily   { return sourceOff }
-func destinationOf([]byte) (netip.Addr, bool)       { return netip.Addr{}, false }
-func sourceControl(sourceFamily, netip.Addr) []byte { return nil }
+func askForDestination(*net.UDPConn) (sourceFamily, error) { return sourceOff, nil }
+func destinationOf([]byte) (netip.Addr, bool)              { return netip.Addr{}, false }
+func sourceControl(sourceFamily, netip.Addr) []byte        { return nil }
 
 func readFrom(c *net.UDPConn, b, _ []byte) (int, int, netip.AddrPort, error) {
 	n, peer, err := c.ReadFromUDPAddrPort(b)

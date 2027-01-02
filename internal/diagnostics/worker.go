@@ -20,7 +20,8 @@ const (
 	// of a test can be matched; a UUID of its own otherwise.
 	envRunID = "S5_DIAGNOSTICS_RUN_ID"
 	// envTrace set to 1 keeps a flight recorder trace for every incident.
-	envTrace = "S5_DIAGNOSTICS_TRACE"
+	envTrace     = "S5_DIAGNOSTICS_TRACE"
+	envReadWaits = "S5_DIAGNOSTICS_READ_WAITS"
 
 	runIDMaxBytes = 256
 	// stopWait bounds how long stopping waits for the worker: a file system
@@ -39,11 +40,12 @@ func StartLatency() (stop func()) {
 		return func() {}
 	}
 	runID, flight := os.Getenv(envRunID), os.Getenv(envTrace) == "1"
+	readWaits := os.Getenv(envReadWaits) == "1"
 	var mu sync.Mutex
 	var stopped bool
 	var running *recorder
 	go func() {
-		r, err := openRecorder(dir, runID, flight)
+		r, err := openRecorder(dir, runID, flight, readWaits)
 		if err != nil {
 			slog.Error("Latency diagnostics are off", "dir", dir, "error", err)
 			return
@@ -58,7 +60,7 @@ func StartLatency() (stop func()) {
 			r.close()
 			return
 		}
-		slog.Info("Latency diagnostics are on", "dir", dir, "run_id", r.runID, "trace", flight)
+		slog.Info("Latency diagnostics are on", "dir", dir, "run_id", r.runID, "trace", flight, "read_waits", readWaits)
 	}()
 	return func() {
 		mu.Lock()
@@ -74,11 +76,12 @@ func StartLatency() (stop func()) {
 
 // openRecorder makes the recorder for dir and starts its worker. dir is
 // created private, or must be private already.
-func openRecorder(dir, runID string, flight bool) (*recorder, error) {
+func openRecorder(dir, runID string, flight, readWaits bool) (*recorder, error) {
 	r, err := newDirRecorder(dir, runID, flight)
 	if err != nil {
 		return nil, err
 	}
+	r.readWaits = readWaits
 	ctx, cancel := context.WithCancel(context.Background())
 	r.cancel = cancel
 	go r.run(ctx)
@@ -182,8 +185,7 @@ func (r *recorder) giveUp(err error) {
 	current.CompareAndSwap(r, nil)
 	if p := r.pending; p != nil {
 		r.pending = nil
-		_ = p.w.Flush()
-		_ = p.f.Close()
+		err = errors.Join(err, p.w.Flush(), p.f.Close())
 		r.health.failed++
 	}
 	slog.Error("Latency diagnostics stopped", "dir", r.dir, "error", err)

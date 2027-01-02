@@ -132,7 +132,7 @@ func report(input io.Reader, output io.Writer, github bool) bool {
 	c := newCollector()
 	failed := false
 	writeFailed := false
-	print := func(format string, args ...any) {
+	writeReport := func(format string, args ...any) {
 		if _, err := fmt.Fprintf(output, format, args...); err != nil {
 			writeFailed = true
 		}
@@ -141,7 +141,7 @@ func report(input io.Reader, output io.Writer, github bool) bool {
 	for scanner.Scan() {
 		var e event
 		if err := json.Unmarshal(scanner.Bytes(), &e); err != nil {
-			print("CI_REPORT_ERROR: invalid go test JSON: %v\n", err)
+			writeReport("CI_REPORT_ERROR: invalid go test JSON: %v\n", err)
 			failed = true
 			continue
 		}
@@ -152,25 +152,25 @@ func report(input io.Reader, output io.Writer, github bool) bool {
 		// Match ordinary go test output: successful test logs stay in the
 		// JSON artifact; only failures print their diagnostic context.
 		if e.Test == "" {
-			print("%s", e.Output)
+			writeReport("%s", e.Output)
 		}
 		if f := c.add(e); f != nil {
-			print("\nCI_FAILURE %s\n%s\n", f.title, f.detail)
+			writeReport("\nCI_FAILURE %s\n%s\n", f.title, f.detail)
 			if github {
 				props := "title=" + property(f.title)
 				if f.file != "" {
 					props += ",file=" + property(f.file) + ",line=" + f.line
 				}
-				print("::error %s::%s\n", props, escape(f.detail))
+				writeReport("::error %s::%s\n", props, escape(f.detail))
 			}
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		print("CI_REPORT_ERROR: cannot read go test JSON: %v\n", err)
+		writeReport("CI_REPORT_ERROR: cannot read go test JSON: %v\n", err)
 		failed = true
 	}
 	if events == 0 {
-		print("CI_REPORT_ERROR: go test produced no JSON events\n")
+		writeReport("CI_REPORT_ERROR: go test produced no JSON events\n")
 		failed = true
 	}
 	return failed || c.failed || writeFailed

@@ -34,6 +34,11 @@ const (
 	CounterBytesSent
 	CounterBytesRetrans
 	CounterTimeoutEpisodes
+	CounterBusyTime
+	CounterReceiveWindowLimited
+	CounterSendBufferLimited
+	CounterCongestionLimited
+	CounterApplicationLimited
 )
 
 // Counters is what the latency diagnostics read about a socket: more than
@@ -51,6 +56,12 @@ type Counters struct {
 	// BytesAcked, BytesReceived, BytesSent and BytesRetrans count the life of
 	// the connection; on Windows BytesRetrans is 32 bits wide.
 	BytesAcked, BytesReceived, BytesSent, BytesRetrans uint64
+	// Cumulative sender time in microseconds. Linux distinguishes
+	// the peer's advertised window and this socket's local send buffer.
+	BusyMicros, ReceiveWindowLimitedMicros, SendBufferLimitedMicros uint64
+	// Windows reports time limited by the peer's window, congestion
+	// or a lack of application data. Its counters wrap at 2^32 ms.
+	CongestionLimitedMicros, ApplicationLimitedMicros uint64
 	// Unacked, TotalRetrans and CongestionWindow are in segments.
 	Unacked, TotalRetrans, CongestionWindow uint32
 	// CongestionWindowBytes, InFlightBytes, NotSentBytes, SendWindow and

@@ -7,15 +7,77 @@ import (
 	"errors"
 	"io"
 	"net"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/mazixs/S5Core/internal/sockerr"
+	"github.com/mazixs/S5Core/internal/socks5"
 	"github.com/mazixs/S5Core/internal/testcert"
 	"github.com/mazixs/S5Core/pkg/obfs"
 	"github.com/mazixs/S5Core/pkg/transport/ws"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
+
+// Without a journal or telemetry, an interrupted request must still reach
+// its target as a failed stream. In obfs the raw TCP FIN lacks a frame FIN.
+func TestInterruptedUploadResetsTargetWithoutTelemetry(t *testing.T) {
+	srv := startServer(t, Config{
+		Port: anyPort, ListenIP: "127.0.0.1",
+		ObfsEnabled: true, ObfsPort: anyPort, ObfsPSK: testPSK, ObfsMaxPadding: 256, ObfsMTU: 1400,
+	})
+	for _, transport := range []string{TransportPlain, TransportObfs} {
+		t.Run(transport, func(t *testing.T) {
+			ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			addr := boundAddr(srv, transport)
+			var c net.Conn
+			if transport == TransportPlain {
+				c, err = net.DialTimeout("tcp", addr, 3*time.Second)
+			} else {
+				c, err = dialObfs(t, addr)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			deadline := time.Now().Add(5 * time.Second)
+			c.SetDeadline(deadline)
+			ln.SetDeadline(deadline)
+			dest := binary.BigEndian.AppendUint16([]byte{1, 127, 0, 0, 1}, ln.Addr().(*net.TCPAddr).AddrPort().Port())
+			if code := socksOver(t, c, socks5.ConnectCommand, dest); code != 0 {
+				t.Fatalf("CONNECT code %d", code)
+			}
+			backend, err := ln.AcceptTCP()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer backend.Close()
+			backend.SetReadDeadline(deadline)
+			if _, err := c.Write([]byte("partial")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.ReadFull(backend, make([]byte, 7)); err != nil {
+				t.Fatal(err)
+			}
+			if transport == TransportPlain {
+				if err := c.(*net.TCPConn).SetLinger(0); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := c.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := backend.Read(make([]byte, 1)); !sockerr.Is(err, syscall.ECONNRESET) {
+				t.Fatalf("incomplete upload ended with %v", err)
+			}
+		})
+	}
+}
 
 // startClosingTarget answers once and then closes, which is what makes the
 // proxy try to half-close the client side.

@@ -18,6 +18,25 @@ import (
 	"github.com/mazixs/S5Core/pkg/veil"
 )
 
+func TestOverdueFallbackAfterSlowProbeWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := startLiveness(t, func(i int64) bool {
+			// Native replies stop after setup. The send at 800 ms holds
+			// the watcher beyond the 1,050 ms notification deadline.
+			if i == 4 {
+				time.Sleep(300 * time.Millisecond)
+			}
+			return i > 2
+		})
+		l.at(time.Millisecond)
+		l.client.used(l.client.clock(time.Now()))
+		l.at(1250 * time.Millisecond)
+		if got := l.signalled(); !slices.Equal(got, []time.Duration{1100 * time.Millisecond}) {
+			t.Fatalf("fallback notifications %v, want one immediately after the write", got)
+		}
+	})
+}
+
 func TestPathLossWarningsReportOnlyTheCurrentEpisodeWriteErrors(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		logs := captureLogs(t)
@@ -465,11 +484,10 @@ func (l *liveness) signalled() []time.Duration {
 // 1.2, 1.6 and 2.0 s, and at 2.4 s three are unanswered, the first of them
 // 1.2 s ago. The server is told then and again with the first retry, which
 // finds the break healed and verifies the path. Where the server's datagrams
-// stop, it is told at 2.0 s as well: the client has not heard it for a
-// second, and the answers go by TCP from there rather than from the verdict.
+// stop, the second overdue probe asks for TCP at 1.85 s, before the verdict.
 func TestThePathIsDownExactlyThreeProbesAfterItBreaks(t *testing.T) {
 	told := map[string][]time.Duration{
-		"server to client": {2 * time.Second, 2400 * time.Millisecond},
+		"server to client": {1850 * time.Millisecond, 2400 * time.Millisecond},
 		"client to server": {2400 * time.Millisecond},
 	}
 	for _, direction := range []string{"server to client", "client to server"} {
@@ -524,10 +542,9 @@ func TestThePathIsDownExactlyThreeProbesAfterItBreaks(t *testing.T) {
 // signal and turn its answers back to native, and an application that only
 // listens then hears nothing until the path is verified again. So every retry
 // of a lost path tells the server again: with the verdict at 2.4 s, with the
-// retries at 3.4, 5.4, 9.4 and 17.4 s, and with the one at 27.4 s that finds
-// the path healed. The first signal is at 2.0 s, a second after the server
-// was last heard. From there on the path is up and the server is told
-// nothing.
+// retries at 3.4, 5.4, 9.4 and 17.4 s. The first data after the outage
+// at 20.01 s wakes the active retry immediately. The first signal was
+// at 1.85 s when the second unanswered probe became overdue.
 func TestEveryRetryOfALostPathTellsTheServer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		l := startLiveness(t, nil)
@@ -538,17 +555,17 @@ func TestEveryRetryOfALostPathTellsTheServer(t *testing.T) {
 		l.path.dropDown.Store(true)
 		l.at(20 * time.Second)
 		l.path.dropDown.Store(false)
-		l.at(27400*time.Millisecond - time.Nanosecond)
+		l.at(20010*time.Millisecond - time.Nanosecond)
 		if l.client.up.Load() {
 			t.Fatal("up before the retry")
 		}
-		l.at(27400 * time.Millisecond)
+		l.at(20010 * time.Millisecond)
 		if !l.client.up.Load() {
 			t.Fatal("the retry did not verify the path")
 		}
 		l.at(time.Minute)
-		want := []time.Duration{2 * time.Second, 2400 * time.Millisecond, 3400 * time.Millisecond, 5400 * time.Millisecond,
-			9400 * time.Millisecond, 17400 * time.Millisecond, 27400 * time.Millisecond}
+		want := []time.Duration{1850 * time.Millisecond, 2400 * time.Millisecond, 3400 * time.Millisecond, 5400 * time.Millisecond,
+			9400 * time.Millisecond, 17400 * time.Millisecond, 20010 * time.Millisecond}
 		if got := l.signalled(); !slices.Equal(got, want) {
 			t.Fatalf("the server was told at %v, want %v", got, want)
 		}
@@ -823,13 +840,12 @@ func TestTrafficAfterAPauseIsProbedAtOnce(t *testing.T) {
 		l.stream(stop)
 		// The stream's first datagram lands at 5.01 s and is probed at once;
 		// the break at 5.1 s loses the probes at 5.41, 5.81 and 6.21 s. The
-		// second of them is overdue at 6.06 s, and at 6.1 s the server was
-		// last heard a second ago: the watcher wakes then to tell it, and
-		// the verdict at 6.61 s tells it again.
+		// second is overdue at 6.06 s. The watcher wakes then and
+		// signals again when it declares the path down at 6.61 s.
 		l.at(5100 * time.Millisecond)
 		l.path.dropDown.Store(true)
 		l.at(6610 * time.Millisecond)
-		if got, want := l.signalled(), []time.Duration{6100 * time.Millisecond, 6610 * time.Millisecond}; !slices.Equal(got, want) {
+		if got, want := l.signalled(), []time.Duration{6060 * time.Millisecond, 6610 * time.Millisecond}; !slices.Equal(got, want) {
 			t.Fatalf("the server was told at %v, want %v", got, want)
 		}
 	})
@@ -905,8 +921,7 @@ func TestAProbeSaysWhenTheClientHearsTheServer(t *testing.T) {
 	})
 }
 
-// A datagram too big for native is dropped and says nothing to the server:
-// the path is fine, and the answers stay where they are.
+// An oversized datagram uses TCP without signalling a native failure.
 func TestADatagramTooBigForNativeTellsTheServerNothing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		l := startLiveness(t, nil)
@@ -914,8 +929,8 @@ func TestADatagramTooBigForNativeTellsTheServerNothing(t *testing.T) {
 		defer close(stop)
 		l.stream(stop)
 		l.at(100 * time.Millisecond)
-		if got := l.client.carry(make([]byte, l.client.session.MaxPayload()+1)); got != dropped {
-			t.Fatalf("a datagram too big for native was carried (%d)", got)
+		if got := l.client.carry(make([]byte, l.client.session.MaxPayload()+1)); got != byTunnel {
+			t.Fatalf("a datagram too big for native missed TCP (%d)", got)
 		}
 		if l.client.carry([]byte("input")) != byNative {
 			t.Fatal("the next datagram did not go native")

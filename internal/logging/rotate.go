@@ -90,19 +90,33 @@ func OpenRotating(opts FileOptions) (*RotatingFile, error) {
 	return r, nil
 }
 
-func (r *RotatingFile) open() error {
-	f, err := openLogFile(r.opts.Path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, r.opts.Mode)
+// Check the opened handle as well as the path. Outside rotation can change
+// the live file, the archived source or a leftover compression target.
+func openRegularLog(path string, flags int, mode os.FileMode) (*os.File, os.FileInfo, error) {
+	var f *os.File
+	var err error
+	if flags == os.O_RDONLY {
+		f, err = os.OpenFile(path, flags|logOpenFlags, 0)
+	} else {
+		f, err = openLogFile(path, flags, mode)
+	}
 	if err != nil {
-		return fmt.Errorf("logging: %w", err)
+		return nil, nil, fmt.Errorf("logging: %w", err)
 	}
 	info, err := f.Stat()
-	if err != nil {
-		_ = f.Close()
-		return fmt.Errorf("logging: %w", err)
+	if err == nil && !info.Mode().IsRegular() {
+		err = fmt.Errorf("%s is not a regular file", path)
 	}
-	if !info.Mode().IsRegular() {
-		_ = f.Close()
-		return fmt.Errorf("logging: %s is not a regular file", r.opts.Path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("logging: %w", errors.Join(err, f.Close()))
+	}
+	return f, info, nil
+}
+
+func (r *RotatingFile) open() error {
+	f, info, err := openRegularLog(r.opts.Path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, r.opts.Mode)
+	if err != nil {
+		return err
 	}
 	r.f, r.size = f, info.Size()
 	return nil
@@ -136,9 +150,8 @@ func (r *RotatingFile) Rotate() error {
 }
 
 func (r *RotatingFile) rotateLocked() error {
-	if r.f != nil {
-		_ = r.f.Close()
-		r.f = nil
+	if err := r.closeLocked(); err != nil {
+		return errors.Join(err, r.open())
 	}
 	if r.size > 0 {
 		if err := r.archive(time.Now()); err != nil {
@@ -155,11 +168,16 @@ func (r *RotatingFile) rotateLocked() error {
 func (r *RotatingFile) Reopen() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.f != nil {
-		_ = r.f.Close()
-		r.f = nil
+	return errors.Join(r.closeLocked(), r.open())
+}
+
+func (r *RotatingFile) closeLocked() error {
+	if r.f == nil {
+		return nil
 	}
-	return r.open()
+	err := r.f.Close()
+	r.f = nil
+	return err
 }
 
 // Size is the size of the live file.
@@ -172,11 +190,7 @@ func (r *RotatingFile) Size() int64 {
 // Close closes the live file and waits for background compression.
 func (r *RotatingFile) Close() error {
 	r.mu.Lock()
-	var err error
-	if r.f != nil {
-		err = r.f.Close()
-		r.f = nil
-	}
+	err := r.closeLocked()
 	r.mu.Unlock()
 	r.background.Wait()
 	return err
@@ -277,6 +291,13 @@ func exists(path string) bool {
 // archive moves the live file aside and prunes the archive. Compression, when
 // asked for, runs in the background and prunes after itself.
 func (r *RotatingFile) archive(t time.Time) error {
+	info, err := os.Lstat(r.opts.Path)
+	if err != nil {
+		return fmt.Errorf("logging: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("logging: %s is not a regular file", r.opts.Path)
+	}
 	if err := privatefs.MkdirAll(r.archiveDir()); err != nil {
 		return fmt.Errorf("logging: %w", err)
 	}
@@ -303,13 +324,13 @@ func (r *RotatingFile) archive(t time.Time) error {
 }
 
 func gzipFile(src string, mode os.FileMode) (err error) {
-	in, err := os.Open(src)
+	in, _, err := openRegularLog(src, os.O_RDONLY, 0)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = in.Close() }()
 	tmp := src + ".gz.tmp"
-	out, err := openLogFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
+	out, _, err := openRegularLog(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
 	if err != nil {
 		return err
 	}

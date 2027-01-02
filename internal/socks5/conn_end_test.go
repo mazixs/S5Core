@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"slices"
@@ -80,6 +81,55 @@ func TestWhoEndedARelayIsAClosedName(t *testing.T) {
 		got := relayClosedBy(c.r, c.grace, c.canceled)
 		if got != c.want || !slices.Contains(ClosedBys(), got) {
 			t.Errorf("%+v grace=%v canceled=%v: %q, want %q", c.r, c.grace, c.canceled, got, c.want)
+		}
+	}
+}
+
+func TestInterruptedReadRequiresSourceEvidence(t *testing.T) {
+	read := &net.OpError{Op: "read", Err: syscall.ECONNRESET}
+	truncated := fmt.Errorf("framing: %w", &TruncatedRead{Err: read})
+	if !errors.Is(truncated, syscall.ECONNRESET) {
+		t.Fatal("lost original reset")
+	}
+	if got, ok := errors.AsType[*net.OpError](truncated); !ok || got != read {
+		t.Fatal("lost original socket error")
+	}
+	for _, tc := range []struct {
+		err  error
+		want bool
+	}{
+		{nil, false},
+		{io.EOF, false},
+		{io.ErrUnexpectedEOF, false},
+		{context.DeadlineExceeded, false},
+		{&net.OpError{Op: "read", Err: os.ErrDeadlineExceeded}, false},
+		{&net.OpError{Op: "write", Err: syscall.ECONNRESET}, false},
+		{errors.New("connection reset by peer"), false},
+		{read, true},
+		{&TruncatedRead{Err: io.ErrUnexpectedEOF}, true},
+	} {
+		if got := interruptedRead(tc.err); got != tc.want {
+			t.Errorf("%v: interruptedRead=%t, want %t", tc.err, got, tc.want)
+		}
+	}
+}
+
+func TestRelayResetOnlyKeepsKnownOperationsAndErrors(t *testing.T) {
+	for _, tc := range []struct {
+		err      error
+		op, kind string
+	}{
+		{fmt.Errorf("private backend: %w", &net.OpError{Op: "write", Err: os.NewSyscallError("send", syscall.EPIPE)}), "write", "broken_pipe"},
+		{&net.OpError{Op: "read", Err: syscall.ECONNRESET}, "read", "reset"},
+		{&net.OpError{Op: "secret.example:443", Err: io.ErrUnexpectedEOF}, "", "unexpected_eof"},
+		{&net.OpError{Op: "write", Err: errors.New("private backend")}, "write", ""},
+		{errors.New("connection reset by peer"), "", ""},
+		{io.ErrShortWrite, "", "short_write"},
+		{net.ErrClosed, "", "closed"},
+	} {
+		got := describeReset(relay.Result{ToDestination: true, Err: tc.err})
+		if got.Direction != "client_to_target" || got.Op != tc.op || got.Kind != tc.kind {
+			t.Errorf("%T: got %+v, want op %q kind %q", tc.err, got, tc.op, tc.kind)
 		}
 	}
 }

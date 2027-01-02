@@ -177,7 +177,7 @@ task Ф6-1) and where it departs from the proposal in sections 3-5.
 
 | Observation | Risk |
 |-------------|------|
-| `LOCAL_GREET` always replies "no auth required" | Local apps are not authenticated; any local process can use the tunnel. |
+| `LOCAL_GREET` selects an offered method | The default accepts anonymous access. An explicitly protected loopback listener requires local credentials and a declared UDP source port. |
 | `OBFS_DIAL` has no retry or backoff state | Single network hiccup kills the local connection. |
 | `OBFS_AUTH` does not validate server identity | PSK only; no certificate pinning or downgrade protection. |
 | `UDP_RELAY` has no MTU / fragmentation state | Oversized UDP packets (> MTU) are simply dropped by the TCP framing layer without ICMP feedback. |

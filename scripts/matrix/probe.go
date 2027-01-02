@@ -209,11 +209,26 @@ func (p *prober) httpClient(reuse bool, conns int) *http.Client {
 	return p.client(p.web("http"), reuse, conns, nil)
 }
 
+const operationLimit = 60 * time.Second
+
+// A response from a different URL cannot verify the requested transfer.
+func measurementClient(tr http.RoundTripper) *http.Client {
+	return &http.Client{Transport: tr, Timeout: operationLimit, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+}
+
 // client builds a client for w. With TLS there is no session cache, so every
 // new connection is a full handshake; setup records the SOCKS5 connect plus
 // the TLS handshake of each one.
 func (p *prober) client(w web, reuse bool, conns int, setup *sample) *http.Client {
-	tr := &http.Transport{DialContext: p.dial, DisableKeepAlives: !reuse, MaxIdleConnsPerHost: conns, ForceAttemptHTTP2: w.kind == "h2"}
+	// net/http can detach a dial from the request deadline to reuse it later.
+	tr := &http.Transport{DisableKeepAlives: !reuse, MaxIdleConnsPerHost: conns, ForceAttemptHTTP2: w.kind == "h2"}
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		ctx, cancel := context.WithTimeout(ctx, operationLimit)
+		defer cancel()
+		return p.dial(ctx, network, addr)
+	}
 	if w.kind != "http" {
 		protos := []string{"http/1.1"}
 		if w.kind == "h2" {
@@ -222,6 +237,8 @@ func (p *prober) client(w web, reuse bool, conns int, setup *sample) *http.Clien
 		host, _, _ := net.SplitHostPort(w.addr)
 		cfg := &tls.Config{RootCAs: p.o.roots, MinVersion: tls.VersionTLS13, NextProtos: protos, ServerName: host}
 		tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			ctx, cancel := context.WithTimeout(ctx, operationLimit)
+			defer cancel()
 			start := time.Now()
 			c, err := p.dial(ctx, network, addr)
 			if err != nil {
@@ -238,21 +255,26 @@ func (p *prober) client(w web, reuse bool, conns int, setup *sample) *http.Clien
 			return tc, nil
 		}
 	}
-	return &http.Client{Transport: tr, Timeout: 60 * time.Second}
+	return measurementClient(tr)
 }
 
 // get returns time to first byte and to the end of a verified body.
 func get(ctx context.Context, c *http.Client, url string, want []byte) (ttfb, total time.Duration, err error) {
 	start := time.Now()
-	var first time.Time
-	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotFirstResponseByte: func() { first = time.Now() }})
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	var first atomic.Int64
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotFirstResponseByte: func() {
+		first.CompareAndSwap(0, int64(time.Since(start)))
+	}})
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return 0, 0, err
+	}
 	resp, err := c.Do(req)
 	if err != nil {
 		return 0, 0, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(len(want))+1))
 	if err != nil {
 		return 0, 0, err
 	}
@@ -260,26 +282,31 @@ func get(ctx context.Context, c *http.Client, url string, want []byte) (ttfb, to
 	if resp.StatusCode != 200 || !bytes.Equal(body, want) {
 		return 0, 0, fmt.Errorf("status %d, %d bytes", resp.StatusCode, len(body))
 	}
-	if first.IsZero() {
-		first = time.Now()
+	ttfb = time.Duration(first.Load())
+	if ttfb == 0 {
+		ttfb = total
 	}
-	return first.Sub(start), total, nil
+	return ttfb, total, nil
 }
 
 func post(ctx context.Context, c *http.Client, url string, body []byte) (time.Duration, error) {
 	start := time.Now()
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return 0, err
+	}
 	resp, err := c.Do(req)
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	got, err := io.ReadAll(resp.Body)
+	want := strconv.Itoa(len(body))
+	got, err := io.ReadAll(io.LimitReader(resp.Body, int64(len(want))+1))
 	if err != nil {
 		return 0, err
 	}
-	if resp.StatusCode != 200 || string(got) != strconv.Itoa(len(body)) {
-		return 0, fmt.Errorf("status %d, server saw %s bytes", resp.StatusCode, got)
+	if resp.StatusCode != 200 || string(got) != want {
+		return 0, fmt.Errorf("status %d, upload of %d bytes was not confirmed", resp.StatusCode, len(body))
 	}
 	return time.Since(start), nil
 }
@@ -291,6 +318,8 @@ func (p *prober) h3(dialMs *sample) (*http.Client, *http3.Transport) {
 		TLSClientConfig: &tls.Config{RootCAs: p.o.roots, MinVersion: tls.VersionTLS13},
 		QUICConfig:      &quic.Config{MaxIdleTimeout: 60 * time.Second, KeepAlivePeriod: 10 * time.Second},
 		Dial: func(ctx context.Context, addr string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
+			ctx, cancel := context.WithTimeout(ctx, operationLimit)
+			defer cancel()
 			start := time.Now()
 			pc, err := listenPacket(ctx, p.socks)
 			if err != nil {
@@ -313,12 +342,12 @@ func (p *prober) h3(dialMs *sample) (*http.Client, *http3.Transport) {
 			return conn, nil
 		},
 	}
-	return &http.Client{Transport: tr, Timeout: 60 * time.Second}, tr
+	return measurementClient(tr), tr
 }
 
 // opCtx bounds one operation: 60 s, and never past the scenario budget.
 func (p *prober) opCtx() (context.Context, context.CancelFunc) {
-	return context.WithTimeout(p.ctx, 60*time.Second)
+	return context.WithTimeout(p.ctx, operationLimit)
 }
 
 func (p *prober) tcpConnect(n int) stats {

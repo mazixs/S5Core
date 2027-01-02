@@ -104,9 +104,27 @@ func (f Flow) NativeProbe(rtt time.Duration) {
 	}
 }
 
+type claim struct {
+	socket *socket
+	reason uint8
+}
+
+// QualitySpike requests an incident around a live anomaly on a sampled
+// connection. The worker applies its usual cooldown and disk budget.
+func (f Flow) QualitySpike() {
+	if f.s == nil || f.r.stopped.Load() {
+		return
+	}
+	f.r.mu.Lock()
+	if _, ok := f.r.sockets[f.s]; ok {
+		f.r.claims = append(f.r.claims, claim{f.s, spikeQuality})
+	}
+	f.r.mu.Unlock()
+}
+
 // push records rec on the socket while it is sampled, and with claim leaves
 // the worker the claim of an incident.
-func (f Flow) push(rec record, claim bool) {
+func (f Flow) push(rec record, lost bool) {
 	r := f.r
 	if r.stopped.Load() {
 		return
@@ -115,8 +133,8 @@ func (f Flow) push(rec record, claim bool) {
 	r.mu.Lock()
 	if _, sampled := r.sockets[f.s]; sampled {
 		r.pushLocked(rec)
-		if claim {
-			r.claims = append(r.claims, f.s)
+		if lost {
+			r.claims = append(r.claims, claim{f.s, spikeNativeLost})
 		}
 	}
 	r.mu.Unlock()

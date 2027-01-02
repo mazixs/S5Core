@@ -84,10 +84,8 @@ type Telemetry struct {
 	// is never refused because of it. No user name or address is attached.
 	AuthAccountAlerts metric.Int64Counter
 
-	// HalfCloseFailures counts connections whose write side could not be shut
-	// down, by side and transport. Half-close works over plain TCP and obfs,
-	// and does not exist over WebSocket, so this is where that difference
-	// stops being folklore and becomes a number.
+	// HalfCloseFailures counts failed write-side shutdowns by side and
+	// transport. S5Veil carries a logical half-close over WebSocket too.
 	HalfCloseFailures metric.Int64Counter
 
 	// ConnectionsRejected counts connections closed on arrival, by transport

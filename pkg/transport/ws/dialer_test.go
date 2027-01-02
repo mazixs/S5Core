@@ -1,12 +1,40 @@
 package ws
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
+	"net"
 	"net/url"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
+
+func TestPreviousHopDialNeverFallsBackToTheSystemDialer(t *testing.T) {
+	blocked := errors.New("route blocked")
+	calls := 0
+	opts := DialOpts{URL: "wss://exit.invalid/ws", ConnectTimeout: time.Second,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			calls++
+			deadline, ok := ctx.Deadline()
+			if !ok || time.Until(deadline) > time.Second || network != "tcp" || addr != "exit.invalid:443" {
+				t.Errorf("unbounded or redirected hop %s %s", network, addr)
+			}
+			return nil, blocked
+		}}
+	for _, profile := range []string{"", "chrome"} {
+		opts.TLSFingerprint = profile
+		if _, err := DialContext(t.Context(), opts); !errors.Is(err, blocked) {
+			t.Fatalf("path failure: %v", err)
+		}
+	}
+	opts.Control = func(string, string, syscall.RawConn) error { return nil }
+	if _, err := DialContext(t.Context(), opts); err == nil || calls != 2 {
+		t.Fatalf("incompatible socket policy: %v, dials %d", err, calls)
+	}
+}
 
 func TestIncompatibleTLSOptionsAreRejectedBeforeDial(t *testing.T) {
 	pins := []string{strings.Repeat("ab", 32)}

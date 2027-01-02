@@ -93,10 +93,10 @@ func TestInfoOfDoesNotAllocate(t *testing.T) {
 // tcpi_bytes_acked leaves a zero there that is not a count.
 func TestATruncatedTCPInfoLeavesBytesAckedUnknown(t *testing.T) {
 	ti := unix.TCPInfo{
-		State: StateEstablished, Retransmits: 2, Unacked: 3, Rtt: 25000,
+		State: StateEstablished, Retransmits: 2, Probes: 9, Unacked: 3, Rtt: 25000,
 		Last_data_recv: 1500, Last_ack_recv: 700, Bytes_acked: 4096,
 	}
-	base := Info{RTT: 25 * time.Millisecond, Unacked: 3, Retransmits: 2,
+	base := Info{RTT: 25 * time.Millisecond, Unacked: 3, Retransmits: 2, Probes: 9,
 		SinceData: 1500 * time.Millisecond, SinceAck: 700 * time.Millisecond, State: StateEstablished}
 	counted := base
 	counted.BytesAcked, counted.BytesAckedKnown = 4096, true

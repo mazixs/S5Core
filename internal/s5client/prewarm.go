@@ -19,32 +19,38 @@ import (
 // upgrade for wss, and nothing of the obfuscation on it. A new tunnel that
 // takes it skips the transport's round trips. Every spare the client does not
 // use is an empty connection on the wire, so the rules keep them rare and
-// without a rhythm:
-//   - a spare is ordered only by a new tunnel that comes within
-//     prewarmActivity of the one before it, so a lone tunnel after a quiet
-//     spell, and a client that polls once a minute, order nothing;
+// bound their lifetime:
+//   - a new tunnel can order a spare when it comes within
+//     prewarmActivity of the one before it. At the midpoint of the age
+//     range half of the spares would expire before a similar next gap;
+//   - a regular replacement of an active UDP association can order the same
+//     spare. A confirmed native handoff instead reserves one accepted 0x84
+//     separately, so a CONNECT cannot consume it (udp_handoff.go);
 //   - a spare that reaches its age is closed and not replaced; the age is
 //     drawn from [prewarmAgeMin, prewarmAgeMax) and stays well inside the
 //     server's 15 s handshake budget, which starts at the server's accept;
 //   - a spare is taken only by a tunnel to the same transport, address and
 //     WebSocket frame shape it was dialed for (spareKey).
 const (
-	prewarmActivity = 30 * time.Second
 	prewarmAgeMin   = 6 * time.Second
 	prewarmAgeMax   = 10 * time.Second
+	prewarmActivity = (prewarmAgeMin + prewarmAgeMax) / 2
 )
 
 type prewarmPool struct {
-	mu      sync.Mutex
-	ctx     context.Context
-	counts  *minuteCounts
-	on      bool
-	gen     uint64 // bumped by stop, so a fill that outlives it closes its conn
-	dialing bool
-	spare   *spareConn
-	lastKey string // the key of the last new tunnel
-	lastAt  stamp
-	now     func() time.Time // the wall clock: time.Now unless a test sets it
+	mu        sync.Mutex
+	ctx       context.Context
+	counts    *minuteCounts
+	on        bool
+	gen       uint64 // bumped by stop, so a fill that outlives it closes its conn
+	dialing   bool
+	spare     *spareConn
+	lastKey   string // the key of the last new tunnel
+	lastAt    stamp
+	udp       udpCadence
+	activeUDP [4]udpCadence
+	handoff   *udpHandoff
+	now       func() time.Time // the wall clock: time.Now unless a test sets it
 }
 
 // stamp is a moment by both clocks: the monotonic one stands still while a
@@ -101,11 +107,15 @@ func (p *prewarmPool) stop() {
 	p.mu.Lock()
 	p.on = false
 	p.gen++
-	p.lastKey, p.lastAt = "", stamp{}
+	p.lastKey, p.lastAt, p.udp = "", stamp{}, udpCadence{}
+	clear(p.activeUDP[:])
 	s := p.spare
 	p.spare = nil
+	h := p.handoff
+	p.handoff = nil
 	p.mu.Unlock()
 	p.discard(s)
+	h.discard()
 }
 
 // take is dialServer for a new tunnel: the spare when there is a fitting one,
@@ -128,9 +138,7 @@ func (p *prewarmPool) take(cfg clientParams) (conn net.Conn, spare bool, err err
 	}
 	if busy && !p.dialing {
 		p.dialing = true
-		spareCfg := cfg
-		spareCfg.sessionCtx = p.ctx
-		go p.fill(spareCfg, key, p.gen)
+		go p.fill(forSpare(p.ctx, cfg), key, p.gen)
 	}
 	p.mu.Unlock()
 
@@ -142,6 +150,196 @@ func (p *prewarmPool) take(cfg clientParams) (conn net.Conn, spare bool, err err
 	}
 	conn, err = dialServer(cfg)
 	return conn, false, err
+}
+
+// A spare belongs to the pool. Release references to any setup buffer
+// and the short-lived retry deadline of the request that ordered it.
+func forSpare(ctx context.Context, cfg clientParams) clientParams {
+	cfg.sessionCtx, cfg.retryDialCtx = ctx, nil
+	cfg.setup, cfg.requestSent, cfg.probeOffer = nil, nil, nil
+	cfg.localUDPPort = 0
+	return cfg
+}
+
+type udpCadence struct {
+	voice     bool
+	key       string
+	at        stamp
+	gap       time.Duration
+	estimated bool // first minute, before observing an interval
+}
+
+const (
+	udpGapTolerance  = time.Second
+	udpSampleWindow  = 2 * time.Second
+	udpSampleMinimum = 20
+)
+
+// Observe successful opens only. A short UDP lookup must not reset an
+// active stream's history.
+func (p *prewarmPool) observeUDP(cfg clientParams, stats *assocStats, native bool) func() {
+	if !cfg.Prewarm || cfg.sessionCtx == nil || cfg.via != nil || cfg.IngressRotation {
+		return func() {}
+	}
+	now := p.stamp()
+	if native {
+		ctx := cfg.sessionCtx
+		cfg = forSpare(ctx, cfg)
+		t := time.AfterFunc(udpSampleWindow, func() {
+			if ctx.Err() == nil {
+				p.recordUDP(cfg, stats, now, nil)
+			}
+		})
+		return func() { t.Stop() }
+	}
+	p.recordUDP(cfg, stats, now, &p.udp)
+	return func() {}
+}
+
+// Select under p.mu. Opens closer than the shortest supported rotation
+// belong to different streams. Prefer a predicted boundary over learning
+// a new period. Bound the history independently of the number of sockets.
+func (p *prewarmPool) cadence(key string, now stamp, voice bool) *udpCadence {
+	var learn, oldest *udpCadence
+	for i := range p.activeUDP {
+		h := &p.activeUDP[i]
+		if oldest == nil || h.at.mono.Before(oldest.at.mono) {
+			oldest = h
+		}
+		if h.key != key || h.voice != voice {
+			continue
+		}
+		gap := h.at.since(now)
+		if h.gap > 0 && gap >= h.gap-udpGapTolerance && gap <= h.gap+udpGapTolerance {
+			return h
+		}
+		if gap >= 30*time.Second && gap <= 2*time.Minute && (learn == nil || h.at.mono.After(learn.at.mono)) {
+			learn = h
+		}
+	}
+	if learn != nil {
+		return learn
+	}
+	return oldest
+}
+
+func (p *prewarmPool) recordUDP(cfg clientParams, stats *assocStats, now stamp, history *udpCadence) {
+	native := history == nil
+	opening := stats.totals()
+	sparse := native && !busyBothWays(opening)
+	if sparse && !voiceTraffic(opening, udpSampleWindow) {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.on {
+		return
+	}
+	key := spareKey(cfg)
+	voice := native && voiceTraffic(opening, udpSampleWindow)
+	if native {
+		history = p.cadence(key, now, voice)
+	}
+	prev := *history
+	gap := prev.at.since(now)
+	fresh := prev.key != key || gap > 2*time.Minute || prev.voice != voice
+	matches := prev.gap != 0 && gap-prev.gap <= udpGapTolerance && prev.gap-gap <= udpGapTolerance
+	// Sparse traffic can start a series or follow its rhythm. An unrelated
+	// short exchange must not displace a pending or learned handoff.
+	if sparse && !fresh && !matches {
+		return
+	}
+	*history = udpCadence{key: key, at: now, voice: voice}
+	if fresh {
+		if !native {
+			return
+		}
+		// The voice client in docs/plan/draft.md (Ч-39) rotates each minute.
+		// Try this once on a new stream. The next open must confirm the
+		// interval, and from then on only measured intervals matter.
+		history.gap, history.estimated = time.Minute, true
+	} else {
+		if gap < 30*time.Second {
+			return
+		}
+		history.gap = gap
+		if !matches {
+			return
+		}
+	}
+	early := history.estimated || prev.estimated
+	if early && !voiceTraffic(opening, udpSampleWindow) {
+		return
+	}
+	go p.beforeUDP(cfg.sessionCtx, forSpare(p.ctx, cfg), stats, history, *history, early)
+}
+
+func busyBothWays(t assocTotals) bool {
+	return t.sent >= udpSampleMinimum && t.received >= udpSampleMinimum
+}
+
+// The quieter end of a call may send only occasional keepalives. Require
+// at least one datagram per second there and 10–100 Hz on the busier side.
+// Check both sample windows and the average since opening. A game with
+// similar traffic can match too, at the cost of one unused reservation.
+func voiceTraffic(t assocTotals, span time.Duration) bool {
+	busy := max(t.sent, t.received)
+	return min(t.sent, t.received) >= uint64(span/time.Second) &&
+		busy >= uint64(span/(100*time.Millisecond)) && busy <= uint64(span/(10*time.Millisecond)) &&
+		t.sentBytes <= 512*t.sent && t.receivedBytes <= 512*t.received
+}
+
+func (p *prewarmPool) beforeUDP(ctx context.Context, cfg clientParams, stats *assocStats, history *udpCadence, next udpCadence, early bool) {
+	// Sample the previous two seconds just before the expected handoff.
+	// No timers or extra counters run on the packet path.
+	t := time.NewTimer(next.gap - 2*udpSampleWindow - next.at.since(p.stamp()))
+	defer t.Stop()
+	wait := func() bool {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-cfg.sessionCtx.Done():
+			return false
+		case <-t.C:
+			return true
+		}
+	}
+	if !wait() {
+		return
+	}
+	start := stats.totals()
+	t.Reset(udpSampleWindow)
+	if !wait() {
+		return
+	}
+	total := stats.totals()
+	recent := total.minus(start)
+	if early {
+		if !voiceTraffic(recent, udpSampleWindow) || !voiceTraffic(total, next.gap-udpSampleWindow) {
+			return
+		}
+	} else if !busyBothWays(recent) && (history == &p.udp || !voiceTraffic(recent, udpSampleWindow)) {
+		return
+	}
+	cfg = cfg.attempt()
+	if spareKey(cfg) != next.key {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.on || *history != next || p.lastKey != next.key ||
+		ctx.Err() != nil || next.at.since(p.stamp()) >= next.gap {
+		return
+	}
+	if history != &p.udp {
+		p.prepareUDP(ctx, cfg, next)
+		return
+	}
+	if p.spare != nil || p.dialing {
+		return
+	}
+	p.dialing = true
+	go p.fill(cfg, next.key, p.gen)
 }
 
 func (p *prewarmPool) fill(cfg clientParams, key string, gen uint64) {
@@ -169,8 +367,7 @@ func (p *prewarmPool) fill(cfg clientParams, key string, gen uint64) {
 	p.mu.Unlock()
 }
 
-// expire closes a spare that reached its age unused. Nothing replaces it:
-// only a new tunnel orders a spare.
+// expire closes an unused spare without requesting another.
 func (p *prewarmPool) expire(s *spareConn) {
 	p.mu.Lock()
 	if p.spare != s {
@@ -205,8 +402,9 @@ func (p *prewarmPool) discard(s *spareConn) {
 // reach the server (sentNothing).
 type takenSpare struct {
 	net.Conn
-	acked uint64
-	known bool
+	acked         uint64
+	known         bool
+	setupDeadline time.Time // restore after the shorter ordered-ingress greeting
 
 	mu           sync.Mutex
 	closed       bool
@@ -218,6 +416,18 @@ func newTakenSpare(c net.Conn) *takenSpare {
 	s := &takenSpare{Conn: c}
 	s.acked, s.known = bytesAcked(c)
 	return s
+}
+
+// The first reply on an idle socket proves it still reaches this ingress.
+// Restore the original absolute deadline before waiting for a destination.
+func (s *takenSpare) readGreeting(c net.Conn) (byte, error) {
+	method, err := readServerGreeting(c)
+	if err == nil && s != nil && !s.setupDeadline.IsZero() {
+		if err := c.SetDeadline(s.setupDeadline); err != nil {
+			return 0, tunnelFail(phaseConnect, "restore setup deadline: %w", err)
+		}
+	}
+	return method, err
 }
 
 // tcpInfoOf is tcptune.InfoOf; a test stands in a kernel without the count.

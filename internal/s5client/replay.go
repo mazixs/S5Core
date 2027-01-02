@@ -231,7 +231,7 @@ func readGreeting(c net.Conn) (byte, error) {
 	if !ok {
 		return readServerGreeting(c)
 	}
-	method, err := readServerGreeting(r)
+	method, err := r.spare.readGreeting(r)
 	if err != nil {
 		if err = r.failure(err); mayRetry(err) {
 			if err = r.again(err); err == nil {

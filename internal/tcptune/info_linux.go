@@ -5,6 +5,7 @@ import (
 	"syscall"
 	"unsafe"
 
+	"github.com/mazixs/S5Core/internal/socketoption"
 	"golang.org/x/sys/unix"
 )
 
@@ -32,6 +33,7 @@ func decodeInfo(ti *unix.TCPInfo, n uint32) (Info, bool) {
 		RTT:             c.RTT,
 		Unacked:         c.Unacked,
 		Retransmits:     c.Retransmits,
+		Probes:          ti.Probes,
 		SinceData:       c.SinceData,
 		SinceAck:        c.SinceAck,
 		State:           c.State,
@@ -57,7 +59,7 @@ func readTCPInfo(sc syscall.Conn, ti *unix.TCPInfo) (uint32, error) {
 	n := uint32(unsafe.Sizeof(*ti))
 	var gerr error
 	if err := raw.Control(func(fd uintptr) {
-		gerr = getsockopt(fd, unix.IPPROTO_TCP, unix.TCP_INFO, unsafe.Pointer(ti), &n)
+		gerr = socketoption.Get(fd, unix.IPPROTO_TCP, unix.TCP_INFO, unsafe.Pointer(ti), &n)
 	}); err != nil {
 		return 0, err
 	}
@@ -70,7 +72,7 @@ func readTCPInfoAny(sc syscall.Conn) (unix.TCPInfo, uint32, error) {
 	var ti unix.TCPInfo
 	n := uint32(unsafe.Sizeof(ti))
 	err := control(sc, func(fd uintptr) error {
-		return getsockopt(fd, unix.IPPROTO_TCP, unix.TCP_INFO, unsafe.Pointer(&ti), &n)
+		return socketoption.Get(fd, unix.IPPROTO_TCP, unix.TCP_INFO, unsafe.Pointer(&ti), &n)
 	})
 	return ti, n, err
 }

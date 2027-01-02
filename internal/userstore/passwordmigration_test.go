@@ -40,15 +40,46 @@ func fileMTime(t *testing.T, path string) time.Time {
 	return fi.ModTime()
 }
 
-// kdfWindow measures one Argon2id run on this machine, so a test can act
-// inside the window instead of guessing how wide it is.
-func kdfWindow(t *testing.T) time.Duration {
+// Hold the only KDF permit until Reload has changed the account. The second
+// admission proves that MigratePassword has read the old entry and unlocked
+// the store. Release the permit and let the real hash and commit run.
+func reloadDuringMigration(t *testing.T, s *Store, edited string) time.Time {
 	t.Helper()
-	start := time.Now()
-	if _, err := passwordhash.Hash("measuring what a run costs here"); err != nil {
-		t.Fatalf("hash: %v", err)
+	s.SetKDFBudget(passwordhash.MemoryBytes)
+	gate := s.kdf
+	migrated := make(chan struct{})
+	var saved time.Time
+	_, ran := gate.run(func() bool {
+		go func() {
+			defer close(migrated)
+			s.MigratePassword("alice", "old-password")
+		}()
+		deadline := time.After(5 * time.Second)
+		poll := time.NewTicker(time.Millisecond)
+		defer poll.Stop()
+		for len(gate.admitted) != 2 {
+			select {
+			case <-migrated:
+				t.Fatal("migration exited before waiting for its KDF permit")
+			case <-deadline:
+				t.Fatal("migration never reached the KDF gate")
+			case <-poll.C:
+			}
+		}
+		if err := s.Reload(edited); err != nil {
+			t.Fatalf("reload: %v", err)
+		}
+		saved = fileMTime(t, edited)
+		if len(gate.admitted) != 2 {
+			t.Fatal("migration stopped waiting before reload completed")
+		}
+		return true
+	})
+	if !ran {
+		t.Fatal("could not reserve the KDF permit")
 	}
-	return time.Since(start)
+	<-migrated
+	return saved
 }
 
 // The commit is the decision, so it is tested as one: each case is a way the
@@ -131,33 +162,13 @@ func TestAMigratedHashIsOnlyStoredForTheAccountItWasMadeFor(t *testing.T) {
 // The whole point, end to end: the operator's edit wins over a migration that
 // was already running when they made it.
 func TestAReloadDuringTheMigrationKeepsTheOperatorsPassword(t *testing.T) {
-	window := kdfWindow(t)
-
 	s := NewStore(nil)
 	if err := s.LoadFromFile(createTestFile(t, []UserAccount{plaintextAccount("alice", "old-password")})); err != nil {
 		t.Fatalf("load: %v", err)
 	}
 
-	migrated := make(chan struct{})
-	go func() {
-		defer close(migrated)
-		s.MigratePassword("alice", "old-password")
-	}()
-
-	// Land inside the window rather than at the edge of it.
-	time.Sleep(window / 4)
-	select {
-	case <-migrated:
-		t.Fatalf("the migration finished in under %s; the window this test needs to act in was not open", window/4)
-	default:
-	}
-
 	edited := createTestFile(t, []UserAccount{plaintextAccount("alice", "new-password")})
-	if err := s.Reload(edited); err != nil {
-		t.Fatalf("reload: %v", err)
-	}
-	saved := fileMTime(t, edited)
-	<-migrated
+	saved := reloadDuringMigration(t, s, edited)
 
 	acc, ok := s.Lookup("alice")
 	if !ok {
@@ -189,8 +200,6 @@ func TestAReloadDuringTheMigrationKeepsTheOperatorsPassword(t *testing.T) {
 // A migration whose account disappeared writes nothing, and the account that
 // comes back later migrates from what the file says then.
 func TestAMigrationDoesNotFollowAnAccountThatWasRemoved(t *testing.T) {
-	window := kdfWindow(t)
-
 	s := NewStore(nil)
 	if err := s.LoadFromFile(createTestFile(t, []UserAccount{
 		plaintextAccount("alice", "old-password"),
@@ -199,19 +208,8 @@ func TestAMigrationDoesNotFollowAnAccountThatWasRemoved(t *testing.T) {
 		t.Fatalf("load: %v", err)
 	}
 
-	migrated := make(chan struct{})
-	go func() {
-		defer close(migrated)
-		s.MigratePassword("alice", "old-password")
-	}()
-	time.Sleep(window / 4)
-
 	withoutAlice := createTestFile(t, []UserAccount{plaintextAccount("bob", "bobs-password")})
-	if err := s.Reload(withoutAlice); err != nil {
-		t.Fatalf("reload: %v", err)
-	}
-	saved := fileMTime(t, withoutAlice)
-	<-migrated
+	saved := reloadDuringMigration(t, s, withoutAlice)
 
 	if _, ok := s.Lookup("alice"); ok {
 		t.Fatal("the migration put back an account the operator removed")

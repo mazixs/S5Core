@@ -300,7 +300,7 @@ func TestIngressRotationRunsWithOneConfiguredAddress(t *testing.T) {
 		"WS_URL":               baseline.String(),
 		"SERVER_NAME":          working.Hostname(),
 		"WS_TLS_SESSION_CACHE": "false",
-		"CLIENT_LISTEN_ADDR":   "127.0.0.1:" + streamPort(t),
+		"CLIENT_LISTEN_ADDR":   "127.0.0.1:0",
 		"OBFS_PSK":             testPSK32,
 		"TRANSPORT":            "ws",
 		"INGRESS_CAROUSEL":     "true",
@@ -312,9 +312,15 @@ func TestIngressRotationRunsWithOneConfiguredAddress(t *testing.T) {
 		t.Fatal("single-address rotation configuration refused")
 	}
 	cfg.rootCAs = node.rootCAs
+	listener, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ListenAddr = listener.Addr().String()
+	cfg.instance = new(clientState)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- run(ctx, cfg) }()
+	go func() { done <- serve(ctx, listener, cfg, true, false) }()
 	defer func() {
 		cancel()
 		if err := <-done; err != nil {
@@ -323,15 +329,8 @@ func TestIngressRotationRunsWithOneConfiguredAddress(t *testing.T) {
 	}()
 	deadline := time.Now().Add(5 * time.Second)
 	dialer := net.Dialer{Deadline: deadline}
-	var app net.Conn
-	for time.Now().Before(deadline) {
-		app, err = dialer.DialContext(ctx, "tcp", cfg.ListenAddr)
-		if err == nil {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if app == nil {
+	app, err := dialer.DialContext(ctx, "tcp", cfg.ListenAddr)
+	if err != nil {
 		t.Fatalf("local SOCKS listener was not ready: %v", err)
 	}
 	app.SetDeadline(deadline)

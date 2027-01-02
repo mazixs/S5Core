@@ -31,7 +31,7 @@ func TestTheReportNamesTheCeilingToRaise(t *testing.T) {
 				}
 				return a
 			},
-		})), tc.got, tc.err)
+		})), tc.got, tc.err, Want)
 		if line := strings.TrimSpace(out.String()); line != tc.want {
 			t.Errorf("logged\n\t%s\nwant\n\t%s", line, tc.want)
 		}

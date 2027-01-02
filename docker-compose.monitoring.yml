@@ -1,0 +1,18 @@
+# Optional local Prometheus for the default Compose metrics port (8789).
+services:
+  prometheus:
+    image: prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=48h
+      - --storage.tsdb.retention.size=512MB
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./docs/operations/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./docs/operations/runtime.rules.yml:/etc/prometheus/runtime.rules.yml:ro
+      - s5-metrics:/prometheus
+volumes:
+  s5-metrics:

@@ -12,6 +12,9 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"testing"
 	"time"
 
@@ -169,10 +172,37 @@ func TestWSStealth_EndToEnd(t *testing.T) {
 	resp2.Body.Close()
 
 	// 3. Connect via WS + obfs + SOCKS5
-	wsConn, err := ws.Dial(ws.DialOpts{
+	verifyWSSEcho(t, ws.DialOpts{
 		URL:       wsURL,
 		TLSConfig: &tls.Config{InsecureSkipVerify: true},
-	})
+	}, echoAddr)
+}
+
+func TestWSSBehindLoopbackProxy(t *testing.T) {
+	cfg := Config{
+		Port: anyPort, ListenIP: "127.0.0.1", WSEnabled: true, WSPath: "/ws",
+		ObfsPSK: testPSK, ObfsMaxPadding: 32, ObfsMTU: 1400,
+	}
+	for _, addr := range []string{"", ":80", "0.0.0.0:80", "[::]:80", "localhost:80", "192.0.2.1:80", "[::1%lo]:80"} {
+		cfg.WSAddr = addr
+		if err := ValidateConfig(cfg); err == nil {
+			t.Errorf("allowed certificate-free listener on %q", addr)
+		}
+	}
+	cfg.WSAddr = "127.0.0.1:0"
+	srv := startServer(t, cfg)
+	target := &url.URL{Scheme: "http", Host: waitForWSAddr(t, srv)}
+	front := httptest.NewTLSServer(httputil.NewSingleHostReverseProxy(target))
+	defer front.Close()
+	verifyWSSEcho(t, ws.DialOpts{
+		URL:       "wss://" + front.Listener.Addr().String() + cfg.WSPath,
+		TLSConfig: front.Client().Transport.(*http.Transport).TLSClientConfig,
+	}, startEchoServer(t))
+}
+
+func verifyWSSEcho(t *testing.T, opts ws.DialOpts, echoAddr string) {
+	t.Helper()
+	wsConn, err := ws.Dial(opts)
 	if err != nil {
 		t.Fatalf("ws dial: %v", err)
 	}

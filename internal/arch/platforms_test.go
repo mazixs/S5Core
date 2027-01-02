@@ -22,9 +22,9 @@ import (
 // added to the release and not to the test is exactly the case that got us
 // here.
 
-var releaseBuild = regexp.MustCompile(`GOOS=(\w+)\s+GOARCH=(\w+)\s+go build`)
+var releaseBuild = regexp.MustCompile(`GOOS=(\w+)\s+GOARCH=(\w+)(?:\s+GOMIPS=(\w+))?\s+go build`)
 
-type platform struct{ goos, goarch string }
+type platform struct{ goos, goarch, gomips string }
 
 // promisedPlatforms reads the release workflow and returns the platforms it
 // builds binaries for.
@@ -39,7 +39,7 @@ func promisedPlatforms(t *testing.T) []platform {
 
 	seen := map[platform]bool{}
 	for _, m := range releaseBuild.FindAllStringSubmatch(string(body), -1) {
-		seen[platform{goos: m[1], goarch: m[2]}] = true
+		seen[platform{goos: m[1], goarch: m[2], gomips: m[3]}] = true
 	}
 	if len(seen) == 0 {
 		t.Fatalf("%s promises no binaries; either the workflow changed shape or this test stopped reading it", workflow)
@@ -53,7 +53,10 @@ func promisedPlatforms(t *testing.T) []platform {
 		if out[i].goos != out[j].goos {
 			return out[i].goos < out[j].goos
 		}
-		return out[i].goarch < out[j].goarch
+		if out[i].goarch != out[j].goarch {
+			return out[i].goarch < out[j].goarch
+		}
+		return out[i].gomips < out[j].gomips
 	})
 	return out
 }
@@ -69,19 +72,27 @@ func TestEveryPlatformTheReleasePromisesCompiles(t *testing.T) {
 	t.Logf("release promises %d platforms", len(platforms))
 
 	for _, p := range platforms {
-		t.Run(p.goos+"/"+p.goarch, func(t *testing.T) {
+		name := p.goos + "/" + p.goarch
+		if p.gomips != "" {
+			name += "/" + p.gomips
+		}
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			cmd := exec.Command("go", "build", "-o", os.DevNull, "./cmd/...")
 			cmd.Dir = filepath.Join("..", "..")
-			cmd.Env = append(os.Environ(),
+			env := append(os.Environ(),
 				"GOOS="+p.goos,
 				"GOARCH="+p.goarch,
 				"CGO_ENABLED=0",
 			)
+			if p.gomips != "" {
+				env = append(env, "GOMIPS="+p.gomips)
+			}
+			cmd.Env = env
 			out, err := cmd.CombinedOutput()
 			if err != nil {
-				t.Fatalf("the release workflow builds %s/%s, but it does not compile:\n%s",
-					p.goos, p.goarch, strings.TrimSpace(string(out)))
+				t.Fatalf("the release workflow builds %s, but it does not compile:\n%s",
+					name, strings.TrimSpace(string(out)))
 			}
 		})
 	}

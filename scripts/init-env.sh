@@ -47,3 +47,4 @@ if ! ln "$tmp_dir/client" .env.client; then
 fi
 printf 'Created .env and .env.client (mode 600). Secrets were not printed.\n'
 printf 'Server: docker compose up -d\nClient: securely copy .env.client to the client machine.\n'
+printf 'With a profile-aware client: s5client --profile .env.client\n'

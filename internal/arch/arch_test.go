@@ -101,9 +101,18 @@ var rules = []rule{
 		},
 	},
 	{
+		pkg: module + "/internal/socketoption",
+		why: "the Linux getsockopt wrappers are shared by both transports and must remain independent",
+		forbidden: []string{
+			module + "/internal/",
+			module + "/pkg/",
+		},
+	},
+	{
 		pkg: module + "/internal/tcptune",
-		why: "socket tuning is reached through wrappers it knows only by " +
-			"NetConn and Unwrap, so it may depend on nothing of ours",
+		why: "socket tuning may depend only on raw socket operations",
+		// Read TCP_INFO through the same syscall on every Linux architecture.
+		allowed: []string{module + "/internal/socketoption"},
 		forbidden: []string{
 			module + "/internal/",
 			module + "/pkg/",
@@ -149,18 +158,20 @@ var rules = []rule{
 		},
 		// It reads the kernel's counters through internal/tcptune, makes its
 		// directory private through internal/privatefs and names the build in
-		// its manifests by internal/buildinfo; none of the three depends on
-		// anything of ours.
+		// its manifests by internal/buildinfo. TCP_INFO uses the shared
+		// getsockopt wrapper on Linux.
 		allowed: []string{
 			module + "/internal/tcptune",
+			module + "/internal/socketoption",
 			module + "/internal/privatefs",
 			module + "/internal/buildinfo",
 		},
 	},
 	{
 		pkg: module + "/internal/udpbuf",
-		why: "the codec, the native path and the client open UDP sockets " +
-			"through it, so it may depend on nothing of ours",
+		why: "shared UDP sockets may depend only on raw socket operations",
+		// SO_MEMINFO needs the same syscall wrapper as TCP_INFO.
+		allowed: []string{module + "/internal/socketoption"},
 		forbidden: []string{
 			module + "/internal/",
 			module + "/pkg/",

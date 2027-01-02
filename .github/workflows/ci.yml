@@ -17,7 +17,7 @@ jobs:
   checks:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    container: golang:1.27.4@sha256:5e8afd493a7124a8586e134d9b532731161d4b9becf9dee5a5956b107426f93d
+    container: golang:1.27.5@sha256:3e9fdd830830e9c6005d172aefd8a14aa1fd193c9975c6cb244b7810173f6d1a
 
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -35,7 +35,7 @@ jobs:
       uses: docker://prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
       with:
         entrypoint: /bin/sh
-        args: -c "promtool check rules docs/operations/runtime.rules.yml && promtool test rules docs/operations/runtime.rules.test.yml"
+        args: -c "promtool check config docs/operations/prometheus.yml && promtool check rules docs/operations/runtime.rules.yml && promtool test rules docs/operations/runtime.rules.test.yml"
 
     - name: Upload coverage and test diagnostics
       if: always()

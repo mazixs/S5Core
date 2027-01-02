@@ -7,8 +7,7 @@
 Reads the files it is given, rotated .gz included, and never touches the network. The fields are the closed
 set of pkg/s5server/journal.go: a line with others, or with no JSON at all, is counted at the end of the report
 and does not stop it. The journal holds no client address and no key, and the report adds none; the client log
-is read for the conn id, the close reason, the time and the duration only, and the service log for its
-silent_burst lines only.
+is read for close and link quality records. The service log supplies silent_burst and link_quality.
 """
 
 import argparse
@@ -30,12 +29,19 @@ MSK = timezone(timedelta(hours=3))
 
 # journalFields of pkg/s5server/journal_test.go; the release gate checks that
 # the parser's closed schema covers the journal produced by the server.
-KNOWN_FIELDS = frozenset("""
+QUALITY_NUMBERS = frozenset("""
+window_ms samples rtt_ms baseline_ms rtt_min_ms rtt_avg_ms rtt_max_ms jitter_ms jitter_max_ms
+stall_ms retransmits retrans_bytes rto_events up_packets down_packets path_fallbacks overdue_probes probe_wait_ms
+""".split())
+TUNNEL_COUNTS = frozenset(("tunnel_drops", "tunnel_queue_drops", "tunnel_age_drops", "native_incomplete_pairs"))
+KNOWN_FIELDS = QUALITY_NUMBERS | TUNNEL_COUNTS | frozenset("""
+leg reason
 time level msg event seq boot version go_version pid transports session_log prev_unclean uptime_s conns open
 reload failed dropped conn account auth transport client cmd dst_net dst_port dst_kind result stage end
+relay_direction relay_op relay_error
 server_timeouts resets dial_ms dial_tries dial_backups dial_backup_won first_byte_ms dur_ms up down dgram_up
-dgram_down rotations answered native_up native_down path_moves tunnel_drops native_lost native_late assocs
-rcvbuf_drops tcp_rtt_ms tcp_unacked tcp_retransmits tcp_since_data_ms tcp_since_ack_ms
+dgram_down rotations answered native_up native_down path_moves native_lost native_late native_queue_drops assocs
+rcvbuf_drops tcp_rtt_ms tcp_unacked tcp_retransmits tcp_since_data_ms tcp_since_ack_ms tcp_state tcp_probes timeout_source
 udp_client_in udp_target_out udp_target_in udp_client_out udp_drops target_write_errors
 """.split())
 
@@ -44,10 +50,11 @@ PROCESS_EVENTS = ("process_start", "process_stop", "config_reload", "log_gap")
 NOTE_EVENTS = ("silent_burst", "udp_rcvbuf_drops")
 # What the minute counters count: server_timeouts is end=server_timeout, resets is end=reset.
 CLUSTER_ENDS = ("server_timeout", "reset")
-NUMERIC_FIELDS = frozenset("""
+NUMERIC_FIELDS = QUALITY_NUMBERS | TUNNEL_COUNTS | frozenset("""
 seq pid uptime_s conns open reload dropped dst_port server_timeouts resets dial_ms dial_tries dial_backups
-first_byte_ms dur_ms up down dgram_up dgram_down rotations native_up native_down path_moves tunnel_drops native_lost
-native_late assocs rcvbuf_drops tcp_rtt_ms tcp_unacked tcp_retransmits tcp_since_data_ms tcp_since_ack_ms
+first_byte_ms dur_ms up down dgram_up dgram_down rotations native_up native_down path_moves native_lost
+native_late native_queue_drops assocs rcvbuf_drops tcp_rtt_ms tcp_unacked tcp_retransmits tcp_since_data_ms tcp_since_ack_ms
+tcp_state tcp_probes
 udp_client_in udp_target_out udp_target_in udp_client_out udp_drops target_write_errors
 """.split())
 TCP_FIELDS = (("tcp_rtt_ms", "rtt, мс"), ("tcp_unacked", "unacked"), ("tcp_retransmits", "retransmits"),
@@ -240,12 +247,40 @@ def decode(raw, skipped):
 
 Closed = namedtuple("Closed", "t closed_by dur_ms")
 CLIENT_NUMBERS = frozenset(("dur_ms", "up", "down"))
+CLIENT_UDP_NUMBERS = TUNNEL_COUNTS | {"native_socket_drops", "native_lost", "native_late"}
+
+
+def tunnel_split(d):
+    """Old or incomplete rows still contribute the total, never an inferred cause."""
+    queue, age = num(d, "tunnel_queue_drops", -1), num(d, "tunnel_age_drops", -1)
+    if queue >= 0 and age >= 0 and queue + age == num(d, "tunnel_drops", -1):
+        return queue, age
+    return None
+
+
+def count_udp_close(counts, d):
+    pairs = num(d, "native_incomplete_pairs", -1)
+    if pairs >= 0:
+        counts["pair_reports"] += 1
+        counts["incomplete"] += pairs
+    total = num(d, "tunnel_drops")
+    counts["drops"] += total
+    counts["dropped"] += total > 0
+    split = tunnel_split(d)
+    if split is not None:
+        counts["split"] += 1
+        counts["queue"] += split[0]
+        counts["age"] += split[1]
+    else:
+        counts["unsplit"] += total
 
 
 class ClientLog:
-    """The "TCP Tunnel closed" lines of s5client by conn; dest, server and error are not kept."""
+    """TCP closes by conn, UDP close counters and live quality, without destination or errors."""
 
-    def __init__(self, paths):
+    def __init__(self, paths, top=20):
+        self.quality = Top(top)
+        self.udp = Counter()
         self.conns = {}
         self.files = []
         self.lines = 0
@@ -261,6 +296,29 @@ class ClientLog:
                     continue
                 info.lines += 1
                 self.lines += 1
+                if d.get("event") == "link_quality":
+                    quality_record(self.quality, d, "клиент")
+                    continue
+                if d.get("msg") == "UDP Tunnel closed":
+                    # The handoff flag is also present on non-native sessions.
+                    # A general transport spare is not a prepared UDP association.
+                    if isinstance(d.get("udp_handoff"), bool):
+                        self.udp["handoff_reports"] += 1
+                        self.udp["handoffs"] += int(d["udp_handoff"])
+                    check_numbers(d, self.bad, CLIENT_UDP_NUMBERS)
+                    for field in ("native_lost", "native_late"):
+                        value = d.get(field)
+                        if isinstance(value, int) and not isinstance(value, bool) and is_number(value) and value >= 0:
+                            self.udp[field + "_reports"] += 1
+                            self.udp[field] += value
+                            self.udp[field + "_affected"] += value > 0
+                    if "tunnel_drops" in d:
+                        count_udp_close(self.udp, d)
+                    drops = num(d, "native_socket_drops", -1)
+                    if drops >= 0:
+                        self.udp["socket_reports"] += 1
+                        self.udp["socket_drops"] += drops
+                    continue
                 if d.get("msg") != "TCP Tunnel closed":
                     continue
                 self.tcp += 1
@@ -362,6 +420,7 @@ def native_state(d, share_min):
 
 class Journal:
     def __init__(self, opts, client=None):
+        self.quality = Top(opts.top)
         self.opts = opts
         self.client = client.conns if client else {}
         self.lines = 0
@@ -390,9 +449,12 @@ class Journal:
         self.backups = [0, 0, 0]
         self.long = Top(opts.top)
         self.long_ends = Counter()
+        self.relay_resets = Counter()
         self.assoc_cmd = defaultdict(Counter)
         self.assoc_ends = defaultdict(Counter)
+        self.assoc_timeouts = Counter()
         self.native = Counter()
+        self.native_queue = Top(opts.top)
         self.flagged = Top(opts.top)
         self.matched = set()
         self.pairs = Counter()
@@ -421,6 +483,8 @@ class Journal:
         check_numbers(d, self.bad)
         if event in SESSION_EVENTS:
             self.session(d, t, event)
+        elif event == "link_quality":
+            quality_record(self.quality, d, "журнал")
         elif event == "account_minute":
             self.account_minute(d, t)
         elif event in PROCESS_EVENTS:
@@ -433,11 +497,13 @@ class Journal:
             self.notes.append(dict(t=t, d=d, event=event, accounts=[]))
 
     def feed_service(self, raw, info):
-        """From the service log only silent_burst, which the journal does not carry; every other line is not read."""
-        if "silent_burst" not in raw:
+        """Only read known quality records and silent bursts from the service log."""
+        if "silent_burst" not in raw and "link_quality" not in raw:
             return
         skipped, bad = Counter(), Counter()
         d = decode(raw, skipped)
+        if d is not None and d.get("event") == "link_quality":
+            quality_record(self.quality, d, "сервис")
         if d is not None and d.get("event") == "silent_burst":
             t = parse_time(d.get("time"))
             if t is None:
@@ -499,6 +565,16 @@ class Journal:
         if udp:
             self.assoc(d, t, end)
             return
+        if end == "reset" and d.get("cmd") == "connect":
+            # Do not echo arbitrary text from a socket error in the report.
+            direction = text(d, "relay_direction")
+            op = text(d, "relay_op")
+            kind = text(d, "relay_error")
+            self.relay_resets[(
+                direction if direction in ("client_to_target", "target_to_client") else "-",
+                op if op in ("read", "write") else "-",
+                kind if kind in ("reset", "broken_pipe", "unexpected_eof", "short_write", "closed") else "-",
+            )] += 1
         self.dial(d, t, account, end)
         dur = num(d, "dur_ms")
         if dur >= self.opts.long_s * 1000:
@@ -518,6 +594,14 @@ class Journal:
             c["rotated"] += 1
             c["answered"] += d.get("answered") is True
         self.assoc_ends[cmd][end] += 1
+        if end == "timeout":
+            source = text(d, "timeout_source")
+            state, probes = d.get("tcp_state"), d.get("tcp_probes")
+            self.assoc_timeouts[(
+                source if source in ("kernel", "deadline", "context", "unknown") else "-",
+                state if type(state) is int and 0 <= state <= 255 else "-",
+                probes if type(probes) is int and 0 <= probes <= 255 else "-",
+            )] += 1
         if cmd != "native":
             return
         n = self.native
@@ -527,8 +611,15 @@ class Journal:
         n["dgrams"] += num(d, "dgram_up") + num(d, "dgram_down")
         n["moves"] += num(d, "path_moves")
         n["moved"] += num(d, "path_moves") > 0
-        n["drops"] += num(d, "tunnel_drops")
-        n["dropped"] += num(d, "tunnel_drops") > 0
+        count_udp_close(n, d)
+        # Native receive queue drops happen after packet authentication.
+        # They are independent of stream drops and sequence gaps.
+        queued_out = num(d, "native_queue_drops", -1)
+        if queued_out >= 0:
+            n["native_queue_counted"] += 1
+            n["native_queue_drops"] += queued_out
+            if queued_out:
+                self.native_queue.add(queued_out, (t, text(d, "account"), text(d, "conn"), queued_out), t.timestamp())
         # A server older than the loss counts writes neither field, and its zero is not "nothing lost".
         n["counted"] += "native_lost" in d
         n["lost"] += num(d, "native_lost")
@@ -704,6 +795,12 @@ def section_clusters(j, out):
     out += table(["минута", "аккаунтов", "server_timeout", "reset", "по аккаунтам"], by_accounts(rows, o.top),
                  right={1, 2, 3})
 
+    if j.relay_resets:
+        out += ["### Сбросы TCP при CONNECT", "",
+                "Направление указывает, в какой половине ретрансляции произошла первая ошибка. "
+                "Чтение относится к источнику, запись к получателю. Прочерк означает, что данных нет.", ""]
+        rows = [[*key, count] for key, count in j.relay_resets.most_common()]
+        out += table(["направление", "операция", "ошибка", "соединений"], rows, right={3})
     out += ["### Состояние сокета (`tcp_*`) у молчаливых концов", "",
             "Снимок `TCP_INFO` берется перед закрытием. Судят только `server_timeout`: путь выглядел мертвым при "
             "`tcp_retransmits` > 0 или `tcp_unacked` > 1; единица в `tcp_unacked` - собственный FIN сервера, "
@@ -718,6 +815,12 @@ def section_clusters(j, out):
         if not any(e == end for e, _, _ in j.silent):
             continue
         out += [f"#### {title}", ""]
+        if end == "timeout" and j.assoc_timeouts:
+            out += ["Источник таймаута относится к первой ошибке ассоциации. "
+                    "Число неотвеченных проб само по себе не доказывает сбой keepalive. "
+                    "Прочерк означает отсутствие данных.", ""]
+            rows = [[*key, count] for key, count in j.assoc_timeouts.most_common()]
+            out += table(["timeout_source", "tcp_state", "tcp_probes", "ассоциаций"], rows, right={1, 2, 3})
         out += table(["поле", "кластеры: n", "медиана", "максимум", "вне кластеров: n", "медиана", "максимум"],
                      tcp_rows(stats, end, fields), right={1, 2, 3, 4, 5, 6})
         for in_cluster, name in ((True, "в кластерах"), (False, "вне кластеров")):
@@ -801,6 +904,13 @@ def section_long(j, out):
                   "up", "down"], rows, right={7, 8})
 
 
+def drop_causes(n):
+    if not n["split"]:
+        return "Причины сбросов в этих записях не указаны." if n["unsplit"] else ""
+    return (f"Из-за лимита очереди или размера кадра (`tunnel_queue_drops`) сброшено {n['queue']}, "
+            f"из-за превышения времени ожидания (`tunnel_age_drops`) - {n['age']}, без разбивки - {n['unsplit']}.")
+
+
 def section_udp(j, out):
     o = j.opts
     out += ["## 6. UDP-ассоциации", ""]
@@ -823,7 +933,8 @@ def section_udp(j, out):
     out += [f"- Ассоциаций native: {n['n']}; датаграмм native вверх {n['up']}, вниз {n['down']}, "
             f"доля native от `dgram_up`+`dgram_down`: {pct(n['up'] + n['down'], n['dgrams'])}.",
             f"- `path_moves` всего {n['moves']} (ассоциаций с переходом ответов на поток: {n['moved']}); "
-            f"`tunnel_drops` всего {n['drops']} (ассоциаций с потерями на потоке: {n['dropped']}).",
+            f"`tunnel_drops` всего {n['drops']} (ассоциаций с потерями на потоке: {n['dropped']}). "
+            + drop_causes(n),
             f"- `native_lost` всего {n['lost']} (ассоциаций, где путь native потерял датаграммы клиента: "
             f"{n['lossy']}); `native_late` всего {n['late']} (ассоциаций, где они пришли не по порядку: "
             f"{n['reordered']})."
@@ -831,6 +942,10 @@ def section_udp(j, out):
                "считал." if n["counted"] < n["n"] else ""),
             f"- Не удержали native: {j.flagged.count}. Признаки: `path_moves` > 0, `tunnel_drops` > 0, `low_native` "
             f"(доля native ниже {o.native_share:g} при {MIN_DGRAMS} и более датаграммах).", ""]
+    headers = ["завершено", "аккаунт", "длительность", "end", "dgram up/down", "native up/down",
+               "native lost/late", "доля native", "path_moves", "tunnel_drops", "признаки"]
+    if n["split"]:
+        headers.append("лимит / возраст")
     rows = []
     for t, d, e, reasons, share in j.flagged.items():
         rows.append([fmt_t(t, True), text(d, "account") or "-", hms(num(d, "dur_ms")), e,
@@ -838,9 +953,31 @@ def section_udp(j, out):
                      f"{num(d, 'native_lost')}/{num(d, 'native_late')}",
                      "-" if share is None else f"{100 * share:.0f}%", num(d, "path_moves"), num(d, "tunnel_drops"),
                      ", ".join(reasons)])
+        if n["split"]:
+            split = tunnel_split(d)
+            rows[-1].append(f"{split[0]}/{split[1]}" if split is not None else "-")
     out += [f"### Ассоциации, где native не удержался (показано {len(rows)} из {j.flagged.count})", ""]
-    out += table(["завершено", "аккаунт", "длительность", "end", "dgram up/down", "native up/down", "native lost/late",
-                  "доля native", "path_moves", "tunnel_drops", "признаки"], rows, right={8, 9})
+    out += table(headers, rows, right={8, 9})
+    if n["native_queue_counted"]:
+        out += ["### Входная очередь native UDP на сервере", "",
+                f"После приема на сервере сброшено пакетов (`native_queue_drops`) - {n['native_queue_drops']}. "
+                f"Счетчик есть у {n['native_queue_counted']} из {n['n']} ассоциаций. "
+                "Эти сбросы не входят в `tunnel_drops` или `native_lost`.", ""]
+        if j.native_queue.count:
+            rows = [[fmt_t(t, True), account or "-", conn or "-", drops]
+                    for t, account, conn, drops in j.native_queue.items()]
+            out += table(["завершено", "аккаунт", "conn", "native_queue_drops"], rows, right={3})
+
+
+    if n["pair_reports"]:
+        out += [pair_summary(n, "сервере"), ""]
+
+
+def pair_summary(counts, receiver):
+    return (f"На {receiver} осталось несобранных пар (`native_incomplete_pairs`) - {counts['incomplete']}. "
+            f"Записей со счетчиком - {counts['pair_reports']}. "
+            "Пропущенная часть могла уже попасть в счетчики потерь или сбросов. "
+            "Отправитель мог повторить датаграмму по TCP.")
 
 
 def section_client(j, client, out):
@@ -848,6 +985,25 @@ def section_client(j, client, out):
     if client is None:
         out.extend(["Лог клиента не передан (`--client-log`).", ""])
         return
+    if client.udp["split"] or client.udp["drops"]:
+        out += [f"По строкам `UDP Tunnel closed` на клиенте `tunnel_drops` всего {client.udp['drops']}. "
+                + drop_causes(client.udp), ""]
+    if client.udp["pair_reports"]:
+        out += [pair_summary(client.udp, "клиенте"), ""]
+    for field in ("native_lost", "native_late"):
+        reports = client.udp[field + "_reports"]
+        if reports:
+            out += [f"От сервера к клиенту `{field}` всего {client.udp[field]}. "
+                    f"Ненулевых значений в закрытых ассоциациях {client.udp[field + '_affected']} из {reports}. "
+                    "Счетчик относится к native UDP, включая служебные пакеты.", ""]
+    if client.udp["handoff_reports"]:
+        out += [f"Готовую UDP-ассоциацию получили {client.udp['handoffs']} из {client.udp['handoff_reports']} "
+                "закрытых сессий с полем `udp_handoff`. Это число использований резерва. "
+                "Лог не определяет, сколько раз приложение переключало голосовой канал.", ""]
+    if client.udp["socket_reports"]:
+        out += [f"По данным `UDP Tunnel closed` ядро клиента сбросило {client.udp['socket_drops']} пакетов. "
+                f"Число строк со счетчиком `native_socket_drops` равно {client.udp['socket_reports']}. "
+                "Эти пакеты могут уже входить в `native_lost`.", ""]
     found = len(j.matched)
     out += [f"- Строк лога клиента: {client.lines}; из них `TCP Tunnel closed`: {client.tcp}, "
             f"с `conn` и временем: {len(client.conns)}.",
@@ -901,10 +1057,48 @@ def section_sources(j, files, client, service, out):
     out += table(["поле", "строк"], [[k[:40], v] for k, v in ranked(j.unknown, 20)], right={1})
 
 
+def quality_record(top, d, source):
+    t = parse_time(d.get("time"))
+    if t is None:
+        return
+    # Keep only closed labels and numbers from client/service logs, never destinations.
+    leg = text(d, "leg")
+    reason = text(d, "reason")
+    if leg not in ("native_udp", "stream_udp", "stream_tcp", "target_tcp", "tunnel_tcp"):
+        return
+    if reason not in ("summary", "rtt_spike", "jitter_spike", "high_rtt", "send_stall", "reply_gap",
+                      "retransmit_timeout", "native_loss", "native_late", "udp_drop", "path_fallback",
+                      "probe_overdue", "probe_gap"):
+        return
+    conn = text(d, "conn")
+    fields = ("rtt_max_ms", "jitter_max_ms", "probe_wait_ms", "stall_ms", "native_lost", "native_late", "udp_drops")
+    values = [num(d, k, "-") for k in fields]
+    drops = num(d, "native_socket_drops", -1) if source == "клиент" and leg == "native_udp" else -1
+    values.append(drops if drops >= 0 else "-")
+    row = [fmt_t(t, True), source, text(d, "account") if source == "журнал" else "-",
+           conn if re.fullmatch("[0-9a-f]{12}", conn) else "-", leg, reason, *values]
+    top.add((reason != "summary", max(num(d, k) for k in fields[:4])), row, t.timestamp())
+
+
+def section_quality(j, client, out):
+    rows = j.quality.items() + (client.quality.items() if client else [])
+    if not rows:
+        return
+    out += ["## Качество соединений", "",
+            "Сначала предупреждения, затем минутные сводки. Пики указаны в мс. "
+            "Окна одного conn перекрываются. Записи сервиса и журнала могут дублироваться. "
+            "Ожидание UDP-пробы не дает точного RTT. Счетчик `native_socket_drops` накопительный "
+            "с начала ассоциации на клиенте. Прочерк означает отсутствие замера.", ""]
+    out += table(["время", "источник", "аккаунт", "conn", "участок", "событие", "RTT", "jitter",
+                  "ожидание пробы", "пауза", "lost", "late", "drops", "native_socket_drops"],
+                 sorted(rows, key=lambda row: row[5] == "summary"))
+
+
 def render(j, client, files, service=()):
     j.link_drops()
     out = ["# Отчет по журналу сессий S5Core", ""]
     section_summary(j, out)
+    section_quality(j, client, out)
     if j.lines:
         section_hours(j, out)
         section_clusters(j, out)
@@ -962,7 +1156,7 @@ def build_parser():
     ap.add_argument("journal", nargs="+", metavar="FILE",
                     help="файл журнала: JSONL или .gz (в том числе ротированные); порядок не важен")
     ap.add_argument("--client-log", action="append", default=[], metavar="FILE",
-                    help="JSON-лог s5client со строками 'TCP Tunnel closed'; ключ можно повторить для файлов archive/")
+                    help="JSON-лог s5client с завершениями TCP и UDP. Ключ можно повторить для файлов archive/")
     ap.add_argument("--service-log", action="append", default=[], metavar="FILE",
                     help="служебный лог сервера: из него берутся только строки silent_burst (в журнал они не "
                          "пишутся); ключ можно повторить")
@@ -979,7 +1173,7 @@ def build_parser():
 def main(argv=None):
     opts = build_parser().parse_args(argv)
     client_logs = distinct(opts.client_log)
-    client = ClientLog(client_logs) if client_logs else None
+    client = ClientLog(client_logs, opts.top) if client_logs else None
     j = Journal(opts, client)
     files = []
     for path in distinct(opts.journal):

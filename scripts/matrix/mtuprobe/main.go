@@ -11,6 +11,8 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -86,26 +88,35 @@ func associate(socks string) (*socksUDP, error) {
 	}
 	_ = udp.SetReadBuffer(4 << 20)
 	_ = udp.SetWriteBuffer(4 << 20)
-	ctl, err := net.DialTimeout("tcp", socks, 5*time.Second)
+	dialer := net.Dialer{Timeout: 5 * time.Second}
+	ctl, err := dialer.DialContext(context.Background(), "tcp", socks)
 	if err != nil {
 		_ = udp.Close()
 		return nil, err
 	}
 	fail := func(err error) (*socksUDP, error) { _ = ctl.Close(); _ = udp.Close(); return nil, err }
-	_ = ctl.SetDeadline(time.Now().Add(10 * time.Second))
+	if err := ctl.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		return fail(err)
+	}
 	if _, err := ctl.Write([]byte{5, 1, 0}); err != nil {
 		return fail(err)
 	}
 	var g [2]byte
-	if _, err := io.ReadFull(ctl, g[:]); err != nil || g[1] != 0 {
-		return fail(fmt.Errorf("socks greeting: %v %v", g, err))
+	if _, err := io.ReadFull(ctl, g[:]); err != nil {
+		return fail(fmt.Errorf("socks greeting: %w", err))
+	}
+	if g != [2]byte{5, 0} {
+		return fail(fmt.Errorf("unexpected socks greeting: %v", g))
 	}
 	if _, err := ctl.Write([]byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
 		return fail(err)
 	}
 	var h [4]byte
-	if _, err := io.ReadFull(ctl, h[:]); err != nil || h[1] != 0 {
-		return fail(fmt.Errorf("socks associate: %v %v", h, err))
+	if _, err := io.ReadFull(ctl, h[:]); err != nil {
+		return fail(fmt.Errorf("socks associate: %w", err))
+	}
+	if h[0] != 5 || h[1] != 0 || h[2] != 0 {
+		return fail(fmt.Errorf("unexpected socks associate reply: %v", h))
 	}
 	ip := make(net.IP, map[byte]int{1: 4, 4: 16}[h[3]])
 	if len(ip) == 0 {
@@ -118,12 +129,34 @@ func associate(socks string) (*socksUDP, error) {
 	if _, err := io.ReadFull(ctl, p[:]); err != nil {
 		return fail(err)
 	}
-	_ = ctl.SetDeadline(time.Time{})
+	if err := ctl.SetDeadline(time.Time{}); err != nil {
+		return fail(err)
+	}
 	relay := &net.UDPAddr{IP: ip, Port: int(binary.BigEndian.Uint16(p[:]))}
 	if ip.IsUnspecified() {
 		relay.IP = net.IPv4(127, 0, 0, 1)
 	}
+	// This fixture always opens an IPv4 loopback UDP socket.
+	if relay.Port == 0 || relay.IP.To4() == nil || !relay.IP.IsLoopback() {
+		return fail(fmt.Errorf("expected a local IPv4 SOCKS relay and a nonzero port"))
+	}
 	return &socksUDP{ctl: ctl, udp: udp, relay: relay}, nil
+}
+
+func probeTarget(addr string) (*net.UDPAddr, error) {
+	a, err := net.ResolveUDPAddr("udp", addr)
+	if err == nil && (a.Port == 0 || a.IP.IsUnspecified() || len(a.IP) == 0) {
+		return nil, fmt.Errorf("missing UDP peer address or port in %q", addr)
+	}
+	return a, err
+}
+
+func directSocket(bind string) (*net.UDPConn, error) {
+	ip := net.ParseIP(bind)
+	if bind != "" && ip == nil {
+		return nil, fmt.Errorf("invalid local IP %q", bind)
+	}
+	return net.ListenUDP("udp", &net.UDPAddr{IP: ip})
 }
 
 // socksHeader is the SOCKS5 UDP header the tunnel carries with each datagram
@@ -144,22 +177,19 @@ func (s *socksUDP) send(buf, head, payload []byte) error {
 	return err
 }
 
-// recv returns the payload of the next datagram from the relay.
-func (s *socksUDP) recv(b []byte) ([]byte, error) {
+// recv accepts only the expected origin through this relay. A late echo
+// from warm-up can arrive on the association during the QUIC transfer.
+func (s *socksUDP) recv(b, head []byte) ([]byte, error) {
 	for {
-		n, _, err := s.udp.ReadFromUDP(b)
+		n, from, err := s.udp.ReadFromUDP(b)
 		if err != nil {
 			return nil, err
 		}
 		d := b[:n]
-		if len(d) < 4 {
+		if !from.IP.Equal(s.relay.IP) || from.Port != s.relay.Port || !bytes.HasPrefix(d, head) {
 			continue
 		}
-		skip := map[byte]int{1: 10, 4: 22}[d[3]]
-		if skip == 0 || len(d) < skip {
-			continue
-		}
-		return d[skip:], nil
+		return d[len(head):], nil
 	}
 }
 
@@ -261,7 +291,38 @@ func kernelDelta(a, b map[string]map[string]int64) map[string]map[string]int64 {
 
 // httpc reaches the management link only: a proxy of the environment would
 // take the scrape off the stand.
-var httpc = &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: nil}}
+var httpc = &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: nil}, CheckRedirect: noRedirect}
+
+func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+// Neither a redirect nor an error page measures delivery on the selected path.
+// The client's timeout includes reading the entire response body.
+func probeBody(client *http.Client, url string, upload io.Reader) (io.ReadCloser, error) {
+	return probeBodyContext(context.Background(), client, url, upload)
+}
+
+func probeBodyContext(ctx context.Context, client *http.Client, url string, upload io.Reader) (io.ReadCloser, error) {
+	method := http.MethodGet
+	if upload != nil {
+		method = http.MethodPost
+	}
+	req, err := http.NewRequestWithContext(ctx, method, url, upload)
+	if err != nil {
+		return nil, err
+	}
+	if upload != nil {
+		req.Header.Set("Content-Type", "application/octet-stream")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("unexpected probe status: %s", resp.Status)
+	}
+	return resp.Body, nil
+}
 
 var metricLine = regexp.MustCompile(`^(s5core_native_udp_[a-z_]+)(\{[^}]*\})?\s+([0-9.eE+-]+)$`)
 
@@ -270,21 +331,27 @@ func scrape(url string) map[string]float64 {
 	if url == "" {
 		return nil
 	}
-	resp, err := httpc.Get(url)
+	body, err := probeBody(httpc, url, nil)
 	if err != nil {
 		return map[string]float64{"scrape_error": 1}
 	}
-	defer resp.Body.Close()
+	defer body.Close()
 	out := map[string]float64{}
-	sc := bufio.NewScanner(resp.Body)
+	sc := bufio.NewScanner(body)
 	sc.Buffer(make([]byte, 1<<20), 1<<20)
 	for sc.Scan() {
 		m := metricLine.FindStringSubmatch(sc.Text())
 		if m == nil {
 			continue
 		}
-		v, _ := strconv.ParseFloat(m[3], 64)
+		v, err := strconv.ParseFloat(m[3], 64)
+		if err != nil {
+			return map[string]float64{"scrape_error": 1}
+		}
 		out[m[1]+cleanLabels(m[2])] = v
+	}
+	if sc.Err() != nil {
+		return map[string]float64{"scrape_error": 1}
 	}
 	return out
 }
@@ -301,6 +368,9 @@ func cleanLabels(l string) string {
 }
 
 func metricDelta(a, b map[string]float64) map[string]float64 {
+	if a["scrape_error"] != 0 || b["scrape_error"] != 0 {
+		return map[string]float64{"scrape_error": 1}
+	}
 	if b == nil {
 		return nil
 	}
@@ -338,7 +408,8 @@ func writeJSON(path string, v any) {
 	b, err := json.MarshalIndent(v, "", " ")
 	must(err)
 	if path == "" || path == "-" {
-		_, _ = os.Stdout.Write(append(b, '\n'))
+		_, err := os.Stdout.Write(append(b, '\n'))
+		must(err)
 		return
 	}
 	must(os.WriteFile(path, append(b, '\n'), 0o644))

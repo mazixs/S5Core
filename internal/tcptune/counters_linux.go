@@ -70,6 +70,18 @@ func decodeCounters(ti *unix.TCPInfo, n uint32) (Counters, bool) {
 		c.MinRTT = time.Duration(ti.Min_rtt) * time.Microsecond
 		c.Has |= CounterMinRTT
 	}
+	if reaches(unsafe.Offsetof(ti.Busy_time), unsafe.Sizeof(ti.Busy_time)) {
+		c.BusyMicros = ti.Busy_time
+		c.Has |= CounterBusyTime
+	}
+	if reaches(unsafe.Offsetof(ti.Rwnd_limited), unsafe.Sizeof(ti.Rwnd_limited)) {
+		c.ReceiveWindowLimitedMicros = ti.Rwnd_limited
+		c.Has |= CounterReceiveWindowLimited
+	}
+	if reaches(unsafe.Offsetof(ti.Sndbuf_limited), unsafe.Sizeof(ti.Sndbuf_limited)) {
+		c.SendBufferLimitedMicros = ti.Sndbuf_limited
+		c.Has |= CounterSendBufferLimited
+	}
 	// Linux 4.19.
 	if reaches(unsafe.Offsetof(ti.Bytes_sent), unsafe.Sizeof(ti.Bytes_sent)) {
 		c.BytesSent = ti.Bytes_sent

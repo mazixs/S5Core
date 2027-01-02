@@ -17,7 +17,7 @@ func TestASocketGetsWhatTheCeilingAllows(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = c.Close() }()
-	got, err := Grow(c)
+	got, err := growWithLimit(c, Want)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +44,7 @@ func TestProbeAnswersForEverySocket(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = c.Close() }()
-	got, err := Grow(c)
+	got, err := growWithLimit(c, Want)
 	if err != nil {
 		t.Fatal(err)
 	}

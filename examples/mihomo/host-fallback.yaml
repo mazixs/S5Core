@@ -1,0 +1,24 @@
+# A separate local SOCKS entry. Give each s5client its own server credentials.
+socks-port: 1090
+allow-lan: false
+mode: rule
+log-level: warning
+ipv6: false
+
+proxies:
+  - {name: s5-primary, type: socks5, server: 127.0.0.1, port: 1081, udp: true}
+  - {name: s5-secondary, type: socks5, server: 127.0.0.1, port: 1082, udp: true}
+
+proxy-groups:
+  - name: s5-available
+    type: fallback
+    proxies: [s5-primary, s5-secondary]
+    # Replace this documentation address with your own IP-only 204 endpoint.
+    url: http://192.0.2.80:8080/health
+    expected-status: "204"
+    interval: 10
+    timeout: 5000
+    lazy: false
+
+rules:
+  - MATCH,s5-available

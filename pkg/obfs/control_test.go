@@ -44,6 +44,11 @@ func (c *writeRecorder) writeCount() int {
 // the test can see how many writes each end made.
 func controlPair(t *testing.T, clientCfg, serverCfg Config) (client, server net.Conn, clientRaw, serverRaw *writeRecorder) {
 	t.Helper()
+	return controlPairWithOptions(t, clientCfg, serverCfg, ConnOptions{}, ConnOptions{})
+}
+
+func controlPairWithOptions(t *testing.T, clientCfg, serverCfg Config, clientOpts, serverOpts ConnOptions) (client, server net.Conn, clientRaw, serverRaw *writeRecorder) {
+	t.Helper()
 	psk := bytes.Repeat([]byte{7}, 32)
 	c, s := net.Pipe()
 	clientRaw = &writeRecorder{Conn: c}
@@ -53,11 +58,11 @@ func controlPair(t *testing.T, clientCfg, serverCfg Config) (client, server net.
 	serverCfg.PSK = psk
 
 	var err error
-	client, err = NewClientConn(clientRaw, clientCfg)
+	client, err = NewClientConnWithOptions(clientRaw, clientCfg, clientOpts)
 	if err != nil {
 		t.Fatalf("client: %v", err)
 	}
-	server, err = NewServerConn(serverRaw, serverCfg)
+	server, err = NewServerConnWithOptions(serverRaw, serverCfg, serverOpts)
 	if err != nil {
 		t.Fatalf("server: %v", err)
 	}
@@ -66,6 +71,81 @@ func controlPair(t *testing.T, clientCfg, serverCfg Config) (client, server net.
 		_ = server.Close()
 	})
 	return client, server, clientRaw, serverRaw
+}
+
+func TestCapabilitiesBelongToOneTunnel(t *testing.T) {
+	for _, tt := range []struct {
+		name                            string
+		request, require, support, want uint16
+	}{
+		{"supported", CapShortUDPQueue, 0, CapWSEarlyData | CapShortUDPQueue, CapShortUDPQueue},
+		{"required", 0, CapShortUDPQueue, CapShortUDPQueue, CapShortUDPQueue},
+		{"old client", 0, 0, CapShortUDPQueue, 0},
+		{"optional with no advice", CapShortUDPQueue, 0, 0, 0},
+		{"unrelated support", CapShortUDPQueue, 0, CapWSEarlyData, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			client, server, cr, sr := controlPairWithOptions(t, Config{}, Config{},
+				ConnOptions{RequestCapabilities: tt.request, RequireCapabilities: tt.require},
+				ConnOptions{AdviceCapabilities: tt.support})
+			greeting := []byte{5, 1, 0}
+			go func() { _, _ = client.Write(greeting) }()
+			relayOnce(t, server, greeting)
+			go func() { _, _ = server.Write(greeting) }()
+			relayOnce(t, client, greeting)
+			if NegotiatedCapabilitiesOf(client) != tt.want || NegotiatedCapabilitiesOf(server) != tt.want {
+				t.Fatal("capability mismatch")
+			}
+			if cr.writeCount() != 1 || sr.writeCount() != 1 {
+				t.Fatal("negotiation introduced an extra write")
+			}
+		})
+	}
+}
+
+func TestMalformedCapabilities(t *testing.T) {
+	for _, offer := range [][]byte{
+		{helloCapabilities, 2, 0, 1},
+		{helloCapabilities, 4, 0, 1, 0, 2},
+		{helloCapabilities, 4, 0, 0, 0, 0, helloCapabilities, 4, 0, 1, 0, 0},
+	} {
+		if _, _, err := decodeHello(offer); err == nil {
+			t.Errorf("accepted invalid offer %x", offer)
+		}
+	}
+	if _, err := decodeAdvice([]byte{adviceCapabilities, 2, 0, 0, adviceCapabilities, 2, 0, 1}); err == nil {
+		t.Fatal("accepted duplicate capability advertisement")
+	}
+}
+
+func TestMissingRequiredCapabilityStopsDelivery(t *testing.T) {
+	for _, side := range []string{"server", "no advice", "other advice"} {
+		t.Run(side, func(t *testing.T) {
+			var support uint16
+			if side == "other advice" {
+				support = CapWSEarlyData
+			}
+			client, server, _, _ := controlPairWithOptions(t, Config{}, Config{},
+				ConnOptions{RequireCapabilities: CapShortUDPQueue}, ConnOptions{AdviceCapabilities: support})
+			reader, writer := server, client
+			if side != "server" {
+				// A legacy server ignores the request field. Simulate its
+				// first reply without processing the offer on the new server.
+				client.(*conn).pending = nil
+				go func() { _, _ = client.Write([]byte{5}) }()
+				relayOnce(t, server, []byte{5})
+				reader, writer = client, server
+			}
+			go func() { _, _ = writer.Write([]byte{5}) }()
+			var b [1]byte
+			if n, err := reader.Read(b[:]); n != 0 || !errors.Is(err, ErrRequiredCapability) {
+				t.Fatalf("read %d bytes, err %v", n, err)
+			}
+			if n, err := reader.Read(b[:]); n != 0 || err == nil {
+				t.Fatalf("read after refusal got %d bytes, err %v", n, err)
+			}
+		})
+	}
 }
 
 // relayOnce reads until it has got want bytes or fails.
@@ -237,7 +317,7 @@ func TestAHelloThatDoesNotFitTheMTUIsRefusedAtSetup(t *testing.T) {
 func TestTLVRoundTrips(t *testing.T) {
 	t.Run("hello", func(t *testing.T) {
 		in := Hello{Version: "abc123-dirty", Transport: "obfs"}
-		out, err := decodeHello(encodeHello(in))
+		out, _, err := decodeHello(encodeHello(in))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -266,7 +346,7 @@ func TestTLVRoundTrips(t *testing.T) {
 	})
 	t.Run("a long version is cut, not refused", func(t *testing.T) {
 		long := strings.Repeat("v", maxControlString+10)
-		out, err := decodeHello(encodeHello(Hello{Version: long}))
+		out, _, err := decodeHello(encodeHello(Hello{Version: long}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -276,7 +356,7 @@ func TestTLVRoundTrips(t *testing.T) {
 	})
 	t.Run("an unknown field is skipped", func(t *testing.T) {
 		payload := append([]byte{0x7f, 3, 1, 2, 3}, encodeHello(Hello{Version: "v2"})...)
-		out, err := decodeHello(payload)
+		out, _, err := decodeHello(payload)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -285,10 +365,10 @@ func TestTLVRoundTrips(t *testing.T) {
 		}
 	})
 	t.Run("a truncated field is an error", func(t *testing.T) {
-		if _, err := decodeHello([]byte{helloVersion, 5, 'v'}); !errors.Is(err, errControlTruncated) {
+		if _, _, err := decodeHello([]byte{helloVersion, 5, 'v'}); !errors.Is(err, errControlTruncated) {
 			t.Fatalf("got %v, want %v", err, errControlTruncated)
 		}
-		if _, err := decodeHello([]byte{helloVersion}); !errors.Is(err, errControlTruncated) {
+		if _, _, err := decodeHello([]byte{helloVersion}); !errors.Is(err, errControlTruncated) {
 			t.Fatalf("got %v, want %v", err, errControlTruncated)
 		}
 	})

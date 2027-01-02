@@ -18,6 +18,32 @@ func TestAnAskSurvivesTheWire(t *testing.T) {
 	}
 }
 
+func TestBurstBoundsAndRelayHeaders(t *testing.T) {
+	for _, a := range []burstAsk{{size: 928}, {size: 8, wave: -1, tail: 2}, {size: 8, wave: 100000, tail: 1}} {
+		if _, ok := parseBurstAsk(a.marshal()); ok || a.valid() {
+			t.Fatalf("accepted invalid burst %+v", a)
+		}
+	}
+	for _, h := range [][]byte{
+		{0, 0, 0, 1, 127, 0, 0, 1, 0, 80},
+		{0, 0, 0, 3, 1, 'a', 0, 80},
+		append([]byte{0, 0, 0, 4}, make([]byte, 18)...),
+	} {
+		for i := range h {
+			if _, err := stripUDPHeader(h[:i]); err == nil {
+				t.Fatalf("accepted truncated header %x", h[:i])
+			}
+		}
+		if got, err := stripUDPHeader(append(h, 42)); err != nil || !slices.Equal(got, []byte{42}) {
+			t.Fatalf("payload %x, err %v", got, err)
+		}
+		h[2] = 1
+		if _, err := stripUDPHeader(h); err == nil {
+			t.Fatal("accepted a fragment")
+		}
+	}
+}
+
 // The wave fills millisecond slots evenly and ends inside waveFor; the tail
 // starts after it.
 func TestTheWaveIsSentInMillisecondSlots(t *testing.T) {
@@ -63,6 +89,11 @@ func TestABurstArrivesWholeOnLoopback(t *testing.T) {
 	}
 	if rep.Sent != 120 || rep.Lost != 0 || len(rep.Bursts) != 2 {
 		t.Fatalf("%+v", rep)
+	}
+	for _, b := range rep.Bursts {
+		if b.FirstMs < 0 || b.FirstMs > b.LastMs {
+			t.Fatalf("invalid arrival times %+v", b)
+		}
 	}
 }
 

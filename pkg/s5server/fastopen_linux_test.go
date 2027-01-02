@@ -53,6 +53,22 @@ func TestTheObfsListenerTakesFastOpenOnlyWhenAsked(t *testing.T) {
 			if got != tc.want {
 				t.Fatalf("TCP_FASTOPEN = %d, want %d", got, tc.want)
 			}
+			{
+				c, err := net.Dial("tcp", l.Addr().String())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer c.Close()
+				client, err := c.(*net.TCPConn).SyscallConn()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := client.Control(func(fd uintptr) {
+					got, gerr = unix.GetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_MAXSEG)
+				}); err != nil || gerr != nil || got <= 0 || got > 1200 {
+					t.Fatalf("peer TCP_MAXSEG = %d, %v, %v", got, err, gerr)
+				}
+			}
 			warned := strings.Contains(logs.String(), "OBFS_TFO is on")
 			if want := tc.on && mode&tcptune.FastOpenServer == 0; warned != want {
 				t.Fatalf("tcp_fastopen=%d: warned %v, want %v:\n%s", mode, warned, want, logs.String())

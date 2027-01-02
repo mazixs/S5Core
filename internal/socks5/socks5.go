@@ -8,11 +8,13 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/mazixs/S5Core/internal/acceptretry"
+	"github.com/mazixs/S5Core/internal/quality"
 	"github.com/mazixs/S5Core/internal/session"
 )
 
@@ -105,6 +107,11 @@ type Config struct {
 	// sooner (internal/tcptune). This package does not know what the
 	// connection is made of, so it only says when.
 	OnUDPTunnel func(conn net.Conn)
+	// ObservePeer receives the TCP peer once, after the configured
+	// authentication and request parsing, before destination checks.
+	ObservePeer func(context.Context, netip.Addr)
+	// ShortUDPQueue reports whether both peers selected a short reply queue.
+	ShortUDPQueue func(net.Conn) bool
 	// OnAssociationEnd, when set, hears of every UDP association that
 	// opened, once, when it ends: its kind (AssociationPlain,
 	// AssociationTunnel, AssociationNative) and how it ended (EndedBy...).
@@ -115,6 +122,8 @@ type Config struct {
 	// the connection is closed and everything it started has returned. Nil
 	// skips the bookkeeping altogether.
 	OnConnEnd func(conn net.Conn, end *ConnEnd)
+	// WatchRelay starts live measurements after successful authentication.
+	WatchRelay func(net.Conn, *ConnEnd, quality.Link) func()
 	// NativeUDP opens an authenticated datagram path supplied by the server
 	// layer. The SOCKS5 codec does not know the wire transport or its keys.
 	// No association and no error means the connection has no native path:
@@ -516,6 +525,9 @@ func (s *Server) ServeConnContext(ctx context.Context, conn net.Conn) (err error
 	}
 	if client, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
 		request.RemoteAddr = &AddrSpec{IP: client.IP, Port: client.Port}
+		if s.config.ObservePeer != nil {
+			s.config.ObservePeer(ctx, client.AddrPort().Addr())
+		}
 	}
 
 	// Process the client request
